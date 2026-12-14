@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Settings - Coursera Quiz Solver</title>
+  <style>
+    :root {
+      --bg: #080a12;
+      --surface: rgba(17, 21, 34, 0.88);
+      --surface-elevated: #181d2f;
+      --border: rgba(148, 163, 184, 0.14);
+      --border-focus: #6366f1;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent-1: #4f46e5;
+      --accent-2: #7c3aed;
+      --accent-3: #0ea5e9;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      background-image:
+        radial-gradient(circle at 20% 0%, rgba(99, 102, 241, 0.18), transparent 45%),
+        radial-gradient(circle at 80% 10%, rgba(14, 165, 233, 0.14), transparent 40%);
+      color: var(--text);
+      padding: 36px 20px;
+      display: flex;
+      justify-content: center;
+      min-height: 100vh;
+    }
+
+    @keyframes fadeSlideUp {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .container {
+      width: 100%;
+      max-width: 560px;
+      background: var(--surface);
+      backdrop-filter: blur(16px);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 26px;
+      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.4);
+      animation: fadeSlideUp 0.35s ease both;
+      height: fit-content;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 22px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .header img {
+      width: 46px;
+      height: 46px;
+      border-radius: 13px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 8px 22px rgba(79, 70, 229, 0.3);
+    }
+
+    h1 { font-size: 1.3rem; font-weight: 700; color: var(--text); }
+    .subtitle { font-size: 0.8rem; color: var(--text-muted); margin-top: 3px; }
+
+    .section-card {
+      background: rgba(8, 10, 18, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+
+    .section-title {
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: #c7d2fe;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .field { margin-bottom: 14px; }
+    .field:last-child { margin-bottom: 0; }
+
+    label {
+      display: block;
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    input, select {
+      width: 100%;
+      padding: 10px 12px;
+      background: rgba(8, 10, 18, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      color: var(--text);
+      font-size: 0.84rem;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    input:focus, select:focus {
+      outline: none;
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.16);
+    }
+
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .input-wrap input { padding-right: 36px; }
+
+    .eye-btn {
+      position: absolute;
+      right: 8px;
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 4px;
+      display: flex;
+      align-items: center;
+      border-radius: 6px;
+      transition: color 0.15s ease;
+    }
+
+    .eye-btn:hover { color: var(--text); }
+
+    .actions { display: flex; gap: 10px; margin-top: 18px; }
+
+    .btn {
+      flex: 1;
+      padding: 12px 16px;
+      border: none;
+      border-radius: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 0.86rem;
+      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+    }
+
+    .btn:hover { transform: translateY(-1px); }
+    .btn:active { transform: scale(0.985); }
+
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent-1), var(--accent-2), var(--accent-3));
+      color: #fff;
+      box-shadow: 0 8px 22px rgba(79, 70, 229, 0.32);
+    }
+
+    .btn-secondary {
+      background: var(--surface-elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn-secondary:hover { border-color: var(--border-focus); }
+
+    .status {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      text-align: center;
+      display: none;
+      animation: fadeSlideUp 0.2s ease both;
+    }
+
+    .status.show { display: block; }
+    .status.success { background: rgba(16, 185, 129, 0.12); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.28); }
+    .status.error { background: rgba(239, 68, 68, 0.12); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.28); }
+
+    .footer {
+      margin-top: 18px;
+      text-align: center;
+      font-size: 0.74rem;
+      color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <img src="icons/icon64.png" alt="Logo">
+      <div>
+        <h1>Coursera Quiz Solver Settings</h1>
+        <div class="subtitle">Configure your Groq &amp; Gemini API keys and default models</div>
+      </div>
+    </div>
+
+    <div class="section-card">
+      <div class="section-title">General</div>
+      <div class="field">
+        <label for="defaultProvider">Default AI Provider</label>
+        <select id="defaultProvider">
+          <option value="gemini">Gemini (Google AI)</option>
+          <option value="groq">Groq</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="section-card">
+      <div class="section-title">Google Gemini</div>
+      <div class="field">
+        <label for="geminiKey">Primary Gemini API Key (AIza... or AQ....)</label>
+        <div class="input-wrap">
+          <input type="password" id="geminiKey" autocomplete="off">
+          <button type="button" class="eye-btn" data-target="geminiKey" aria-label="Toggle visibility">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="geminiBackupKey">Backup Gemini API Key (Failover)</label>
+        <div class="input-wrap">
+          <input type="password" id="geminiBackupKey" autocomplete="off">
+          <button type="button" class="eye-btn" data-target="geminiBackupKey" aria-label="Toggle visibility">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="geminiModel">Gemini Model</label>
+        <select id="geminiModel"></select>
+      </div>
+    </div>
+
+    <div class="section-card">
+      <div class="section-title">Groq Cloud</div>
+      <div class="field">
+        <label for="groqKey">Groq API Key (gsk_...)</label>
+        <div class="input-wrap">
+          <input type="password" id="groqKey" autocomplete="off">
+          <button type="button" class="eye-btn" data-target="groqKey" aria-label="Toggle visibility">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="groqModel">Groq Model</label>
+        <select id="groqModel"></select>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="saveBtn" class="btn btn-primary">Save Settings</button>
+      <button id="resetBtn" class="btn btn-secondary">Reset to Defaults</button>
+    </div>
+
+    <div id="status" class="status"></div>
+    <div class="footer">Coursera Quiz Solver · Om Patil (@ompatil0007)</div>
+  </div>
+
+  <script src="defaults.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>
