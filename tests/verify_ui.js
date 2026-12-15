@@ -134,9 +134,9 @@ async function run() {
   assert.ok(popupHtmlIds.has('shareableLinkBtn'), 'popup.html must contain #shareableLinkBtn');
   assert.ok(popupHtmlIds.has('copyDiagnosticsBtn'), 'popup.html must contain #copyDiagnosticsBtn');
   assert.ok(popupHtml.includes('>v4.2<'), 'popup.html header pill must show v4.2');
-  assert.strictEqual(manifest.version, '4.2.0', 'manifest.json version must be 4.2.0');
+  assert.strictEqual(manifest.version, '5.0.0', 'manifest.json version must be 5.0.0');
   assert.ok(manifest.commands && manifest.commands['solve-current-quiz'], 'manifest.json must define solve-current-quiz command');
-  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v4.2.0 + commands verified).`);
+  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v5.0.0 + commands verified).`);
 
   const optionsHtmlIds = collectHtmlIds(optionsHtml);
   const optionsJsIds = collectJsGetElementByIds(optionsJs);
@@ -156,12 +156,13 @@ async function run() {
   }
   console.log(`PASS: All ${optionsJsIds.length} DOM IDs and ${optionsDataTargets.length} data-target attributes exist in options.html.`);
 
-  // 2. Verify Forbidden Patterns Scan across all 13 extension JS and HTML files
+  // 2. Verify Forbidden Patterns Scan across all 14 extension JS and HTML files
   const scanFiles = [
     'defaults.js',
     'background.js',
     'bg/prompt_builder.js',
     'bg/response_parser.js',
+    'bg/autopilot_fsm.js',
     'content/dom_utils.js',
     'content/extractors.js',
     'content/injectors.js',
@@ -760,11 +761,11 @@ async function run() {
   assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Reset to Defaults');
   assert.strictEqual(optionsStorage.requestTimeoutMs, 45000);
 
-  // First click + second click within 4s confirms reset across all 15 defaults
+  // First click + second click within 4s confirms reset across all 29 defaults
   await optionsElements.get('resetBtn').trigger('click');
   assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Click again to confirm reset');
   await optionsElements.get('resetBtn').trigger('click');
-  assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 15);
+  assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 29);
   for (const [k, v] of Object.entries(defaults.DEFAULT_SETTINGS)) {
     assert.strictEqual(optionsStorage[k], v, `Reset must restore default for ${k}`);
   }

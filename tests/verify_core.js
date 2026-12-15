@@ -613,7 +613,7 @@ function createMockDomEnv() {
 // Test Suite
 // ============================================================================
 const tests = [
-  test('defaults.js preserves all 9 v4.1.1 keys + adds 6 v4.2.0 keys + clampAutoAdvanceDelay + validates API keys', () => {
+  test('defaults.js preserves all 15 v4.2.0 keys + adds 14 v5.0.0 keys (29 total) + clamps + normalizeSettings + validates API keys', () => {
     const defaults = require(path.join(ROOT, 'defaults.js'));
     const expectedKeys = [
       'llmProvider',
@@ -630,9 +630,23 @@ const tests = [
       'automateVideosAudio',
       'automateReadings',
       'automateUngradedPlugins',
-      'pauseOnAssignments'
+      'pauseOnAssignments',
+      'autopilotMode',
+      'autoSubmitQuizzes',
+      'minConfidenceToSubmit',
+      'minQuizDwellSec',
+      'maxRetriesPerQuiz',
+      'minItemDelayMs',
+      'maxItemDelayMs',
+      'enablePlaybackFallback16x',
+      'automateCoachDialogues',
+      'automateDiscussions',
+      'automatePeerAssignments',
+      'automateLabsAndLti',
+      'maxComputerUseTurns',
+      'maxApiCallsPerRun'
     ];
-    assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 15);
+    assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 29);
     for (const k of expectedKeys) {
       assert.ok(Object.prototype.hasOwnProperty.call(defaults.DEFAULT_SETTINGS, k), `Missing key: ${k}`);
     }
@@ -646,6 +660,20 @@ const tests = [
     assert.strictEqual(defaults.DEFAULT_SETTINGS.automateReadings, true);
     assert.strictEqual(defaults.DEFAULT_SETTINGS.automateUngradedPlugins, true);
     assert.strictEqual(defaults.DEFAULT_SETTINGS.pauseOnAssignments, false);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.autopilotMode, 'copilot');
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.autoSubmitQuizzes, false);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.minConfidenceToSubmit, 0.85);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.minQuizDwellSec, 25);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.maxRetriesPerQuiz, 1);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.minItemDelayMs, 2500);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.maxItemDelayMs, 6000);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.enablePlaybackFallback16x, true);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.automateCoachDialogues, true);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.automateDiscussions, true);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.automatePeerAssignments, false);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.automateLabsAndLti, false);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.maxComputerUseTurns, 20);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.maxApiCallsPerRun, 60);
     assert.ok(Array.isArray(defaults.GROQ_MODELS) && defaults.GROQ_MODELS.length > 0);
     assert.ok(Array.isArray(defaults.GEMINI_MODELS) && defaults.GEMINI_MODELS.length > 0);
 
@@ -653,6 +681,63 @@ const tests = [
     assert.strictEqual(defaults.clampAutoAdvanceDelay(2500), 2500);
     assert.strictEqual(defaults.clampAutoAdvanceDelay(99999), 10000);
     assert.strictEqual(defaults.clampAutoAdvanceDelay('bad'), 2000);
+
+    assert.strictEqual(defaults.clampConfidence(0.1), 0.5);
+    assert.strictEqual(defaults.clampConfidence(0.92345), 0.9235);
+    assert.strictEqual(defaults.clampConfidence(1.5), 1);
+    assert.strictEqual(defaults.clampConfidence('bad'), 0.85);
+    assert.strictEqual(defaults.clampConfidence(null), 0.85);
+
+    assert.strictEqual(defaults.clampDwellSec(-5), 0);
+    assert.strictEqual(defaults.clampDwellSec(42), 42);
+    assert.strictEqual(defaults.clampDwellSec(999), 180);
+    assert.strictEqual(defaults.clampDwellSec('bad'), 25);
+
+    assert.deepStrictEqual(defaults.clampItemDelayRange(500, 1000), { minItemDelayMs: 1000, maxItemDelayMs: 1000 });
+    assert.deepStrictEqual(defaults.clampItemDelayRange(8000, 4000), { minItemDelayMs: 8000, maxItemDelayMs: 8000 });
+    assert.deepStrictEqual(defaults.clampItemDelayRange(20000, 50000), { minItemDelayMs: 15000, maxItemDelayMs: 30000 });
+    assert.deepStrictEqual(defaults.clampItemDelayRange('bad', 'bad'), { minItemDelayMs: 2500, maxItemDelayMs: 6000 });
+
+    assert.strictEqual(defaults.clampIntRange(5, 1, 10, 3), 5);
+    assert.strictEqual(defaults.clampIntRange(-2, 1, 10, 3), 1);
+    assert.strictEqual(defaults.clampIntRange(99, 1, 10, 3), 10);
+    assert.strictEqual(defaults.clampIntRange(4.6, 1, 10, 3), 5);
+    assert.strictEqual(defaults.clampIntRange('bad', 1, 10, 3), 3);
+
+    const normDefault = defaults.normalizeSettings(null);
+    assert.strictEqual(Object.keys(normDefault).length, 29);
+    assert.strictEqual(normDefault.autopilotMode, 'copilot');
+    assert.strictEqual(normDefault.minItemDelayMs, 2500);
+    assert.strictEqual(normDefault.maxItemDelayMs, 6000);
+
+    const normCustom = defaults.normalizeSettings({
+      llmProvider: 'groq',
+      autopilotMode: 'full_autopilot',
+      minConfidenceToSubmit: 0.2,
+      minQuizDwellSec: 999,
+      maxRetriesPerQuiz: 9,
+      minItemDelayMs: 9000,
+      maxItemDelayMs: 3000,
+      maxComputerUseTurns: 2,
+      maxApiCallsPerRun: 500,
+      autoSubmitQuizzes: 1,
+      enablePlaybackFallback16x: false
+    });
+    assert.strictEqual(normCustom.llmProvider, 'groq');
+    assert.strictEqual(normCustom.autopilotMode, 'full_autopilot');
+    assert.strictEqual(normCustom.minConfidenceToSubmit, 0.5);
+    assert.strictEqual(normCustom.minQuizDwellSec, 180);
+    assert.strictEqual(normCustom.maxRetriesPerQuiz, 3);
+    assert.strictEqual(normCustom.minItemDelayMs, 9000);
+    assert.strictEqual(normCustom.maxItemDelayMs, 9000);
+    assert.strictEqual(normCustom.maxComputerUseTurns, 5);
+    assert.strictEqual(normCustom.maxApiCallsPerRun, 300);
+    assert.strictEqual(normCustom.autoSubmitQuizzes, true);
+    assert.strictEqual(normCustom.enablePlaybackFallback16x, false);
+
+    const normInvalidMode = defaults.normalizeSettings({ llmProvider: 'invalid', autopilotMode: 'rogue' });
+    assert.strictEqual(normInvalidMode.llmProvider, 'gemini');
+    assert.strictEqual(normInvalidMode.autopilotMode, 'copilot');
 
     assert.strictEqual(defaults.validateApiKey('gemini', 'AIzaSyTestKey123').valid, true);
     assert.strictEqual(defaults.validateApiKey('gemini', 'AQ.TestKey123').valid, true);
@@ -730,8 +815,11 @@ const tests = [
 
     const prompt = pb.buildQuizPrompt(questions);
     assert.ok(!prompt.includes('"reasoning"'), 'Default prompt must omit reasoning field');
+    assert.ok(prompt.includes('"confidence": <float 0.0-1.0>'), 'Prompt must request optional confidence field');
+    assert.ok(prompt.includes('"confidence": optional float between 0.0 and 1.0'), 'Prompt must document optional confidence');
     const promptWithReasoning = pb.buildQuizPrompt(questions, { includeReasoning: true });
     assert.ok(promptWithReasoning.includes('"reasoning": "<1 short sentence>"'), 'Reasoning prompt must include reasoning schema field');
+    assert.ok(promptWithReasoning.includes('"confidence": <float 0.0-1.0>'), 'Reasoning prompt must also request confidence');
     for (let i = 0; i < questions.length; i++) {
       assert.ok(prompt.includes(`Question ${i} (type: ${questions[i].type}):`), `Missing header for Q${i}`);
     }
@@ -823,10 +911,31 @@ const tests = [
     assert.strictEqual(item.codeText, '    def f():\n        return 1');
     assert.strictEqual(item.reasoning.length, 240);
     assert.strictEqual(item.reasoning, 'R'.repeat(240));
+    assert.strictEqual(item.confidence, null, 'Omitted confidence must normalize to null');
+
+    const confNormalized = rp.validateAnswersPayload({
+      answers: [
+        { questionIndex: 0, selectedIndices: [0], confidence: 0.91234 },
+        { questionIndex: 1, selectedIndices: [1], confidence: 1.8 },
+        { questionIndex: 2, selectedIndices: [0], confidence: -0.25 },
+        { questionIndex: 3, selectedIndices: [0], confidence: '0.75' },
+        { questionIndex: 4, selectedIndices: [0], confidence: 'not-a-number' },
+        { questionIndex: 5, selectedIndices: [0], confidence: true },
+        { questionIndex: 6, selectedIndices: [0], confidence: null }
+      ]
+    });
+    assert.strictEqual(confNormalized[0].confidence, 0.9123);
+    assert.strictEqual(confNormalized[1].confidence, 1);
+    assert.strictEqual(confNormalized[2].confidence, 0);
+    assert.strictEqual(confNormalized[3].confidence, 0.75);
+    assert.strictEqual(confNormalized[4].confidence, null);
+    assert.strictEqual(confNormalized[5].confidence, null);
+    assert.strictEqual(confNormalized[6].confidence, null);
   }),
 
-  test('background.js handles selective failover, AbortController timeout, batching, commands, and onInstalled', async () => {
-    // background.js tests: isFailoverEligible, selective failover, AbortController timeout, batching, commands, onInstalled
+  test('background.js handles selective failover, AbortController timeout, batching, commands, onInstalled (29 keys), FSM lifecycle, confidence gate, dwell, budget cap & optional permissions', async () => {
+    // background.js tests: isFailoverEligible, selective failover, AbortController timeout, batching, commands, onInstalled, FSM & IPC
+    const defaults = require(path.join(ROOT, 'defaults.js'));
     const storageData = {
       llmProvider: 'gemini',
       geminiApiKey: 'AIzaPrimaryKey123',
@@ -838,10 +947,17 @@ const tests = [
     };
     let onInstalledCb = null;
     let onCommandCb = null;
+    let onMessageCb = null;
+    let onAlarmCb = null;
+    let onTabRemovedCb = null;
     let fetchImpl = null;
     let activeTab = { id: 77, url: 'https://www.coursera.org/learn/ml/exam/123' };
     let tabSendImpl = async () => ({ ok: true });
     let executedScripts = [];
+    let alarmsCreated = [];
+    let alarmsCleared = [];
+    let permissionRequests = [];
+    let permissionGrantResult = true;
 
     const bgContext = {
       console,
@@ -864,8 +980,13 @@ const tests = [
         storage: {
           local: {
             async get(keys) {
+              const keyList = typeof keys === 'string'
+                ? [keys]
+                : (Array.isArray(keys)
+                  ? keys
+                  : (keys && typeof keys === 'object' ? Object.keys(keys) : Object.keys(storageData)));
               const out = {};
-              for (const k of keys) {
+              for (const k of keyList) {
                 if (Object.prototype.hasOwnProperty.call(storageData, k)) {
                   out[k] = storageData[k];
                 }
@@ -881,8 +1002,40 @@ const tests = [
           async query() {
             return activeTab ? [activeTab] : [];
           },
+          async get(tabId) {
+            if (activeTab && activeTab.id === tabId) return activeTab;
+            throw new Error(`Tab ${tabId} not found`);
+          },
           async sendMessage(tabId, msg) {
             return tabSendImpl(tabId, msg);
+          },
+          onRemoved: {
+            addListener(cb) {
+              onTabRemovedCb = cb;
+            }
+          }
+        },
+        alarms: {
+          async create(name, info) {
+            alarmsCreated.push({ name, info });
+          },
+          async clear(name) {
+            alarmsCleared.push(name);
+            return true;
+          },
+          onAlarm: {
+            addListener(cb) {
+              onAlarmCb = cb;
+            }
+          }
+        },
+        permissions: {
+          async request(opts) {
+            permissionRequests.push(opts);
+            if (permissionGrantResult instanceof Error) {
+              throw permissionGrantResult;
+            }
+            return permissionGrantResult;
           }
         },
         scripting: {
@@ -904,7 +1057,9 @@ const tests = [
             }
           },
           onMessage: {
-            addListener() {}
+            addListener(cb) {
+              onMessageCb = cb;
+            }
           }
         }
       }
@@ -912,6 +1067,19 @@ const tests = [
     bgContext.globalThis = bgContext;
     vm.createContext(bgContext);
     vm.runInContext(readRepoFile('background.js'), bgContext, { filename: 'background.js' });
+
+    function sendBgMessage(msg, sender = null) {
+      return new Promise((resolve) => {
+        let settled = false;
+        const isAsync = onMessageCb(msg, sender, (res) => {
+          settled = true;
+          resolve(res);
+        });
+        if (!isAsync && !settled) {
+          resolve({ ok: false, error: 'Background listener did not respond asynchronously' });
+        }
+      });
+    }
 
     // 1. isFailoverEligible checks
     assert.strictEqual(bgContext.isFailoverEligible({ status: 400 }), false);
@@ -1005,22 +1173,31 @@ const tests = [
     assert.strictEqual(solved.answers[0].questionIndex, 0);
     assert.strictEqual(solved.answers[1].questionIndex, 1);
 
-    // 6. onInstalled preserves existing keys & explicit false booleans while seeding missing keys
+    // 6. onInstalled preserves existing keys & explicit false booleans while seeding all 29 missing keys
     storageData.geminiApiKey = 'AIzaKeepMe';
     storageData.automateReadings = false;
+    storageData.enablePlaybackFallback16x = false;
     delete storageData.requestTimeoutMs;
     delete storageData.autoAdvanceDelayMs;
     delete storageData.automateVideosAudio;
     await onInstalledCb();
+    for (const key of Object.keys(defaults.DEFAULT_SETTINGS)) {
+      assert.ok(Object.prototype.hasOwnProperty.call(storageData, key), `onInstalled must seed missing key: ${key}`);
+    }
     assert.strictEqual(storageData.geminiApiKey, 'AIzaKeepMe');
     assert.strictEqual(storageData.automateReadings, false, 'Explicit false boolean must be preserved');
+    assert.strictEqual(storageData.enablePlaybackFallback16x, false, 'Explicit false v5.0 boolean must be preserved');
     assert.strictEqual(storageData.includeReasoning, false);
     assert.strictEqual(storageData.requestTimeoutMs, 30000);
     assert.strictEqual(storageData.autoAdvanceDelayMs, 2000);
     assert.strictEqual(storageData.automateVideosAudio, true);
     assert.strictEqual(storageData.pauseOnAssignments, false);
+    assert.strictEqual(storageData.autopilotMode, 'copilot');
+    assert.strictEqual(storageData.minItemDelayMs, 2500);
+    assert.strictEqual(storageData.maxItemDelayMs, 6000);
+    assert.strictEqual(storageData.maxApiCallsPerRun, 60);
 
-    // 7. manifest.json v4.2.0 contract + chrome.commands.onCommand 5-file fallback
+    // 7. manifest.json v5.0.0 contract + chrome.commands.onCommand 5-file fallback
     const manifest = JSON.parse(readRepoFile('manifest.json'));
     const expectedContentScripts = [
       'content/dom_utils.js',
@@ -1029,9 +1206,10 @@ const tests = [
       'content/course_automator.js',
       'content.js'
     ];
-    assert.strictEqual(manifest.version, '4.2.0');
+    assert.strictEqual(manifest.version, '5.0.0');
     assert.deepStrictEqual(manifest.content_scripts[0].js, expectedContentScripts);
-    assert.deepStrictEqual(manifest.permissions, ['activeTab', 'storage', 'scripting', 'tabs']);
+    assert.deepStrictEqual(manifest.permissions, ['activeTab', 'storage', 'scripting', 'tabs', 'alarms']);
+    assert.deepStrictEqual(manifest.optional_host_permissions, ['https://*/*']);
     assert.strictEqual(manifest.web_accessible_resources, undefined);
 
     assert.strictEqual(typeof onCommandCb, 'function');
@@ -1100,6 +1278,258 @@ const tests = [
     ]);
     assert.ok(capturedPromptText.includes('"reasoning": "<1 short sentence>"'));
     assert.strictEqual(reasoned.answers[0].reasoning, 'Because A is right.');
+
+    // 9. bg/autopilot_fsm.js unit checks & background.js Autopilot IPC lifecycle
+    const fsm = bgContext.CQS_BG.autopilotFsm;
+    assert.ok(fsm, 'bg/autopilot_fsm.js must be loaded into background context');
+    assert.strictEqual(typeof onAlarmCb, 'function');
+    assert.strictEqual(typeof onTabRemovedCb, 'function');
+
+    // 9a. evaluateConfidenceGate() unit tests
+    const gatePass = fsm.evaluateConfidenceGate(
+      [
+        { questionIndex: 0, selectedIndices: [0], confidence: 0.9 },
+        { questionIndex: 1, selectedIndices: [1], confidence: 0.85 }
+      ],
+      2,
+      { minConfidenceToSubmit: 0.85 }
+    );
+    assert.strictEqual(gatePass.pass, true);
+    assert.strictEqual(gatePass.answeredCount, 2);
+    assert.strictEqual(gatePass.avgConfidence, 0.875);
+
+    const gateLow = fsm.evaluateConfidenceGate(
+      [
+        { questionIndex: 0, selectedIndices: [0], confidence: 0.7 },
+        { questionIndex: 1, selectedIndices: [1], confidence: 0.8 }
+      ],
+      2,
+      { minConfidenceToSubmit: 0.85 }
+    );
+    assert.strictEqual(gateLow.pass, false);
+    assert.ok(gateLow.reason.includes('below threshold'));
+
+    const gateMissing = fsm.evaluateConfidenceGate(
+      [
+        { questionIndex: 0, selectedIndices: [0], confidence: 0.95 },
+        { questionIndex: 1, selectedIndices: [1], confidence: null }
+      ],
+      2,
+      { minConfidenceToSubmit: 0.85 }
+    );
+    assert.strictEqual(gateMissing.pass, false);
+    assert.ok(gateMissing.reason.includes('omitted confidence'));
+
+    const gateSkipped = fsm.evaluateConfidenceGate(
+      [
+        { questionIndex: 0, selectedIndices: [0], confidence: 0.95 },
+        { questionIndex: 1, selectedIndices: [], confidence: 0.95 }
+      ],
+      2,
+      { minConfidenceToSubmit: 0.85 }
+    );
+    assert.strictEqual(gateSkipped.pass, false);
+    assert.strictEqual(gateSkipped.answeredCount, 1);
+
+    // 9b. getRemainingDwellMs() unit tests
+    const fixedNow = 100000;
+    assert.strictEqual(
+      fsm.getRemainingDwellMs({ itemEnteredAt: fixedNow - 5000 }, { minQuizDwellSec: 25 }, fixedNow),
+      20000
+    );
+    assert.strictEqual(
+      fsm.getRemainingDwellMs({ itemEnteredAt: fixedNow - 30000 }, { minQuizDwellSec: 25 }, fixedNow),
+      0
+    );
+    assert.strictEqual(
+      fsm.getRemainingDwellMs({ itemEnteredAt: fixedNow - 1000 }, { minQuizDwellSec: 0 }, fixedNow),
+      0
+    );
+
+    // 9c. START_AUTOPILOT -> GET_AUTOPILOT_STATE -> FSM_STEP_REPORT -> GET_EXECUTION_LOGS (200-entry ring buffer) -> STOP_AUTOPILOT
+    alarmsCreated = [];
+    alarmsCleared = [];
+    const tabMsgs = [];
+    tabSendImpl = async (tabId, msg) => {
+      tabMsgs.push({ tabId, msg });
+      return { ok: true };
+    };
+    storageData.autopilotMode = 'full_autopilot';
+    storageData.autoSubmitQuizzes = true;
+    storageData.minConfidenceToSubmit = 0.85;
+
+    const startAutopilotRes = await sendBgMessage({
+      type: 'START_AUTOPILOT',
+      mode: 'full_autopilot',
+      tabId: 77
+    });
+    assert.strictEqual(startAutopilotRes.ok, true);
+    assert.strictEqual(startAutopilotRes.session.state, 'INSPECTING');
+    assert.strictEqual(startAutopilotRes.session.mode, 'full_autopilot');
+    assert.ok(alarmsCreated.some((a) => a.name === 'cqs-autopilot-heartbeat'));
+    assert.ok(tabMsgs.some((m) => m.tabId === 77 && m.msg.type === 'SET_AUTO_ADVANCE' && m.msg.enabled === true));
+
+    const getStateRes = await sendBgMessage({ type: 'GET_AUTOPILOT_STATE', tabId: 77 });
+    assert.strictEqual(getStateRes.ok, true);
+    assert.strictEqual(getStateRes.session.parentTabId, 77);
+    assert.strictEqual(getStateRes.session.state, 'INSPECTING');
+
+    const stepLanding = await sendBgMessage({
+      type: 'FSM_STEP_REPORT',
+      tabId: 77,
+      report: {
+        event: 'QUIZ_LANDING',
+        itemType: 'quiz_or_assignment',
+        url: 'https://www.coursera.org/learn/ml/exam/123',
+        hasEntryButton: true
+      }
+    });
+    assert.strictEqual(stepLanding.ok, true);
+    assert.strictEqual(stepLanding.nextAction, 'ENTER_QUIZ');
+    assert.strictEqual(stepLanding.session.state, 'ENTERING_ITEM');
+
+    const stepAttempt = await sendBgMessage({
+      type: 'FSM_STEP_REPORT',
+      tabId: 77,
+      report: {
+        event: 'QUIZ_ATTEMPT',
+        itemType: 'quiz_or_assignment',
+        url: 'https://www.coursera.org/learn/ml/exam/123/attempt',
+        hasQuizQuestions: true
+      }
+    });
+    assert.strictEqual(stepAttempt.ok, true);
+    assert.strictEqual(stepAttempt.nextAction, 'SOLVE_QUIZ');
+    assert.strictEqual(stepAttempt.session.state, 'SOLVING');
+
+    const stepSolved = await sendBgMessage({
+      type: 'FSM_STEP_REPORT',
+      tabId: 77,
+      report: {
+        event: 'QUIZ_SOLVED',
+        itemType: 'quiz_or_assignment',
+        url: 'https://www.coursera.org/learn/ml/exam/123/attempt',
+        totalQuestions: 1,
+        skipped: 0,
+        draftCount: 0,
+        answers: [{ questionIndex: 0, selectedIndices: [1], confidence: 0.92 }]
+      }
+    });
+    assert.strictEqual(stepSolved.ok, true);
+    assert.strictEqual(stepSolved.nextAction, 'WAIT_DWELL_AND_SUBMIT');
+    assert.strictEqual(stepSolved.session.state, 'SUBMITTING');
+
+    const stepSubmitted = await sendBgMessage({
+      type: 'FSM_STEP_REPORT',
+      tabId: 77,
+      report: {
+        event: 'QUIZ_SUBMITTED',
+        itemType: 'quiz_or_assignment',
+        url: 'https://www.coursera.org/learn/ml/exam/123/attempt'
+      }
+    });
+    assert.strictEqual(stepSubmitted.ok, true);
+    assert.strictEqual(stepSubmitted.nextAction, 'CHECK_RESULT_OR_RETRY');
+    assert.strictEqual(stepSubmitted.session.state, 'POST_RESULT');
+
+    const stepResult = await sendBgMessage({
+      type: 'FSM_STEP_REPORT',
+      tabId: 77,
+      report: {
+        event: 'QUIZ_RESULT',
+        itemType: 'quiz_or_assignment',
+        url: 'https://www.coursera.org/learn/ml/exam/123/result',
+        quizPassed: true
+      }
+    });
+    assert.strictEqual(stepResult.ok, true);
+    assert.strictEqual(stepResult.nextAction, 'ADVANCE_NEXT');
+    assert.strictEqual(stepResult.session.state, 'ADVANCING');
+
+    // Ring buffer cap check: 230 appended logs must cap at MAX_LOGS (200)
+    const ringSession = await fsm.getSession(77);
+    for (let i = 0; i < 230; i++) {
+      fsm.appendLog(ringSession, 'info', `ring-entry-${i}`);
+    }
+    await fsm.saveSession(ringSession);
+    const logsRes = await sendBgMessage({ type: 'GET_EXECUTION_LOGS', tabId: 77 });
+    assert.strictEqual(logsRes.ok, true);
+    assert.strictEqual(logsRes.logs.length, 200, 'Execution logs must be capped at 200 entries');
+    assert.strictEqual(logsRes.logs[0].message, 'ring-entry-30');
+    assert.strictEqual(logsRes.logs[199].message, 'ring-entry-229');
+
+    const stopRes = await sendBgMessage({ type: 'STOP_AUTOPILOT', tabId: 77, reason: 'Manual pause' });
+    assert.strictEqual(stopRes.ok, true);
+    assert.strictEqual(stopRes.session.state, 'PAUSED');
+    assert.ok(alarmsCleared.includes('cqs-autopilot-heartbeat'));
+    assert.ok(tabMsgs.some((m) => m.tabId === 77 && m.msg.type === 'SET_AUTO_ADVANCE' && m.msg.enabled === false));
+
+    // 9d. maxApiCallsPerRun budget cap halts further LLM calls and pauses session
+    storageData.maxApiCallsPerRun = 10;
+    storageData.maxCharsPerBatch = 180;
+    await sendBgMessage({ type: 'START_AUTOPILOT', mode: 'full_autopilot', tabId: 77 });
+    const budgetSess = await fsm.getSession(77);
+    budgetSess.apiCallsUsed = 9;
+    await fsm.saveSession(budgetSess);
+
+    let budgetFetchCalls = 0;
+    fetchImpl = async () => {
+      budgetFetchCalls++;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [{
+              content: {
+                parts: [{ text: JSON.stringify({ answers: [{ questionIndex: 0, selectedIndices: [0], confidence: 0.95 }] }) }]
+              }
+            }]
+          };
+        }
+      };
+    };
+    await assert.rejects(
+      () => bgContext.solveQuestions([
+        { questionIndex: 0, type: 'single_choice', prompt: 'Q0 ' + 'a'.repeat(80), options: ['A', 'B'] },
+        { questionIndex: 1, type: 'single_choice', prompt: 'Q1 ' + 'b'.repeat(80), options: ['C', 'D'] }
+      ], 77),
+      /budget/i
+    );
+    assert.strictEqual(budgetFetchCalls, 1, 'Second batch must halt before calling fetch when budget exceeded');
+    const pausedBudgetSess = await fsm.getSession(77);
+    assert.strictEqual(pausedBudgetSess.state, 'PAUSED');
+
+    // Re-activating session at limit (>= maxApiCallsPerRun) halts immediately with 0 fetch calls
+    pausedBudgetSess.state = 'SOLVING';
+    pausedBudgetSess.apiCallsUsed = 10;
+    await fsm.saveSession(pausedBudgetSess);
+    budgetFetchCalls = 0;
+    await assert.rejects(
+      () => bgContext.solveQuestions([
+        { questionIndex: 0, type: 'single_choice', prompt: 'Q0', options: ['A', 'B'] }
+      ], 77),
+      /budget/i
+    );
+    assert.strictEqual(budgetFetchCalls, 0, 'Already-exhausted budget must make 0 LLM fetch calls');
+    assert.strictEqual((await fsm.getSession(77)).state, 'PAUSED');
+
+    // 9e. REQUEST_OPTIONAL_PERMISSIONS IPC handler
+    permissionRequests = [];
+    permissionGrantResult = true;
+    const permGrantRes = await sendBgMessage({
+      type: 'REQUEST_OPTIONAL_PERMISSIONS',
+      origins: ['https://*.lti.example.com/*']
+    });
+    assert.strictEqual(permGrantRes.ok, true);
+    assert.strictEqual(permGrantRes.granted, true);
+    assert.deepStrictEqual(Array.from(permissionRequests[0].origins), ['https://*.lti.example.com/*']);
+
+    permissionGrantResult = false;
+    const permDenyRes = await sendBgMessage({ type: 'REQUEST_OPTIONAL_PERMISSIONS' });
+    assert.strictEqual(permDenyRes.ok, true);
+    assert.strictEqual(permDenyRes.granted, false);
+    assert.deepStrictEqual(Array.from(permissionRequests[1].origins), ['https://*/*']);
   }),
 
   test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener and clearing Auto-Advance pill/observers without clobbering storage', async () => {
@@ -1132,7 +1562,7 @@ const tests = [
     assert.strictEqual(setRes.enabled, true);
     assert.strictEqual(env.storageData.autoAdvanceEnabled, true);
     assert.ok(env.document.getElementById('cqs-auto-pill'), 'Active Auto-Advance must render #cqs-auto-pill');
-    assert.strictEqual(env.activeObservers.size, 1, 'Active MutationObserver expected');
+    assert.strictEqual(env.activeObservers.size, 2, 'Active SPA + in-video quiz MutationObservers expected');
 
     // Verify explicit __cqsCleanup() tears down pill, observer, and listener without clobbering storage
     env.window.__cqsCleanup();
@@ -2040,6 +2470,8 @@ const tests = [
     Object.assign(env.storageData, {
       autoAdvanceEnabled: false,
       autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000,
       automateVideosAudio: true,
       automateReadings: true,
       automateUngradedPlugins: true,
@@ -2359,6 +2791,8 @@ const tests = [
     Object.assign(env.storageData, {
       autoAdvanceEnabled: false,
       autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000,
       automateVideosAudio: true,
       automateReadings: true,
       automateUngradedPlugins: true
@@ -2477,6 +2911,347 @@ const tests = [
     const pauseStatus = await sendIpc({ type: 'GET_AUTO_ADVANCE_STATUS' });
     assert.strictEqual(pauseStatus.enabled, false);
     assert.strictEqual(pauseStatus.currentItemType, 'quiz_or_assignment');
+
+    // ------------------------------------------------------------------
+    // I. v5.0.0 Phase 1A Regressions: /gradedLti/, 16x playback fallback,
+    //    Full Autopilot quiz loop, and In-Video Quiz Overlay Observer
+    // ------------------------------------------------------------------
+    // 1. /gradedLti/ classifies as 'external_app' (never 'quiz_or_assignment'),
+    //    returns paused guidance manually, and skips cleanly in Auto-Advance when automateLabsAndLti: false
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/gradedLti/lti-99/external-tool';
+    assert.strictEqual(
+      automator.detectCurrentCourseItem().itemType,
+      'external_app',
+      '/gradedLti/ must classify as external_app, never quiz_or_assignment'
+    );
+    const ltiManualRes = await automator.completeCurrentItem({ automateLabsAndLti: false });
+    assert.strictEqual(ltiManualRes.ok, false);
+    assert.strictEqual(ltiManualRes.itemType, 'external_app');
+    assert.strictEqual(ltiManualRes.status, 'paused');
+
+    Object.assign(env.storageData, {
+      autoAdvanceEnabled: false,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000,
+      automateLabsAndLti: false,
+      pauseOnAssignments: false,
+      automateReadings: true
+    });
+    const ltiMain = document.createElement('main');
+    let ltiFollowupMark = null;
+    const ltiNextBtn = document.createElement('button');
+    ltiNextBtn.setAttribute('data-testid', 'next-item-button');
+    ltiNextBtn.textContent = 'Next';
+    ltiNextBtn.addEventListener('click', () => {
+      clearDom(true);
+      env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/post-lti/reading';
+      const postLtiMain = document.createElement('main');
+      const postLtiRead = document.createElement('div');
+      postLtiRead.className = 'rc-ReadingItem';
+      ltiFollowupMark = document.createElement('button');
+      ltiFollowupMark.setAttribute('data-testid', 'mark-complete');
+      ltiFollowupMark.textContent = 'Mark as completed';
+      postLtiRead.appendChild(ltiFollowupMark);
+      postLtiMain.appendChild(postLtiRead);
+      document.body.appendChild(postLtiMain);
+      env.window.navigation.dispatchEvent(new env.window.Event('currententrychange'));
+    });
+    ltiMain.appendChild(ltiNextBtn);
+    document.body.appendChild(ltiMain);
+
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    const ltiSkippedCleanly = await waitUntil(
+      () => env.storageData.autoAdvanceEnabled === false && Boolean(ltiFollowupMark && ltiFollowupMark.clicked === 1),
+      5000
+    );
+    assert.strictEqual(ltiSkippedCleanly, true, 'Auto-Advance must skip /gradedLti/ when automateLabsAndLti:false');
+    assert.strictEqual(ltiNextBtn.clicked, 1);
+
+    // 2. Muted 16x playback fallback engages when instant seek does not trigger ended,
+    //    and restores original playbackRate and muted state
+    clearDom();
+    const fbVid = document.createElement('video');
+    fbVid.readyState = 4;
+    fbVid.duration = 40;
+    fbVid.muted = false;
+    fbVid.playbackRate = 1;
+    const fbPlayObservations = [];
+    fbVid.play = async () => {
+      fbPlayObservations.push({ muted: fbVid.muted, playbackRate: fbVid.playbackRate });
+      if (fbPlayObservations.length === 2) {
+        setTimeout(() => {
+          fbVid.dispatchEvent(new env.window.Event('ended', { bubbles: true }));
+        }, 30);
+      }
+    };
+    const fbRes = await automator.completeMediaElement(fbVid, 'video', {
+      settings: { enablePlaybackFallback16x: true },
+      fallbackTimeoutMs: 500
+    });
+    assert.strictEqual(fbRes.ok, true);
+    assert.strictEqual(fbRes.status, 'completed');
+    assert.strictEqual(fbRes.used16xFallback, true, '16x fallback must engage when seek does not fire ended');
+    assert.strictEqual(fbPlayObservations.length, 2);
+    assert.strictEqual(fbPlayObservations[1].muted, true, '16x fallback must stay muted');
+    assert.strictEqual(fbPlayObservations[1].playbackRate, 16, '16x fallback must set playbackRate=16');
+    assert.strictEqual(fbVid.playbackRate, 1, 'Original playbackRate must be restored');
+    assert.strictEqual(fbVid.muted, false, 'Original muted=false must be restored');
+
+    // When enablePlaybackFallback16x: false, 16x fallback must NOT run
+    const noFbVid = document.createElement('video');
+    noFbVid.readyState = 4;
+    noFbVid.duration = 20;
+    noFbVid.muted = false;
+    noFbVid.playbackRate = 1.25;
+    let noFbPlays = 0;
+    noFbVid.play = async () => {
+      noFbPlays++;
+    };
+    const noFbRes = await automator.completeMediaElement(noFbVid, 'video', {
+      settings: { enablePlaybackFallback16x: false }
+    });
+    assert.strictEqual(noFbRes.ok, true);
+    assert.strictEqual(noFbRes.used16xFallback, false);
+    assert.strictEqual(noFbPlays, 1);
+    assert.strictEqual(noFbVid.playbackRate, 1.25);
+    assert.strictEqual(noFbVid.muted, false);
+
+    // 3. Full Autopilot Quiz Loop vs Co-Pilot safety rules
+    function buildQuizAttemptDom(targetMain) {
+      const qPart = document.createElement('div');
+      qPart.setAttribute('data-testid', 'part-Submission_0');
+      const qPrompt = document.createElement('p');
+      qPrompt.textContent = 'What is 2 + 2?';
+      qPart.appendChild(qPrompt);
+      const qRadios = ['3', '4'].map((txt, idx) => {
+        const lbl = document.createElement('label');
+        const r = document.createElement('input');
+        r.type = 'radio';
+        r.id = `auto_r_${idx}`;
+        lbl.appendChild(r);
+        lbl.appendChild(document.createTextNode(txt));
+        qPart.appendChild(lbl);
+        return r;
+      });
+      targetMain.appendChild(qPart);
+
+      const honorLbl = document.createElement('label');
+      const honorBox = document.createElement('input');
+      honorBox.type = 'checkbox';
+      honorBox.setAttribute('aria-label', 'I agree to the Coursera Honor Code');
+      honorLbl.appendChild(honorBox);
+      honorLbl.appendChild(document.createTextNode('I agree to the Coursera Honor Code'));
+      targetMain.appendChild(honorLbl);
+
+      const submitBtn = document.createElement('button');
+      submitBtn.setAttribute('data-testid', 'submit-button');
+      submitBtn.textContent = 'Submit';
+      targetMain.appendChild(submitBtn);
+
+      return { qRadios, honorBox, submitBtn };
+    }
+
+    // 3a. Co-Pilot mode (default) NEVER clicks Start Assignment, Honor Code, or Submit
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q-copilot/quiz';
+    const copilotMain = document.createElement('main');
+    const copilotStartBtn = document.createElement('button');
+    copilotStartBtn.setAttribute('data-testid', 'start-assignment-button');
+    copilotStartBtn.textContent = 'Start Assignment';
+    copilotMain.appendChild(copilotStartBtn);
+    document.body.appendChild(copilotMain);
+
+    const copilotLandingRes = await automator.completeCurrentItem({
+      autopilotMode: 'copilot',
+      autoSubmitQuizzes: true
+    });
+    assert.strictEqual(copilotLandingRes.ok, false);
+    assert.strictEqual(copilotLandingRes.status, 'paused');
+    assert.strictEqual(copilotStartBtn.clicked || 0, 0, 'Co-Pilot must NEVER click Start Assignment');
+
+    clearDom();
+    const copilotAttemptMain = document.createElement('main');
+    const copilotControls = buildQuizAttemptDom(copilotAttemptMain);
+    document.body.appendChild(copilotAttemptMain);
+    const copilotAttemptRes = await automator.completeCurrentItem({
+      autopilotMode: 'copilot',
+      autoSubmitQuizzes: true
+    });
+    assert.strictEqual(copilotAttemptRes.ok, false);
+    assert.strictEqual(copilotAttemptRes.status, 'paused');
+    assert.strictEqual(copilotControls.honorBox.checked, false, 'Co-Pilot must NEVER check Honor Code');
+    assert.strictEqual(copilotControls.submitBtn.clicked || 0, 0, 'Co-Pilot must NEVER click Submit');
+
+    // 3b. Full Autopilot + autoSubmitQuizzes: true -> Start Assignment -> Solve -> Dwell -> Honor Code -> Submit
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q-full-pass/quiz';
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      autoSubmitQuizzes: true,
+      minConfidenceToSubmit: 0.85,
+      minQuizDwellSec: 1
+    });
+
+    let fullPassControls = null;
+    const fsmEvents = [];
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'FSM_STEP_REPORT') {
+        fsmEvents.push(msg.report && msg.report.event);
+        const ev = msg.report && msg.report.event;
+        const nextActionMap = {
+          QUIZ_LANDING: 'ENTER_QUIZ',
+          QUIZ_ATTEMPT: 'SOLVE_QUIZ',
+          QUIZ_SOLVED: 'WAIT_DWELL_AND_SUBMIT',
+          QUIZ_SUBMITTED: 'CHECK_RESULT_OR_RETRY'
+        };
+        return { ok: true, nextAction: nextActionMap[ev] || 'PAUSE', session: {} };
+      }
+      if (msg.type === 'SOLVE_QUESTIONS') {
+        return {
+          ok: true,
+          answers: [{ questionIndex: 0, type: 'single_choice', selectedIndices: [1], confidence: 0.94 }]
+        };
+      }
+      return { ok: true };
+    });
+
+    const fullPassMain = document.createElement('main');
+    const fullStartBtn = document.createElement('button');
+    fullStartBtn.setAttribute('data-testid', 'start-assignment-button');
+    fullStartBtn.textContent = 'Start Assignment';
+    fullStartBtn.addEventListener('click', () => {
+      for (const ch of fullPassMain.childNodes.slice()) {
+        fullPassMain.removeChild(ch);
+      }
+      env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q-full-pass/quiz/attempt';
+      fullPassControls = buildQuizAttemptDom(fullPassMain);
+    });
+    fullPassMain.appendChild(fullStartBtn);
+    document.body.appendChild(fullPassMain);
+
+    const quizStartMs = Date.now();
+    const fullPassRes = await automator.completeCurrentItem();
+    const quizElapsedMs = Date.now() - quizStartMs;
+    assert.strictEqual(fullPassRes.ok, true);
+    assert.strictEqual(fullPassRes.status, 'submitted');
+    assert.strictEqual(fullStartBtn.clicked, 1, 'Full Autopilot must click Start Assignment');
+    assert.ok(fullPassControls, 'Attempt DOM must be mounted');
+    assert.strictEqual(fullPassControls.qRadios[1].checked, true, 'Full Autopilot must select solved option');
+    assert.ok(quizElapsedMs >= 900, `Full Autopilot must enforce minQuizDwellSec (elapsed ${quizElapsedMs}ms)`);
+    assert.strictEqual(fullPassControls.honorBox.checked, true, 'Full Autopilot must check Honor Code');
+    assert.strictEqual(fullPassControls.submitBtn.clicked, 1, 'Full Autopilot must click Submit when gate passes');
+    assert.deepStrictEqual(fsmEvents, ['QUIZ_LANDING', 'QUIZ_ATTEMPT', 'QUIZ_SOLVED', 'QUIZ_SUBMITTED']);
+
+    // 3c. Full Autopilot pauses without clicking Submit if confidence < minConfidenceToSubmit
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q-low-conf/quiz/attempt';
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      autoSubmitQuizzes: true,
+      minConfidenceToSubmit: 0.85,
+      minQuizDwellSec: 0
+    });
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'FSM_STEP_REPORT') {
+        const ev = msg.report && msg.report.event;
+        return {
+          ok: true,
+          nextAction: ev === 'QUIZ_SOLVED' ? 'PAUSE' : 'SOLVE_QUIZ',
+          session: { lastError: 'Confidence below threshold' }
+        };
+      }
+      if (msg.type === 'SOLVE_QUESTIONS') {
+        return {
+          ok: true,
+          answers: [{ questionIndex: 0, type: 'single_choice', selectedIndices: [0], confidence: 0.62 }]
+        };
+      }
+      return { ok: true };
+    });
+    const lowConfMain = document.createElement('main');
+    const lowConfControls = buildQuizAttemptDom(lowConfMain);
+    document.body.appendChild(lowConfMain);
+
+    const lowConfRes = await automator.completeCurrentItem();
+    assert.strictEqual(lowConfRes.ok, false);
+    assert.strictEqual(lowConfRes.status, 'paused');
+    assert.strictEqual(lowConfControls.qRadios[0].checked, true);
+    assert.strictEqual(lowConfControls.honorBox.checked, false, 'Low confidence must NOT check Honor Code');
+    assert.strictEqual(lowConfControls.submitBtn.clicked || 0, 0, 'Low confidence must NOT click Submit');
+
+    // 4. In-Video Quiz Overlay Observer detects overlay MCQ inside /lecture/ in Full Autopilot mode
+    //    and cleans up cleanly on cleanup()
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/lecture/v-invideo/neural-nets';
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      autoAdvanceEnabled: false,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000,
+      automateVideosAudio: false,
+      pauseOnAssignments: false
+    });
+
+    let overlaySolveCount = 0;
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'SOLVE_QUESTIONS') {
+        overlaySolveCount++;
+        return {
+          ok: true,
+          answers: [{ questionIndex: 0, type: 'single_choice', selectedIndices: [1], confidence: 0.96 }]
+        };
+      }
+      return { ok: true };
+    });
+
+    const lectureMain = document.createElement('main');
+    const lectureVid = document.createElement('video');
+    lectureVid.readyState = 4;
+    lectureVid.duration = 60;
+    lectureMain.appendChild(lectureVid);
+    document.body.appendChild(lectureMain);
+
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    assert.ok(env.activeObservers.size >= 1, 'In-video quiz MutationObserver must be active');
+
+    const overlayBox = document.createElement('div');
+    overlayBox.setAttribute('data-testid', 'in-video-quiz');
+    const overlayPrompt = document.createElement('p');
+    overlayPrompt.textContent = 'Which activation outputs probabilities?';
+    overlayBox.appendChild(overlayPrompt);
+    const overlayRadios = ['ReLU', 'Softmax'].map((optText, idx) => {
+      const lbl = document.createElement('label');
+      const r = document.createElement('input');
+      r.type = 'radio';
+      r.id = `ivq_${idx}`;
+      lbl.appendChild(r);
+      lbl.appendChild(document.createTextNode(optText));
+      overlayBox.appendChild(lbl);
+      return r;
+    });
+    const overlaySubmitBtn = document.createElement('button');
+    overlaySubmitBtn.textContent = 'Submit';
+    overlayBox.appendChild(overlaySubmitBtn);
+    lectureMain.appendChild(overlayBox);
+
+    // Notify attached MutationObserver(s) of DOM insertion
+    for (const obs of Array.from(env.activeObservers)) {
+      obs.cb([]);
+    }
+
+    const overlayHandled = await waitUntil(
+      () => overlaySolveCount === 1 && overlaySubmitBtn.clicked === 1,
+      2500
+    );
+    assert.strictEqual(overlayHandled, true, 'In-video quiz overlay must be solved and submitted in Full Autopilot');
+    assert.strictEqual(overlayRadios[1].checked, true, 'Solved overlay radio option must be checked');
+
+    automator.cleanup();
+    assert.strictEqual(env.activeObservers.size, 0, 'cleanup() must disconnect in-video quiz observer');
+    assert.strictEqual(document.getElementById('cqs-auto-pill'), null, 'cleanup() must remove Auto-Advance pill');
   })
 ];
 
