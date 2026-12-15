@@ -179,7 +179,7 @@
     return lines.join('\n');
   }
 
-  async function applyOrdering(question, orderedIndices) {
+  async function applyOrdering(question, orderedIndices, options = {}) {
     const items = Array.isArray(question && question.items) ? question.items : [];
     if (items.length < 2) {
       return { status: 'skipped' };
@@ -281,6 +281,80 @@
 
         if (movedSynchronously && steps >= 1) {
           return { status: 'applied' };
+        }
+      }
+    }
+
+    // 3. Tier-3 CDP Drag Ordering fallback (Full Autopilot opt-in only)
+    if (
+      options &&
+      options.useCdpDrag === true &&
+      validOrder.length === items.length &&
+      typeof chrome !== 'undefined' &&
+      chrome.runtime &&
+      typeof chrome.runtime.sendMessage === 'function'
+    ) {
+      const measured = elements.map((el, idx) => {
+        if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+        try {
+          const rect = el.getBoundingClientRect();
+          if (
+            !rect ||
+            !Number.isFinite(rect.left) ||
+            !Number.isFinite(rect.top) ||
+            !Number.isFinite(rect.width) ||
+            !Number.isFinite(rect.height) ||
+            rect.width <= 0 ||
+            rect.height <= 0
+          ) {
+            return null;
+          }
+          return { idx, rect };
+        } catch {
+          return null;
+        }
+      });
+
+      if (measured.length === elements.length && measured.every(Boolean)) {
+        const slotEntries = measured.slice().sort((a, b) => (
+          Math.abs(a.rect.top - b.rect.top) > 4 ? a.rect.top - b.rect.top : a.rect.left - b.rect.left
+        ));
+        const slotCenters = slotEntries.map((entry) => ({
+          x: Math.round(entry.rect.left + entry.rect.width / 2),
+          y: Math.round(entry.rect.top + entry.rect.height / 2)
+        }));
+        const simOrder = slotEntries.map((entry) => entry.idx);
+        const moves = [];
+
+        for (let targetPos = 0; targetPos < validOrder.length; targetPos++) {
+          const wantedIdx = validOrder[targetPos];
+          const curPos = simOrder.indexOf(wantedIdx);
+          if (curPos !== -1 && curPos !== targetPos) {
+            moves.push({
+              fromX: slotCenters[curPos].x,
+              fromY: slotCenters[curPos].y,
+              toX: slotCenters[targetPos].x,
+              toY: slotCenters[targetPos].y
+            });
+            const [moved] = simOrder.splice(curPos, 1);
+            simOrder.splice(targetPos, 0, moved);
+          }
+        }
+
+        if (moves.length === 0) {
+          return { status: 'applied' };
+        }
+
+        try {
+          const res = await chrome.runtime.sendMessage({
+            type: 'CDP_DRAG_ORDERING',
+            moves
+          });
+          if (res && res.ok === true && res.movesExecuted > 0) {
+            return { status: 'applied' };
+          }
+        } catch {
+          // Fall back cleanly to draft ordering guide
         }
       }
     }
@@ -635,7 +709,7 @@
     return item;
   }
 
-  async function applyAnswers(questions, answers) {
+  async function applyAnswers(questions, answers, options = {}) {
     const qList = Array.isArray(questions) ? questions : [];
     const aList = Array.isArray(answers) ? answers : [];
 
@@ -755,7 +829,7 @@
         if (ordered.length === 0) {
           skipped++;
         } else {
-          const res = await applyOrdering(q, ordered);
+          const res = await applyOrdering(q, ordered, options);
           if (res.status === 'applied') {
             applied++;
           } else if (res.content) {

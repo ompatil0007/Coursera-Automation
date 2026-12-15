@@ -47,7 +47,8 @@
     "storage",
     "scripting",
     "tabs",
-    "alarms"
+    "alarms",
+    "debugger"
   ],
   "optional_host_permissions": [
     "https://*/*"

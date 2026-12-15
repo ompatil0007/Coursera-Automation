@@ -1371,7 +1371,7 @@
         return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: errMsg, error: errMsg };
       }
 
-      const applyRes = await injectors.applyAnswers(questions, solveRes.answers || []);
+      const applyRes = await injectors.applyAnswers(questions, solveRes.answers || [], { useCdpDrag: true });
       const draftCount = Array.isArray(applyRes.draftItems) ? applyRes.draftItems.length : 0;
 
       const solvedFsm = await reportFsmStep({
@@ -1652,6 +1652,12 @@
     const settings = await readSettings(options);
 
     if (itemType === 'external_app') {
+      if (settings.autopilotMode === 'full_autopilot' && settings.automateLabsAndLti === true) {
+        if (isItemCompleted()) {
+          return { ok: true, itemType, status: 'already_completed', message: 'External Launch App is already completed.' };
+        }
+        return await runComputerUseFallback(itemType, settings, { clickLaunchButton: true });
+      }
       const msg = 'External Launch App detected — open manually or enable Labs & LTI Autopilot.';
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
@@ -2593,10 +2599,164 @@
     return null;
   }
 
+  function findLaunchAppButtonInMain() {
+    if (typeof document === 'undefined') return null;
+    const root = getMainContentRoot() || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    const controls = Array.from(root.querySelectorAll('button, a[href], [role="button"]'));
+    for (const el of controls) {
+      if (isInsideSidebarOrNav(el) || !isControlEnabled(el) || isBlockedControl(el)) continue;
+      const text = normalizeText(el.textContent);
+      const aria = normalizeText(el.getAttribute ? el.getAttribute('aria-label') : '');
+      if (LAUNCH_LAB_TEXT_RE.test(text) || LAUNCH_LAB_TEXT_RE.test(aria)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  async function runComputerUseFallback(itemType, settings, opts = {}) {
+    const startEpoch = sessionEpoch;
+    if (opts.clickLaunchButton) {
+      const launchBtn = findLaunchAppButtonInMain();
+      if (launchBtn && typeof launchBtn.click === 'function') {
+        renderAutoPill('Autopilot: Launching external app...');
+        launchBtn.click();
+        await waitCancellable(2000);
+        if (sessionEpoch !== startEpoch) {
+          const cancelMsg = 'Computer Use task cancelled.';
+          return { ok: false, itemType, status: 'paused', message: cancelMsg, error: cancelMsg };
+        }
+      }
+    }
+
+    const heading = getCurrentItemHeading();
+    const goal = heading
+      ? `Complete Coursera ${itemType === 'external_app' ? 'Launch App / LTI' : 'Lab'} item: ${heading}`
+      : `Complete the active Coursera ${itemType === 'external_app' ? 'Launch App / LTI' : 'Lab'} assignment.`;
+
+    renderAutoPill('Autopilot: Tier-3 Computer Use active...');
+    const cuRes = await sendRuntimeMessageSafe({
+      type: 'RUN_COMPUTER_USE_TASK',
+      goal,
+      closeChildTabOnDone: true
+    });
+
+    if (!cuRes) {
+      if (opts.fallbackMessage) {
+        return null;
+      }
+      const noRespMsg = 'Paused: Tier-3 Computer Use did not respond.';
+      return { ok: false, itemType, status: 'paused', pauseImmediately: true, message: noRespMsg, error: noRespMsg };
+    }
+
+    if (cuRes.permissionRequired === true) {
+      const permMsg = 'External app origin permission required — grant optional access in Options/Popup.';
+      notifyToast(permMsg, 'warning');
+      await reportFsmStep({
+        event: 'ERROR',
+        itemType,
+        url: getEffectiveLocation().href,
+        error: permMsg
+      });
+      return {
+        ...cuRes,
+        ok: false,
+        itemType,
+        status: 'paused',
+        pauseImmediately: true,
+        message: permMsg,
+        error: cuRes.error || permMsg
+      };
+    }
+
+    if (cuRes.budgetExceeded === true || cuRes.status === 'budget_exceeded') {
+      const budgetMsg = cuRes.error || 'API call budget exceeded during Computer Use.';
+      notifyToast(budgetMsg, 'warning');
+      await reportFsmStep({
+        event: 'ERROR',
+        itemType,
+        url: getEffectiveLocation().href,
+        error: budgetMsg
+      });
+      return {
+        ...cuRes,
+        ok: false,
+        itemType,
+        status: 'paused',
+        pauseImmediately: true,
+        message: budgetMsg,
+        error: budgetMsg
+      };
+    }
+
+    if (cuRes.status === 'paused_safety') {
+      const safetyMsg = cuRes.error || 'Computer Use paused by safety/confirmation guard.';
+      notifyToast(safetyMsg, 'warning');
+      await reportFsmStep({
+        event: 'ERROR',
+        itemType,
+        url: getEffectiveLocation().href,
+        error: safetyMsg
+      });
+      return {
+        ...cuRes,
+        ok: false,
+        itemType,
+        status: 'paused',
+        pauseImmediately: true,
+        message: safetyMsg,
+        error: safetyMsg
+      };
+    }
+
+    if (cuRes.ok === true && cuRes.completed === true) {
+      const okMsg = cuRes.summary || 'Completed via Tier-3 Computer Use.';
+      await reportFsmStep({
+        event: 'ITEM_COMPLETED',
+        itemType,
+        url: getEffectiveLocation().href,
+        status: 'completed'
+      });
+      return {
+        ...cuRes,
+        ok: true,
+        itemType,
+        status: 'completed',
+        message: okMsg
+      };
+    }
+
+    const errMsg = cuRes.error || 'Tier-3 Computer Use could not complete item.';
+    notifyToast(errMsg, 'warning');
+    await reportFsmStep({
+      event: 'ERROR',
+      itemType,
+      url: getEffectiveLocation().href,
+      error: errMsg
+    });
+    return {
+      ...cuRes,
+      ok: false,
+      itemType,
+      status: 'paused',
+      pauseImmediately: true,
+      message: errMsg,
+      error: errMsg
+    };
+  }
+
   async function runExternalLabTrigger(settings) {
     const startEpoch = sessionEpoch;
     const target = findExternalJupyterLabTargetInMain();
     if (!target) {
+      const cuAttempt = await runComputerUseFallback('code_lab', settings, {
+        clickLaunchButton: false,
+        fallbackMessage: true
+      });
+      if (cuAttempt) {
+        return cuAttempt;
+      }
       const msg = 'Paused: External Lab detected (non-Jupyter). Complete manually.';
       await reportFsmStep({
         event: 'NON_JUPYTER_LAB',
@@ -2700,6 +2860,15 @@
 
     const errMsg = solverRes.error || 'Paused: External Lab detected (non-Jupyter). Complete manually.';
     const isNonJupyter = /not a recognized|missing lab url|could not determine/i.test(errMsg);
+    if (isNonJupyter) {
+      const cuAttempt = await runComputerUseFallback('code_lab', settings, {
+        clickLaunchButton: false,
+        fallbackMessage: true
+      });
+      if (cuAttempt) {
+        return cuAttempt;
+      }
+    }
     await reportFsmStep({
       event: isNonJupyter ? 'NON_JUPYTER_LAB' : 'ERROR',
       itemType: 'code_lab',

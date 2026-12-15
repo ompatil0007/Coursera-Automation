@@ -1,7 +1,7 @@
-importScripts('defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js', 'bg/autopilot_fsm.js', 'bg/jupyter_solver.js');
+importScripts('defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js', 'bg/autopilot_fsm.js', 'bg/jupyter_solver.js', 'bg/cdp_controller.js', 'bg/computer_use_agent.js');
 
 const { DEFAULT_SETTINGS, validateApiKey, normalizeSettings } = CourseraSolverDefaults;
-const { promptBuilder, responseParser, autopilotFsm, jupyterSolver } = CQS_BG;
+const { promptBuilder, responseParser, autopilotFsm, jupyterSolver, cdpController, computerUseAgent } = CQS_BG;
 
 const AUTOPILOT_ALARM_NAME = 'cqs-autopilot-heartbeat';
 
@@ -160,16 +160,18 @@ async function callGemini(apiKey, model, prompt, timeoutMs, options = {}) {
     });
   }
 
-  const body = {
-    contents: [
-      {
-        role: 'user',
-        parts: userParts
-      }
-    ],
-    generationConfig
-  };
-  if (typeof options.systemPrompt === 'string' && options.systemPrompt.trim()) {
+  const body = options.rawBody && typeof options.rawBody === 'object'
+    ? options.rawBody
+    : {
+        contents: [
+          {
+            role: 'user',
+            parts: userParts
+          }
+        ],
+        generationConfig
+      };
+  if (!options.rawBody && typeof options.systemPrompt === 'string' && options.systemPrompt.trim()) {
     body.systemInstruction = {
       parts: [{ text: options.systemPrompt.trim() }]
     };
@@ -195,6 +197,9 @@ async function callGemini(apiKey, model, prompt, timeoutMs, options = {}) {
   }
 
   const data = await response.json();
+  if (options.rawResponse === true) {
+    return data;
+  }
   const content = data?.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!content) {
     throw new Error('Gemini API returned an empty response.');
@@ -522,7 +527,21 @@ async function handleStopAutopilot(message, sender) {
     return { ok: false, error: 'No target tab found.' };
   }
   const reason = (message && message.reason) || 'Autopilot stopped.';
+  if (computerUseAgent && typeof computerUseAgent.abortTask === 'function') {
+    computerUseAgent.abortTask(tab.id);
+  }
+  if (cdpController && typeof cdpController.detach === 'function') {
+    await cdpController.detach(tab.id);
+  }
   let session = await autopilotFsm.getSession(tab.id);
+  if (session && typeof session.childTabId === 'number') {
+    if (computerUseAgent && typeof computerUseAgent.abortTask === 'function') {
+      computerUseAgent.abortTask(session.childTabId);
+    }
+    if (cdpController && typeof cdpController.detach === 'function') {
+      await cdpController.detach(session.childTabId);
+    }
+  }
   if (session) {
     session.state = 'PAUSED';
     session.lastError = message && message.isError ? reason : null;
@@ -791,6 +810,271 @@ async function handleRunJupyterSolver(message, sender) {
   return result;
 }
 
+if (chrome.debugger && chrome.debugger.onDetach && typeof chrome.debugger.onDetach.addListener === 'function') {
+  chrome.debugger.onDetach.addListener((source) => {
+    if (cdpController && typeof cdpController.handleExternalDetach === 'function') {
+      cdpController.handleExternalDetach(source);
+    }
+  });
+}
+
+async function handleRunComputerUseTask(message, sender) {
+  if (!computerUseAgent || typeof computerUseAgent.runTask !== 'function' || !cdpController) {
+    return {
+      ok: false,
+      status: 'failed',
+      completed: false,
+      turnsUsed: 0,
+      error: 'Tier-3 Computer Use or CDP controller module is not loaded.'
+    };
+  }
+
+  const senderTabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+  let session = senderTabId !== null ? await findSessionForTab(senderTabId) : null;
+
+  let targetTabId = typeof message?.tabId === 'number' && Number.isFinite(message.tabId)
+    ? message.tabId
+    : null;
+  if (targetTabId === null && session && typeof session.childTabId === 'number') {
+    targetTabId = session.childTabId;
+  }
+  if (targetTabId === null && senderTabId !== null) {
+    targetTabId = senderTabId;
+  }
+  if (targetTabId === null && chrome.tabs && typeof chrome.tabs.query === 'function') {
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (activeTab && typeof activeTab.id === 'number') {
+      targetTabId = activeTab.id;
+    }
+  }
+  if (!session && targetTabId !== null) {
+    session = await findSessionForTab(targetTabId);
+  }
+  if (targetTabId === null) {
+    return {
+      ok: false,
+      status: 'failed',
+      completed: false,
+      turnsUsed: 0,
+      error: 'No target tab found for Computer Use task.'
+    };
+  }
+
+  let tabUrl = typeof message?.url === 'string' ? message.url.trim() : '';
+  if (chrome.tabs && typeof chrome.tabs.get === 'function') {
+    try {
+      const tab = await chrome.tabs.get(targetTabId);
+      if (tab && typeof tab.url === 'string' && tab.url.trim()) {
+        tabUrl = tab.url.trim();
+      }
+    } catch {
+      // Keep fallback tabUrl if available
+    }
+  }
+
+  let parsedOrigin = '';
+  try {
+    const parsedUrl = new URL(tabUrl);
+    if (parsedUrl.protocol !== 'https:') {
+      return {
+        ok: false,
+        status: 'failed',
+        completed: false,
+        turnsUsed: 0,
+        error: 'Computer Use only supports active HTTPS tabs.'
+      };
+    }
+    parsedOrigin = parsedUrl.origin;
+  } catch {
+    return {
+      ok: false,
+      status: 'failed',
+      completed: false,
+      turnsUsed: 0,
+      error: 'Could not determine valid HTTPS URL for target tab.'
+    };
+  }
+
+  const settings = await getSettings();
+  const candidateGeminiKeys = [settings.geminiApiKey, settings.geminiBackupApiKey]
+    .map((k) => (k || '').trim())
+    .filter((k) => k && validateApiKey('gemini', k).valid);
+
+  if (candidateGeminiKeys.length === 0) {
+    return {
+      ok: false,
+      status: 'failed',
+      completed: false,
+      turnsUsed: 0,
+      error: 'A valid Gemini API key is required for Tier-3 Computer Use.'
+    };
+  }
+
+  if (!isCourseraUrl(tabUrl) && chrome.permissions && typeof chrome.permissions.contains === 'function') {
+    let hasPermission = false;
+    try {
+      hasPermission = await chrome.permissions.contains({ origins: [`${parsedOrigin}/*`] });
+    } catch {
+      hasPermission = false;
+    }
+    if (!hasPermission) {
+      return {
+        ok: false,
+        status: 'paused',
+        completed: false,
+        turnsUsed: 0,
+        permissionRequired: true,
+        origin: parsedOrigin,
+        error: 'Optional host permission required for external app origin.'
+      };
+    }
+  }
+
+  const budgetTabId = session ? session.parentTabId : targetTabId;
+  if (session && autopilotFsm.isSessionActive(session)) {
+    if (session.apiCallsUsed >= settings.maxApiCallsPerRun) {
+      session.state = 'PAUSED';
+      session.lastError = `API call budget limit reached (${session.apiCallsUsed}/${settings.maxApiCallsPerRun}).`;
+      autopilotFsm.appendLog(session, 'warn', session.lastError);
+      await autopilotFsm.saveSession(session);
+      await syncAutopilotAlarm();
+      return {
+        ok: false,
+        status: 'budget_exceeded',
+        completed: false,
+        budgetExceeded: true,
+        turnsUsed: 0,
+        error: session.lastError
+      };
+    }
+    autopilotFsm.appendLog(session, 'info', `Starting Tier-3 Computer Use on tab ${targetTabId} (${parsedOrigin}).`);
+    await autopilotFsm.saveSession(session);
+  }
+
+  const cuModel = (typeof message?.model === 'string' && message.model.trim()) || settings.geminiModel;
+  const callGeminiApi = async (requestBody) => {
+    return await callGeminiWithFailover(
+      candidateGeminiKeys,
+      cuModel,
+      '',
+      settings.requestTimeoutMs,
+      { rawBody: requestBody, rawResponse: true }
+    );
+  };
+
+  const recordApiCall = async () => {
+    if (!session || !autopilotFsm || !autopilotFsm.isSessionActive(session)) {
+      return { ok: true, budgetExceeded: false };
+    }
+    const res = await autopilotFsm.recordApiCall(budgetTabId, 1, settings.maxApiCallsPerRun);
+    if (res && res.budgetExceeded) {
+      await syncAutopilotAlarm();
+      return {
+        ok: false,
+        budgetExceeded: true,
+        error: `API call budget exceeded (${res.apiCallsUsed}/${settings.maxApiCallsPerRun}).`
+      };
+    }
+    return { ok: true, budgetExceeded: false };
+  };
+
+  const result = await computerUseAgent.runTask({
+    tabId: targetTabId,
+    goal: message?.goal,
+    settings,
+    maxTurns: message?.maxTurns,
+    cdp: cdpController,
+    callGeminiApi,
+    recordApiCall
+  });
+
+  if (session) {
+    const refreshed = await autopilotFsm.getSession(session.parentTabId);
+    if (refreshed) {
+      if (message?.closeChildTabOnDone === true && result.completed && refreshed.childTabId === targetTabId) {
+        try {
+          if (chrome.tabs && typeof chrome.tabs.remove === 'function') {
+            await chrome.tabs.remove(targetTabId);
+          }
+        } catch {
+          // Ignore tab close failure if user already closed child tab
+        }
+        refreshed.childTabId = null;
+        autopilotFsm.appendLog(refreshed, 'info', `Closed child tab ${targetTabId} after Computer Use completion.`);
+      }
+      const level = result.ok ? 'info' : 'warn';
+      const summaryMsg = result.ok
+        ? `Computer Use completed in ${result.turnsUsed} turn(s): ${result.summary || 'done'}`
+        : `Computer Use stopped (${result.status}): ${result.error || 'incomplete'}`;
+      autopilotFsm.appendLog(refreshed, level, summaryMsg);
+      await autopilotFsm.saveSession(refreshed);
+    }
+  }
+
+  return {
+    ok: Boolean(result.ok),
+    status: result.status || (result.ok ? 'completed' : 'failed'),
+    completed: Boolean(result.completed),
+    turnsUsed: Number.isFinite(result.turnsUsed) ? result.turnsUsed : 0,
+    ...(result.summary ? { summary: result.summary } : {}),
+    ...(result.budgetExceeded ? { budgetExceeded: true } : {}),
+    ...(result.error ? { error: result.error } : {})
+  };
+}
+
+async function handleCdpDragOrdering(message, sender) {
+  if (!cdpController) {
+    return { ok: false, movesExecuted: 0, error: 'CDP controller unavailable.' };
+  }
+
+  const targetTabId = typeof message?.tabId === 'number' && Number.isFinite(message.tabId)
+    ? message.tabId
+    : (sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null);
+  if (targetTabId === null) {
+    return { ok: false, movesExecuted: 0, error: 'No target tab found for CDP drag ordering.' };
+  }
+
+  let tabUrl = sender && sender.tab && typeof sender.tab.url === 'string' ? sender.tab.url : '';
+  if (!tabUrl && chrome.tabs && typeof chrome.tabs.get === 'function') {
+    try {
+      const tab = await chrome.tabs.get(targetTabId);
+      tabUrl = tab && typeof tab.url === 'string' ? tab.url : '';
+    } catch {
+      tabUrl = '';
+    }
+  }
+  if (!isCourseraUrl(tabUrl)) {
+    return { ok: false, movesExecuted: 0, error: 'Refused CDP drag ordering outside Coursera HTTPS origin.' };
+  }
+
+  const moves = Array.isArray(message?.moves)
+    ? message.moves.filter(
+        (m) => m && [m.fromX, m.fromY, m.toX, m.toY].every((v) => typeof v === 'number' && Number.isFinite(v))
+      )
+    : [];
+  if (moves.length === 0) {
+    return { ok: false, movesExecuted: 0, error: 'No valid drag moves provided.' };
+  }
+
+  let movesExecuted = 0;
+  try {
+    await cdpController.attach(targetTabId);
+    for (const move of moves) {
+      await cdpController.dragAndDrop(targetTabId, move.fromX, move.fromY, move.toX, move.toY, move.steps || 12);
+      movesExecuted++;
+    }
+    return { ok: true, movesExecuted };
+  } catch (err) {
+    return {
+      ok: false,
+      movesExecuted,
+      error: err && err.message ? err.message : String(err)
+    };
+  } finally {
+    await cdpController.detach(targetTabId);
+  }
+}
+
 if (chrome.tabs && chrome.tabs.onCreated) {
   chrome.tabs.onCreated.addListener(async (tab) => {
     if (!tab || typeof tab.id !== 'number' || typeof tab.openerTabId !== 'number') return;
@@ -838,9 +1122,24 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
 
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener(async (tabId) => {
+    if (computerUseAgent && typeof computerUseAgent.abortTask === 'function') {
+      computerUseAgent.abortTask(tabId);
+    }
+    if (cdpController && typeof cdpController.detach === 'function') {
+      await cdpController.detach(tabId);
+    }
     const sessions = await autopilotFsm.getAllSessions();
+    const parentSession = sessions[String(tabId)];
     const isParentSession = Object.prototype.hasOwnProperty.call(sessions, String(tabId));
     if (isParentSession) {
+      if (parentSession && typeof parentSession.childTabId === 'number') {
+        if (computerUseAgent && typeof computerUseAgent.abortTask === 'function') {
+          computerUseAgent.abortTask(parentSession.childTabId);
+        }
+        if (cdpController && typeof cdpController.detach === 'function') {
+          await cdpController.detach(parentSession.childTabId);
+        }
+      }
       await autopilotFsm.deleteSession(tabId);
     }
     for (const session of Object.values(sessions)) {
@@ -954,6 +1253,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         passed: false,
         solvedCells: 0,
         attemptsUsed: 0,
+        error: err && err.message ? err.message : String(err)
+      }));
+    return true;
+  }
+
+  if (message.type === 'RUN_COMPUTER_USE_TASK') {
+    handleRunComputerUseTask(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({
+        ok: false,
+        status: 'failed',
+        completed: false,
+        turnsUsed: 0,
+        error: err && err.message ? err.message : String(err)
+      }));
+    return true;
+  }
+
+  if (message.type === 'CDP_DRAG_ORDERING') {
+    handleCdpDragOrdering(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({
+        ok: false,
+        movesExecuted: 0,
         error: err && err.message ? err.message : String(err)
       }));
     return true;
