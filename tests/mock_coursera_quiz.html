@@ -1,0 +1,851 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Coursera Quiz Solver v4.0.0 — All-8-Types Offline Test Sandbox</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --border: #d9e0ea;
+      --text: #1f2937;
+      --muted: #64748b;
+      --coursera-blue: #0056d2;
+      --coursera-blue-dark: #00419e;
+      --accent: #4f46e5;
+      --success-bg: #ecfdf5;
+      --success-border: #10b981;
+      --success-text: #065f46;
+      --warn-bg: #fffbeb;
+      --warn-border: #f59e0b;
+      --warn-text: #92400e;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+
+    /* Local Dry-Run Test Bar */
+    .dry-run-bar {
+      position: sticky;
+      top: 0;
+      z-index: 1000;
+      background: linear-gradient(135deg, #0f172a, #1e1b4b);
+      color: #f8fafc;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.25);
+      padding: 14px 20px;
+    }
+
+    .dry-run-inner {
+      max-width: 960px;
+      margin: 0 auto;
+    }
+
+    .dry-run-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .dry-run-title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .dry-run-subtitle {
+      font-size: 12px;
+      color: #cbd5e1;
+      margin-top: 2px;
+    }
+
+    .dry-run-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .bar-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s ease, background 0.15s ease, opacity 0.15s ease;
+    }
+
+    .bar-btn:hover:not(:disabled) {
+      transform: translateY(-1px);
+    }
+
+    .bar-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .bar-btn-primary {
+      background: #4f46e5;
+      color: #ffffff;
+      border-color: #6366f1;
+    }
+
+    .bar-btn-primary:hover:not(:disabled) {
+      background: #4338ca;
+    }
+
+    .bar-btn-secondary {
+      background: rgba(255, 255, 255, 0.1);
+      color: #f8fafc;
+    }
+
+    .bar-btn-secondary:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.18);
+    }
+
+    .dry-run-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 10px;
+      font-size: 12px;
+      align-items: center;
+    }
+
+    .status-pill {
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      padding: 4px 10px;
+      border-radius: 999px;
+      color: #e2e8f0;
+    }
+
+    .harness-drafts-panel {
+      margin-top: 12px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 10px;
+      padding: 12px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+
+    .harness-drafts-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .harness-drafts-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 10px;
+    }
+
+    .harness-draft-card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .harness-draft-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .harness-draft-badge {
+      font-size: 11px;
+      font-weight: 700;
+      color: #c7d2fe;
+    }
+
+    .cap-pill {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 999px;
+    }
+
+    .cap-yes {
+      background: rgba(16, 185, 129, 0.2);
+      color: #6ee7b7;
+    }
+
+    .cap-no {
+      background: rgba(245, 158, 11, 0.2);
+      color: #fcd34d;
+    }
+
+    .harness-draft-preview {
+      font-size: 12px;
+      color: #e2e8f0;
+      font-weight: 600;
+    }
+
+    .harness-draft-note {
+      font-size: 11px;
+      color: #94a3b8;
+    }
+
+    .harness-draft-content {
+      margin: 0;
+      padding: 8px;
+      background: #0f172a;
+      border-radius: 6px;
+      font-size: 11px;
+      color: #f1f5f9;
+      white-space: pre-wrap;
+      max-height: 110px;
+      overflow-y: auto;
+    }
+
+    .harness-draft-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .harness-draft-actions .bar-btn {
+      padding: 5px 10px;
+      font-size: 12px;
+    }
+
+    /* Quiz Page Layout */
+    .quiz-shell {
+      max-width: 960px;
+      margin: 24px auto 64px;
+      padding: 0 20px;
+    }
+
+    .quiz-header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 24px;
+      margin-bottom: 20px;
+    }
+
+    .quiz-header h1 {
+      margin: 0 0 6px;
+      font-size: 22px;
+      color: #0f172a;
+    }
+
+    .quiz-header p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .question-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 24px;
+      margin-bottom: 18px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+
+    .q-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--coursera-blue);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .q-route-tag {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #eef2ff;
+      color: #3730a3;
+      text-transform: none;
+      letter-spacing: 0;
+    }
+
+    .q-prompt {
+      margin: 0 0 14px;
+      font-size: 15px;
+      font-weight: 600;
+      color: #111827;
+    }
+
+    .option-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .option-label {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      cursor: pointer;
+      background: #fafcff;
+    }
+
+    .option-label:hover {
+      border-color: var(--coursera-blue);
+    }
+
+    .blank-group {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+    }
+
+    .blank-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .blank-row label {
+      font-size: 13px;
+      font-weight: 600;
+      color: #334155;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    select,
+    textarea {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      font-size: 14px;
+      font-family: inherit;
+      background: #ffffff;
+    }
+
+    .capture-badge {
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: #f1f5f9;
+      color: #475569;
+      border: 1px solid #e2e8f0;
+    }
+
+    .capture-badge.captured {
+      background: var(--success-bg);
+      color: var(--success-text);
+      border-color: var(--success-border);
+      font-weight: 600;
+    }
+
+    /* ARIA Dropdown */
+    .aria-dropdown-wrap {
+      position: relative;
+      max-width: 380px;
+    }
+
+    .aria-combo-btn {
+      width: 100%;
+      text-align: left;
+      padding: 10px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      background: #ffffff;
+      font-size: 14px;
+      cursor: pointer;
+    }
+
+    .aria-portal-root {
+      max-width: 960px;
+      margin: 0 auto 24px;
+      padding: 0 20px;
+    }
+
+    .aria-listbox {
+      list-style: none;
+      margin: 6px 0 0;
+      padding: 6px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      background: #ffffff;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+      max-width: 380px;
+    }
+
+    .aria-option {
+      padding: 8px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+
+    .aria-option:hover,
+    .aria-option[aria-selected="true"] {
+      background: #e0e7ff;
+      color: #312e81;
+      font-weight: 600;
+    }
+
+    /* Ordering lists */
+    .order-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .order-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #f8fafc;
+    }
+
+    .order-row select {
+      width: 110px;
+    }
+
+    .sortable-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border: 1px dashed #94a3b8;
+      border-radius: 8px;
+      background: #fffbeb;
+      cursor: grab;
+    }
+
+    /* Math / KaTeX & MathQuill */
+    .katex-mathml {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+    }
+
+    .katex-html {
+      display: inline-block;
+      padding: 2px 6px;
+      background: #f1f5f9;
+      border-radius: 4px;
+      font-family: "Cambria Math", Georgia, serif;
+    }
+
+    .mq-editable-field {
+      min-height: 44px;
+      padding: 10px 12px;
+      border: 1px solid #94a3b8;
+      border-radius: 8px;
+      background: #fdfcff;
+      font-family: "Cambria Math", Georgia, serif;
+      color: #64748b;
+    }
+
+    /* Essay ProseMirror */
+    .ProseMirror {
+      min-height: 110px;
+      padding: 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      background: #ffffff;
+    }
+
+    .ProseMirror:focus {
+      outline: 2px solid #6366f1;
+    }
+
+    .ProseMirror p {
+      margin: 0 0 8px;
+    }
+
+    .hint-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .hint-chip {
+      background: #f1f5f9;
+      padding: 3px 8px;
+      border-radius: 6px;
+    }
+
+    pre.starter-code {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      overflow-x: auto;
+      margin: 0 0 12px;
+    }
+
+    .lab-iframe {
+      width: 100%;
+      height: 150px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      background: #f8fafc;
+    }
+
+    .submit-footer {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 24px;
+    }
+
+    .coursera-submit-btn {
+      background: var(--coursera-blue);
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 12px 22px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: not-allowed;
+      opacity: 0.75;
+    }
+  </style>
+</head>
+<body>
+  <!-- Local Dry-Run Test Bar -->
+  <header class="dry-run-bar">
+    <div class="dry-run-inner">
+      <div class="dry-run-top">
+        <div>
+          <div class="dry-run-title">Coursera Quiz Solver v4.0.0 — Offline All-8-Types Test Sandbox</div>
+          <div class="dry-run-subtitle">Exercises real content/dom_utils.js, extractors.js, injectors.js &amp; content.js with a 0-token local chrome.runtime shim.</div>
+        </div>
+        <div class="dry-run-controls">
+          <button type="button" id="runMockSolveBtn" class="bar-btn bar-btn-primary">Run Local Mock Solve (0 API Tokens)</button>
+          <button type="button" id="resetSandboxBtn" class="bar-btn bar-btn-secondary">Reset Page</button>
+        </div>
+      </div>
+      <div class="dry-run-meta">
+        <span id="harnessStatus" class="status-pill">Ready. Click "Run Local Mock Solve (0 API Tokens)" to test all 8 types.</span>
+        <span id="harnessPayloadSummary" class="status-pill">Not yet extracted</span>
+      </div>
+      <section id="harnessDraftsPanel" class="harness-drafts-panel" hidden>
+        <div class="harness-drafts-header">
+          <span id="harnessDraftsTitle">Draft &amp; Review Queue (0)</span>
+          <button type="button" id="clearHarnessDraftsBtn" class="bar-btn bar-btn-secondary">Clear Drafts</button>
+        </div>
+        <div id="harnessDraftsList" class="harness-drafts-list"></div>
+      </section>
+    </div>
+  </header>
+
+  <main class="quiz-shell">
+    <div class="quiz-header">
+      <h1>Mock Coursera Graded Assessment (All 8 Question &amp; Assignment Types)</h1>
+      <p>Contains 13 realistic Coursera DOM containers covering every auto-fill and Draft &amp; Review variant.</p>
+    </div>
+
+    <!-- 1. single_choice -->
+    <section class="question-card" data-testid="part-Submission_MultipleChoiceQuestion">
+      <div class="q-meta">
+        <span>Type 1 · single_choice</span>
+        <span class="q-route-tag">Auto-Fill (Radio)</span>
+      </div>
+      <p class="q-prompt">1. What is the worst-case time complexity of Merge Sort on an array of n elements?</p>
+      <div class="option-list" role="radiogroup" aria-label="Merge Sort complexity">
+        <label class="option-label"><input type="radio" name="q0" value="o1"> O(n)</label>
+        <label class="option-label"><input type="radio" name="q0" value="o2"> O(n^2)</label>
+        <label class="option-label"><input type="radio" name="q0" value="o3"> O(n log n)</label>
+        <label class="option-label"><input type="radio" name="q0" value="o4"> O(log n)</label>
+      </div>
+    </section>
+
+    <!-- 2. multi_choice -->
+    <section class="question-card" data-testid="part-Submission_CheckboxQuestion">
+      <div class="q-meta">
+        <span>Type 2 · multi_choice</span>
+        <span class="q-route-tag">Auto-Fill (Checkbox + Uncheck Wrong)</span>
+      </div>
+      <p class="q-prompt">2. Select all prime numbers from the list below. (First wrong option is pre-checked to test unchecking.)</p>
+      <div class="option-list">
+        <label class="option-label"><input type="checkbox" name="q1" value="4" checked> 4 (pre-checked wrong option)</label>
+        <label class="option-label"><input type="checkbox" name="q1" value="2"> 2</label>
+        <label class="option-label"><input type="checkbox" name="q1" value="3"> 3</label>
+        <label class="option-label"><input type="checkbox" name="q1" value="9"> 9</label>
+      </div>
+    </section>
+
+    <!-- 3. short_answer (multi-blank) -->
+    <section class="question-card" data-testid="part-Submission_TextQuestion">
+      <div class="q-meta">
+        <span>Type 3 · short_answer (Multi-Blank)</span>
+        <span class="q-route-tag">Auto-Fill + React Bubbling Events</span>
+      </div>
+      <p class="q-prompt">3. Specify the secure HTTP protocol name and its default TCP port number.</p>
+      <div class="blank-group" role="group">
+        <div class="blank-row">
+          <label for="sa-protocol">Application-layer protocol</label>
+          <input id="sa-protocol" type="text" placeholder="e.g. HTTPS">
+          <div id="react-capture-0" class="capture-badge">Waiting for bubbling input/change event...</div>
+        </div>
+        <div class="blank-row">
+          <label for="sa-port">Default TLS port</label>
+          <input id="sa-port" type="number" placeholder="e.g. 443">
+          <div id="react-capture-1" class="capture-badge">Waiting for bubbling input/change event...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4A. dropdown (native select) -->
+    <section class="question-card" data-testid="part-Submission_DropdownNativeQuestion">
+      <div class="q-meta">
+        <span>Type 4A · dropdown (Native &lt;select&gt;)</span>
+        <span class="q-route-tag">Auto-Fill (Skips Disabled Placeholder)</span>
+      </div>
+      <p class="q-prompt">4A. Choose the average-case lookup time complexity of Binary Search in a sorted array.</p>
+      <div role="group">
+        <label for="native-select-q3">Time Complexity</label>
+        <select id="native-select-q3" aria-label="Time Complexity">
+          <option value="" disabled selected>Select an option...</option>
+          <option value="o1">O(1)</option>
+          <option value="on">O(n)</option>
+          <option value="ologn">O(log n)</option>
+          <option value="on2">O(n^2)</option>
+        </select>
+      </div>
+    </section>
+
+    <!-- 4B. dropdown (Custom ARIA combobox) -->
+    <section class="question-card" data-testid="part-Submission_DropdownAriaQuestion">
+      <div class="q-meta">
+        <span>Type 4B · dropdown (Custom ARIA Combobox)</span>
+        <span class="q-route-tag">Auto-Fill (Portal Listbox Click)</span>
+      </div>
+      <p class="q-prompt">4B. Which CPU scheduling policy minimizes average waiting time for a known batch of jobs?</p>
+      <div class="aria-dropdown-wrap" role="group">
+        <button
+          type="button"
+          id="aria-combo-q4"
+          class="aria-combo-btn"
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="aria-listbox-q4"
+          aria-label="Scheduling policy"
+        >Choose scheduling algorithm...</button>
+        <div id="aria-combo-status" class="capture-badge" style="margin-top:8px;">Waiting for ARIA selection...</div>
+      </div>
+    </section>
+
+    <!-- 5A. ordering (deterministic select rank pickers) -->
+    <section class="question-card" data-testid="part-Submission_OrderQuestion">
+      <div class="q-meta">
+        <span>Type 5A · ordering (Rank &lt;select&gt; Pickers)</span>
+        <span class="q-route-tag">Auto-Fill (Deterministic)</span>
+      </div>
+      <p class="q-prompt">5A. Rank these HTTP request-handling steps from first (1) to last (3).</p>
+      <ul class="order-list" data-testid="order-rank-list">
+        <li class="order-row">
+          <span>Send HTTP response to client</span>
+          <select aria-label="Rank for Send HTTP response">
+            <option value="" disabled selected>Select rank</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+          </select>
+        </li>
+        <li class="order-row">
+          <span>Resolve DNS and open TCP connection</span>
+          <select aria-label="Rank for Resolve DNS">
+            <option value="" disabled selected>Select rank</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+          </select>
+        </li>
+        <li class="order-row">
+          <span>Authenticate request on server</span>
+          <select aria-label="Rank for Authenticate request">
+            <option value="" disabled selected>Select rank</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+          </select>
+        </li>
+      </ul>
+    </section>
+
+    <!-- 5B. ordering (sortable / drag-only) -->
+    <section class="question-card" data-testid="part-Submission_OrderSortableQuestion">
+      <div class="q-meta">
+        <span>Type 5B · ordering (Drag-Only Sortable)</span>
+        <span class="q-route-tag">Draft &amp; Review</span>
+      </div>
+      <p class="q-prompt">5B. Arrange the software release lifecycle stages in chronological order.</p>
+      <ul class="order-list" aria-roledescription="sortable">
+        <li class="sortable-row" aria-roledescription="sortable" draggable="true">Deploy to production</li>
+        <li class="sortable-row" aria-roledescription="sortable" draggable="true">Design architecture</li>
+        <li class="sortable-row" aria-roledescription="sortable" draggable="true">Implement and test</li>
+      </ul>
+    </section>
+
+    <!-- 6A. math (KaTeX + standard text input -> Auto-Fill) -->
+    <section class="question-card" data-testid="part-Submission_MathInputQuestion">
+      <div class="q-meta">
+        <span>Type 6A · math (KaTeX + Standard Input)</span>
+        <span class="q-route-tag">Auto-Fill</span>
+      </div>
+      <p class="q-prompt">
+        6A. Evaluate the definite integral
+        <span class="katex">
+          <span class="katex-mathml">
+            <math><semantics><mrow><msubsup><mo>∫</mo><mn>0</mn><mn>1</mn></msubsup><msup><mi>x</mi><mn>2</mn></msup><mspace width="0.1667em"></mspace><mi>d</mi><mi>x</mi></mrow><annotation encoding="application/x-tex">\int_0^1 x^2 \, dx</annotation></semantics></math>
+          </span>
+          <span class="katex-html" aria-hidden="true">∫₀¹ x² dx</span>
+        </span>
+        as an exact fraction.
+      </p>
+      <div data-testid="math-input-group" role="group">
+        <label for="math-std-input">Exact fraction value</label>
+        <input id="math-std-input" type="text" placeholder="e.g. 1/3">
+      </div>
+    </section>
+
+    <!-- 6B. math (MathQuill custom widget -> Draft & Review) -->
+    <section class="question-card" data-testid="part-Submission_MathQuillQuestion">
+      <div class="q-meta">
+        <span>Type 6B · math (MathQuill .mq-editable-field)</span>
+        <span class="q-route-tag">Draft &amp; Review</span>
+      </div>
+      <p class="q-prompt">
+        6B. Compute the derivative
+        <span class="katex">
+          <span class="katex-mathml">
+            <math><semantics><mrow><mfrac><mi>d</mi><mrow><mi>d</mi><mi>x</mi></mrow></mfrac><mo>(</mo><msup><mi>x</mi><mn>3</mn></msup><mo>+</mo><mn>2</mn><mi>x</mi><mo>)</mo></mrow><annotation encoding="application/x-tex">\frac{d}{dx}(x^3 + 2x)</annotation></semantics></math>
+          </span>
+          <span class="katex-html" aria-hidden="true">d/dx (x³ + 2x)</span>
+        </span>
+        in the equation editor.
+      </p>
+      <div class="mq-editable-field" role="textbox" tabindex="0" aria-label="MathQuill equation editor">
+        (MathQuill custom widget — requires manual entry)
+      </div>
+    </section>
+
+    <!-- 7A. essay (ProseMirror contenteditable) -->
+    <section class="question-card" data-testid="part-Submission_EssayQuestion">
+      <div class="q-meta">
+        <span>Type 7A · essay (.ProseMirror Rich Editor)</span>
+        <span class="q-route-tag">Draft &amp; Review + On-Demand Insert</span>
+      </div>
+      <p class="q-prompt">7A. Explain the bias-variance tradeoff in supervised machine learning and how cross-validation helps diagnose it.</p>
+      <div class="hint-bar">
+        <span class="hint-chip" data-testid="essay-rubric">Rubric: Contrast underfitting vs overfitting and mention regularization.</span>
+        <span class="hint-chip" data-testid="essay-word-limit">Word limit: 150-250 words</span>
+      </div>
+      <div contenteditable="true" class="ProseMirror" aria-label="Essay rich text editor"></div>
+    </section>
+
+    <!-- 7B. discussion (Graded Discussion Prompt) -->
+    <section class="question-card rc-DiscussionPrompt" data-testid="discussion-prompt">
+      <div class="q-meta">
+        <span>Type 7B · discussion (Graded Discussion Prompt)</span>
+        <span class="q-route-tag">Draft &amp; Review + On-Demand Insert</span>
+      </div>
+      <p class="q-prompt">7B. Discussion: What safeguards should engineers implement before deploying a predictive model into a high-stakes domain?</p>
+      <div role="group">
+        <label for="discussion-textarea">Your discussion response</label>
+        <textarea id="discussion-textarea" rows="5" placeholder="Write your graded discussion post..."></textarea>
+      </div>
+    </section>
+
+    <!-- 8A. code_block (.rc-CodeBlock with in-page textarea -> canInsert: true) -->
+    <section class="question-card rc-CodeBlock" data-testid="code-block-container">
+      <div class="q-meta">
+        <span>Type 8A · code_block (.rc-CodeBlock + &lt;textarea&gt;)</span>
+        <span class="q-route-tag">Draft &amp; Review + On-Demand Insert (canInsert: true)</span>
+      </div>
+      <p class="q-prompt">8A. Implement <code>two_sum(nums, target)</code> in Python returning indices of the two numbers that add up to <code>target</code>.</p>
+      <pre class="starter-code"><code class="language-python">def two_sum(nums, target):
+    # Write your O(n) hash map solution
+    pass</code></pre>
+      <div role="group">
+        <label for="code-block-textarea">Python Solution Editor</label>
+        <textarea id="code-block-textarea" rows="6" aria-label="Python solution editor" placeholder="Click Insert Draft in the test bar above to populate..."></textarea>
+      </div>
+    </section>
+
+    <!-- 8B. lab (Cross-origin simulated Lab iframe -> canInsert: false) -->
+    <section class="question-card" data-testid="part-Submission_LabQuestion">
+      <div class="q-meta">
+        <span>Type 8B · lab (Cross-Origin Jupyter &lt;iframe&gt;)</span>
+        <span class="q-route-tag">Draft &amp; Review (canInsert: false, Copy-only)</span>
+      </div>
+      <p class="q-prompt">8B. Complete the vectorized <code>gradient_descent</code> function inside the external Coursera Jupyter Lab workspace.</p>
+      <iframe
+        class="lab-iframe"
+        src="https://labs.coursera.org/notebooks/lab-demo"
+        title="Simulated Coursera Jupyter Lab"
+        srcdoc="<!DOCTYPE html><html><body style='font-family:monospace;padding:12px;background:#f8fafc;color:#334155;'><strong>Simulated Cross-Origin Lab Iframe (labs.coursera.org)</strong><pre># In [1]:\ndef gradient_descent(X, y, lr=0.01, epochs=100):\n    # TODO: implement inside Jupyter Lab</pre></body></html>"
+      ></iframe>
+    </section>
+
+    <div class="submit-footer">
+      <button type="button" class="coursera-submit-btn" disabled>Submit Assignment (Never Clicked Automatically)</button>
+    </div>
+  </main>
+
+  <!-- Portal container outside question containers for ARIA Listbox -->
+  <div id="aria-portal-root" class="aria-portal-root">
+    <ul id="aria-listbox-q4" role="listbox" class="aria-listbox" aria-label="Scheduling policy options" hidden>
+      <li role="option" class="aria-option" data-value="fcfs" aria-selected="false">First Come First Served (FCFS)</li>
+      <li role="option" class="aria-option" data-value="sjf" aria-selected="false">Shortest Job First (SJF)</li>
+      <li role="option" class="aria-option" data-value="rr" aria-selected="false">Round Robin (RR)</li>
+      <li role="option" class="aria-option" data-value="fifo" aria-selected="false">Priority Preemptive</li>
+    </ul>
+  </div>
+
+  <!-- Load mock runtime shim + real extension content scripts -->
+  <script src="mock_harness.js"></script>
+  <script src="../content/dom_utils.js"></script>
+  <script src="../content/extractors.js"></script>
+  <script src="../content/injectors.js"></script>
+  <script src="../content.js"></script>
+</body>
+</html>
