@@ -51,7 +51,9 @@
   const PEER_URL_RE = /^https:\/\/(?:www\.)?coursera\.org\/learn\/([^/?#]+)\/peer\/([^/?#]+)\/([^/?#]+)/i;
   const PEER_PATH_RE = /^\/learn\/([^/?#]+)\/peer\/([^/?#]+)\/([^/?#]+)/i;
   const REVIEW_SEGMENT_RE = /\/review\/([A-Za-z0-9_-]+)/i;
-  const LAB_IFRAME_SELECTOR = 'iframe[src*="labs.coursera.org"], iframe[src*="jupyter"], iframe[src*="vocareum"]';
+  const LAB_IFRAME_SELECTOR = 'iframe[src*="labs.coursera.org"], iframe[src*="coursera-apps.org"], iframe[src*="jupyter"], iframe[src*="vocareum"]';
+  const JUPYTER_IFRAME_SELECTOR = 'iframe[src*="labs.coursera.org"], iframe[src*="coursera-apps.org"], iframe[src*="/notebooks/"], iframe[src*="/lab/"]';
+  const LAUNCH_LAB_TEXT_RE = /^(?:launch\s+app|open\s+tool|launch\s+lab|open\s+lab|open\s+notebook)$/i;
   const UNGRADED_CONTAINER_SELECTOR = '[data-testid="ungraded-widget"], .rc-UngradedWidget, [data-testid="dialogue-item"], .rc-DialogueItem, [data-testid="ungraded-lti"]';
   const READING_CONTAINER_SELECTOR = '.rc-ReadingItem, [data-testid="reading-item"], [data-testid="cml-viewer"]';
   const IN_VIDEO_QUIZ_SELECTOR = '[data-testid="in-video-quiz"], .rc-InVideoQuiz, .rc-VideoQuizOverlay, [class*="InVideoQuiz"], [class*="VideoQuiz"]';
@@ -1853,6 +1855,9 @@
       }
       const embeddedInfo = findEmbeddedCodeEditorInMain();
       if (!embeddedInfo.editorEl) {
+        if (settings.autopilotMode === 'full_autopilot' && settings.automateLabsAndLti === true) {
+          return await runExternalLabTrigger(settings);
+        }
         const msg = 'Paused: Code Lab / Notebook detected. Complete manually.';
         return { ok: false, itemType, status: 'paused', message: msg, error: msg };
       }
@@ -2557,6 +2562,160 @@
       (el) => !isInsideSidebarOrNav(el) && isVisibleNode(el)
     );
     return { editorEl: null, editorType: '', isExternalLab: labIframes.length > 0 };
+  }
+
+  function findExternalJupyterLabTargetInMain() {
+    if (typeof document === 'undefined') return null;
+    const root = getMainContentRoot() || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+
+    const jupyterIframe = Array.from(root.querySelectorAll(JUPYTER_IFRAME_SELECTOR)).find(
+      (el) => !isInsideSidebarOrNav(el) && isVisibleNode(el)
+    ) || null;
+    if (jupyterIframe) {
+      const iframeSrc = (jupyterIframe.getAttribute && jupyterIframe.getAttribute('src')) || jupyterIframe.src || '';
+      if (iframeSrc) {
+        return { type: 'iframe', labUrl: iframeSrc, el: jupyterIframe };
+      }
+    }
+
+    const controls = Array.from(root.querySelectorAll('button, a[href], [role="button"]'));
+    for (const el of controls) {
+      if (isInsideSidebarOrNav(el) || !isControlEnabled(el) || isBlockedControl(el)) continue;
+      const text = normalizeText(el.textContent);
+      const aria = normalizeText(el.getAttribute ? el.getAttribute('aria-label') : '');
+      if (LAUNCH_LAB_TEXT_RE.test(text) || LAUNCH_LAB_TEXT_RE.test(aria)) {
+        const href = el.tagName === 'A' && el.getAttribute ? (el.getAttribute('href') || '') : '';
+        return { type: 'button', labUrl: href, el };
+      }
+    }
+
+    return null;
+  }
+
+  async function runExternalLabTrigger(settings) {
+    const startEpoch = sessionEpoch;
+    const target = findExternalJupyterLabTargetInMain();
+    if (!target) {
+      const msg = 'Paused: External Lab detected (non-Jupyter). Complete manually.';
+      await reportFsmStep({
+        event: 'NON_JUPYTER_LAB',
+        itemType: 'code_lab',
+        url: getEffectiveLocation().href,
+        reason: msg
+      });
+      return { ok: false, itemType: 'code_lab', status: 'paused', message: msg, error: msg };
+    }
+
+    let labUrl = target.labUrl || '';
+    if (target.type === 'button') {
+      if (typeof target.el.click === 'function') {
+        target.el.click();
+      }
+      await waitCancellable(1800);
+      if (sessionEpoch !== startEpoch) {
+        const cancelMsg = 'External lab trigger cancelled.';
+        return { ok: false, itemType: 'code_lab', status: 'paused', message: cancelMsg, error: cancelMsg };
+      }
+      const postClickTarget = findExternalJupyterLabTargetInMain();
+      if (postClickTarget && postClickTarget.type === 'iframe' && postClickTarget.labUrl) {
+        labUrl = postClickTarget.labUrl;
+      }
+    }
+
+    const payload = { type: 'RUN_JUPYTER_SOLVER' };
+    if (labUrl && /^https:/i.test(labUrl)) {
+      payload.labUrl = labUrl;
+    }
+
+    const solverRes = await sendRuntimeMessageSafe(payload);
+    if (!solverRes) {
+      const noRespMsg = 'Paused: JupyterLab solver did not respond.';
+      return { ok: false, itemType: 'code_lab', status: 'paused', message: noRespMsg, error: noRespMsg };
+    }
+
+    if (solverRes.permissionRequired === true) {
+      const permMsg = 'Lab origin permission required — grant optional access in Options/Popup.';
+      notifyToast(permMsg, 'warning');
+      await reportFsmStep({
+        event: 'ERROR',
+        itemType: 'code_lab',
+        url: getEffectiveLocation().href,
+        error: permMsg
+      });
+      return {
+        ...solverRes,
+        ok: false,
+        itemType: 'code_lab',
+        status: 'paused',
+        pauseImmediately: true,
+        message: permMsg,
+        error: solverRes.error || permMsg
+      };
+    }
+
+    if (solverRes.ok === true && (solverRes.status === 'submitted' || solverRes.status === 'no_exercises')) {
+      const okMsg = solverRes.status === 'no_exercises'
+        ? 'JupyterLab notebook has no remaining exercises.'
+        : 'JupyterLab assignment solved and submitted.';
+      await reportFsmStep({
+        event: 'ITEM_COMPLETED',
+        itemType: 'code_lab',
+        url: getEffectiveLocation().href,
+        status: solverRes.status,
+        passed: true
+      });
+      return {
+        ...solverRes,
+        ok: true,
+        itemType: 'code_lab',
+        status: 'completed',
+        message: okMsg
+      };
+    }
+
+    if (solverRes.ok === true && (solverRes.status === 'solved_unsubmitted' || solverRes.status === 'drafted' || solverRes.status === 'drafted_unexecuted')) {
+      let pauseMsg = 'JupyterLab code drafted; review and submit manually.';
+      if (solverRes.status === 'solved_unsubmitted') {
+        pauseMsg = 'JupyterLab tests passed; manual submit required before advancing.';
+      } else if (solverRes.status === 'drafted_unexecuted') {
+        pauseMsg = 'JupyterLab code drafted (kernel execution unavailable); review and submit manually.';
+      }
+      await reportFsmStep({
+        event: 'ERROR',
+        itemType: 'code_lab',
+        url: getEffectiveLocation().href,
+        error: pauseMsg
+      });
+      return {
+        ...solverRes,
+        ok: false,
+        itemType: 'code_lab',
+        status: 'paused',
+        pauseImmediately: true,
+        message: pauseMsg,
+        error: pauseMsg
+      };
+    }
+
+    const errMsg = solverRes.error || 'Paused: External Lab detected (non-Jupyter). Complete manually.';
+    const isNonJupyter = /not a recognized|missing lab url|could not determine/i.test(errMsg);
+    await reportFsmStep({
+      event: isNonJupyter ? 'NON_JUPYTER_LAB' : 'ERROR',
+      itemType: 'code_lab',
+      url: getEffectiveLocation().href,
+      reason: errMsg,
+      error: isNonJupyter ? undefined : errMsg
+    });
+    return {
+      ...solverRes,
+      ok: false,
+      itemType: 'code_lab',
+      status: 'paused',
+      ...(isNonJupyter ? {} : { pauseImmediately: true }),
+      message: errMsg,
+      error: errMsg
+    };
   }
 
   function scrapeEmbeddedCodeContext(root, editorEl) {

@@ -1,7 +1,7 @@
-importScripts('defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js', 'bg/autopilot_fsm.js');
+importScripts('defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js', 'bg/autopilot_fsm.js', 'bg/jupyter_solver.js');
 
 const { DEFAULT_SETTINGS, validateApiKey, normalizeSettings } = CourseraSolverDefaults;
-const { promptBuilder, responseParser, autopilotFsm } = CQS_BG;
+const { promptBuilder, responseParser, autopilotFsm, jupyterSolver } = CQS_BG;
 
 const AUTOPILOT_ALARM_NAME = 'cqs-autopilot-heartbeat';
 
@@ -676,12 +676,175 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
   });
 }
 
+async function findSessionForTab(tabId) {
+  if (typeof tabId !== 'number' || !Number.isFinite(tabId) || !autopilotFsm) {
+    return null;
+  }
+  const direct = await autopilotFsm.getSession(tabId);
+  if (direct) return direct;
+  const all = await autopilotFsm.getAllSessions();
+  return Object.values(all).find((s) => s && s.childTabId === tabId) || null;
+}
+
+async function handleRunJupyterSolver(message, sender) {
+  if (!jupyterSolver || typeof jupyterSolver.solveNotebook !== 'function') {
+    return {
+      ok: false,
+      status: 'failed',
+      passed: false,
+      solvedCells: 0,
+      attemptsUsed: 0,
+      error: 'Jupyter solver module is not loaded.'
+    };
+  }
+
+  const senderTabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+  let session = senderTabId !== null ? await findSessionForTab(senderTabId) : null;
+
+  let targetTabId = typeof message?.tabId === 'number' && Number.isFinite(message.tabId)
+    ? message.tabId
+    : null;
+
+  if (targetTabId === null && session && typeof session.childTabId === 'number') {
+    targetTabId = session.childTabId;
+  }
+  if (targetTabId === null && senderTabId !== null) {
+    targetTabId = senderTabId;
+  }
+  if (targetTabId === null && chrome.tabs && typeof chrome.tabs.query === 'function') {
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (activeTab && typeof activeTab.id === 'number') {
+      targetTabId = activeTab.id;
+    }
+  }
+
+  if (!session && targetTabId !== null) {
+    session = await findSessionForTab(targetTabId);
+  }
+
+  let labUrl = typeof message?.labUrl === 'string' && message.labUrl.trim()
+    ? message.labUrl.trim()
+    : '';
+  if (!labUrl && targetTabId !== null && chrome.tabs && typeof chrome.tabs.get === 'function') {
+    try {
+      const targetTab = await chrome.tabs.get(targetTabId);
+      labUrl = targetTab && typeof targetTab.url === 'string' ? targetTab.url : '';
+    } catch {
+      labUrl = '';
+    }
+  }
+
+  const settings = await getSettings();
+  const budgetTabId = session ? session.parentTabId : targetTabId;
+
+  if (session && autopilotFsm.isSessionActive(session)) {
+    if (session.apiCallsUsed >= settings.maxApiCallsPerRun) {
+      session.state = 'PAUSED';
+      session.lastError = `API call budget limit reached (${session.apiCallsUsed}/${settings.maxApiCallsPerRun}).`;
+      autopilotFsm.appendLog(session, 'warn', session.lastError);
+      await autopilotFsm.saveSession(session);
+      await syncAutopilotAlarm();
+      return {
+        ok: false,
+        status: 'paused',
+        passed: false,
+        solvedCells: 0,
+        attemptsUsed: 0,
+        error: session.lastError
+      };
+    }
+    autopilotFsm.appendLog(session, 'info', `Starting JupyterLab solver on tab ${targetTabId}${labUrl ? ` (${labUrl})` : ''}.`);
+    await autopilotFsm.saveSession(session);
+  }
+
+  const llmGenerate = async (promptOpts = {}) => {
+    return await generateAgentCompletion({
+      userPrompt: promptOpts.userPrompt,
+      systemPrompt: promptOpts.systemPrompt || '',
+      expectJson: promptOpts.expectJson !== false,
+      maxTokens: promptOpts.maxTokens,
+      tabId: budgetTabId
+    }, sender);
+  };
+
+  const result = await jupyterSolver.solveNotebook({
+    tabId: targetTabId,
+    labUrl,
+    notebookPath: message?.notebookPath,
+    settings,
+    llmGenerate,
+    maxRetries: message?.maxRetries
+  });
+
+  if (session) {
+    const refreshed = await autopilotFsm.getSession(session.parentTabId);
+    if (refreshed) {
+      const level = result && result.ok ? 'info' : 'warn';
+      const summary = result && result.ok
+        ? `JupyterLab solver finished (${result.status}, solvedCells=${result.solvedCells}, attempts=${result.attemptsUsed}).`
+        : `JupyterLab solver did not complete: ${(result && result.error) || 'unknown error'}`;
+      autopilotFsm.appendLog(refreshed, level, summary);
+      await autopilotFsm.saveSession(refreshed);
+    }
+  }
+
+  return result;
+}
+
+if (chrome.tabs && chrome.tabs.onCreated) {
+  chrome.tabs.onCreated.addListener(async (tab) => {
+    if (!tab || typeof tab.id !== 'number' || typeof tab.openerTabId !== 'number') return;
+    const session = await autopilotFsm.getSession(tab.openerTabId);
+    if (!session || !autopilotFsm.isSessionActive(session)) return;
+    session.childTabId = tab.id;
+    const tabUrl = tab.pendingUrl || tab.url || '';
+    autopilotFsm.appendLog(
+      session,
+      'info',
+      `Child tab ${tab.id} bound to parent session ${session.parentTabId}${tabUrl ? ` (${tabUrl})` : ''}.`
+    );
+    await autopilotFsm.saveSession(session);
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+    if (!changeInfo || (!changeInfo.url && changeInfo.status !== 'complete')) return;
+    const sessions = await autopilotFsm.getAllSessions();
+    let matched = Object.values(sessions).find(
+      (s) => s && autopilotFsm.isSessionActive(s) && s.childTabId === tabId
+    );
+    if (!matched && tab && typeof tab.openerTabId === 'number') {
+      const openerSession = sessions[String(tab.openerTabId)];
+      if (openerSession && autopilotFsm.isSessionActive(openerSession) && openerSession.childTabId === null) {
+        openerSession.childTabId = tabId;
+        matched = openerSession;
+        autopilotFsm.appendLog(
+          matched,
+          'info',
+          `Child tab ${tabId} bound on update to parent session ${matched.parentTabId}.`
+        );
+      }
+    }
+    if (!matched) return;
+    if (changeInfo.url) {
+      autopilotFsm.appendLog(matched, 'info', `Child tab ${tabId} URL: ${changeInfo.url}`);
+      await autopilotFsm.saveSession(matched);
+    } else if (tab && tab.openerTabId === matched.parentTabId) {
+      await autopilotFsm.saveSession(matched);
+    }
+  });
+}
+
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener(async (tabId) => {
-    await autopilotFsm.deleteSession(tabId);
     const sessions = await autopilotFsm.getAllSessions();
+    const isParentSession = Object.prototype.hasOwnProperty.call(sessions, String(tabId));
+    if (isParentSession) {
+      await autopilotFsm.deleteSession(tabId);
+    }
     for (const session of Object.values(sessions)) {
-      if (session && session.childTabId === tabId) {
+      if (session && session.parentTabId !== tabId && session.childTabId === tabId) {
         session.childTabId = null;
         autopilotFsm.appendLog(session, 'info', `Child tab ${tabId} closed.`);
         await autopilotFsm.saveSession(session);
@@ -779,6 +942,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleFsmStepReport(message, sender)
       .then((result) => sendResponse(result))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'RUN_JUPYTER_SOLVER') {
+    handleRunJupyterSolver(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({
+        ok: false,
+        status: 'failed',
+        passed: false,
+        solvedCells: 0,
+        attemptsUsed: 0,
+        error: err && err.message ? err.message : String(err)
+      }));
     return true;
   }
 
