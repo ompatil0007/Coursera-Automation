@@ -994,11 +994,15 @@ const tests = [
     let onCommandCb = null;
     let onMessageCb = null;
     let onAlarmCb = null;
+    let onTabCreatedCb = null;
+    let onTabUpdatedCb = null;
     let onTabRemovedCb = null;
     let fetchImpl = null;
     let activeTab = { id: 77, url: 'https://www.coursera.org/learn/ml/exam/123' };
+    const tabsById = new Map();
     let tabSendImpl = async () => ({ ok: true });
     let executedScripts = [];
+    let executeScriptImpl = null;
     let captureVisibleTabCalls = [];
     let captureVisibleTabImpl = async () => 'data:image/png;base64,iVBORw0KGgo=';
     let mainWorldMonacoValue = '';
@@ -1036,6 +1040,10 @@ const tests = [
     let alarmsCleared = [];
     let permissionRequests = [];
     let permissionGrantResult = true;
+    let permissionContainsCalls = [];
+    let permissionContainsResult = true;
+    let permissionContainsImpl = null;
+    const importedBgFiles = [];
 
     const bgContext = {
       console,
@@ -1047,6 +1055,7 @@ const tests = [
       encodeURIComponent,
       importScripts(...files) {
         for (const f of files) {
+          importedBgFiles.push(f);
           const code = readRepoFile(f);
           vm.runInContext(code, bgContext, { filename: f });
         }
@@ -1082,6 +1091,7 @@ const tests = [
           },
           async get(tabId) {
             if (activeTab && activeTab.id === tabId) return activeTab;
+            if (tabsById.has(tabId)) return tabsById.get(tabId);
             throw new Error(`Tab ${tabId} not found`);
           },
           async sendMessage(tabId, msg) {
@@ -1090,6 +1100,16 @@ const tests = [
           async captureVisibleTab(windowId, opts) {
             captureVisibleTabCalls.push({ windowId, opts });
             return captureVisibleTabImpl(windowId, opts);
+          },
+          onCreated: {
+            addListener(cb) {
+              onTabCreatedCb = cb;
+            }
+          },
+          onUpdated: {
+            addListener(cb) {
+              onTabUpdatedCb = cb;
+            }
           },
           onRemoved: {
             addListener(cb) {
@@ -1112,6 +1132,13 @@ const tests = [
           }
         },
         permissions: {
+          async contains(opts) {
+            permissionContainsCalls.push(opts);
+            if (typeof permissionContainsImpl === 'function') {
+              return await permissionContainsImpl(opts);
+            }
+            return Boolean(permissionContainsResult);
+          },
           async request(opts) {
             permissionRequests.push(opts);
             if (permissionGrantResult instanceof Error) {
@@ -1136,6 +1163,9 @@ const tests = [
                 const res = vm.runInContext(`(${fnSrc})(...${argsJson})`, mainWorldContext);
                 return [{ result: res }];
               }
+            }
+            if (typeof executeScriptImpl === 'function') {
+              return await executeScriptImpl(arg);
             }
             return [{ result: undefined }];
           }
@@ -1872,6 +1902,165 @@ const tests = [
     assert.strictEqual(groqVisionSkipRes.ok, true);
     assert.ok(capturedGroqUrl.includes('groq.com'));
     assert.strictEqual(captureVisibleTabCalls.length, 0, 'Groq provider must NOT call captureVisibleTab');
+
+    // 9i. bg/jupyter_solver.js load check & Child-Tab Lifecycle (onCreated, onUpdated, onRemoved)
+    assert.deepStrictEqual(
+      importedBgFiles,
+      ['defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js', 'bg/autopilot_fsm.js', 'bg/jupyter_solver.js'],
+      'background.js must importScripts all 5 background modules including bg/jupyter_solver.js'
+    );
+    assert.ok(
+      bgContext.CQS_BG.jupyterSolver && typeof bgContext.CQS_BG.jupyterSolver.solveNotebook === 'function',
+      'bg/jupyter_solver.js must be loaded into background context'
+    );
+    assert.strictEqual(typeof onTabCreatedCb, 'function');
+    assert.strictEqual(typeof onTabUpdatedCb, 'function');
+
+    tabSendImpl = async () => ({ ok: true });
+    alarmsCleared = [];
+    const childStartRes = await sendBgMessage({
+      type: 'START_AUTOPILOT',
+      mode: 'full_autopilot',
+      tabId: 77
+    });
+    assert.strictEqual(childStartRes.ok, true);
+    assert.strictEqual(childStartRes.session.childTabId, null);
+
+    // onCreated binds childTabId on matching openerTabId
+    await onTabCreatedCb({
+      id: 88,
+      openerTabId: 77,
+      pendingUrl: 'https://abc.labs.coursera.org/notebooks/work/W1.ipynb'
+    });
+    const sessAfterCreate = await fsm.getSession(77);
+    assert.strictEqual(sessAfterCreate.childTabId, 88);
+    assert.strictEqual(storageData.cqsAutopilotSessions['77'].childTabId, 88);
+
+    // Closing child tab clears childTabId without deleting parent session
+    await onTabRemovedCb(88);
+    const sessAfterChildClose = await fsm.getSession(77);
+    assert.ok(sessAfterChildClose, 'Closing child tab must NOT delete parent session');
+    assert.strictEqual(sessAfterChildClose.childTabId, null);
+
+    // onUpdated binds childTabId when openerTabId matches and session.childTabId is null
+    await onTabUpdatedCb(
+      89,
+      { url: 'https://xyz.coursera-apps.org/lab/tree/assign.ipynb', status: 'complete' },
+      { id: 89, openerTabId: 77, url: 'https://xyz.coursera-apps.org/lab/tree/assign.ipynb' }
+    );
+    const sessAfterUpdate = await fsm.getSession(77);
+    assert.strictEqual(sessAfterUpdate.childTabId, 89);
+    assert.ok(sessAfterUpdate.logs.some((l) => l.message.includes('Child tab 89 URL:')));
+
+    await onTabRemovedCb(89);
+    const sessAfterChild89Close = await fsm.getSession(77);
+    assert.ok(sessAfterChild89Close);
+    assert.strictEqual(sessAfterChild89Close.childTabId, null);
+
+    // 9j. RUN_JUPYTER_SOLVER IPC: permission check & valid JupyterLab tab execution + parent close cleanup
+    await onTabCreatedCb({
+      id: 88,
+      openerTabId: 77,
+      url: 'https://abc.labs.coursera.org/notebooks/work/W1.ipynb?token=abc'
+    });
+    tabsById.set(88, { id: 88, url: 'https://abc.labs.coursera.org/notebooks/work/W1.ipynb?token=abc' });
+
+    permissionContainsCalls = [];
+    permissionContainsResult = false;
+    const jupyterPermDeniedRes = await sendBgMessage(
+      { type: 'RUN_JUPYTER_SOLVER' },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/ungradedLti/1' } }
+    );
+    assert.strictEqual(jupyterPermDeniedRes.ok, false);
+    assert.strictEqual(jupyterPermDeniedRes.permissionRequired, true);
+    assert.strictEqual(jupyterPermDeniedRes.origin, 'https://abc.labs.coursera.org');
+    assert.ok(
+      permissionContainsCalls.some((c) => Array.isArray(c.origins) && c.origins[0] === 'https://abc.labs.coursera.org/*')
+    );
+
+    permissionContainsResult = true;
+    storageData.llmProvider = 'gemini';
+    storageData.geminiApiKey = 'AIzaPrimaryKey123';
+    storageData.geminiModel = 'gemini-3.5-flash-lite';
+    storageData.automateLabsAndLti = false;
+    storageData.autoSubmitQuizzes = false;
+    storageData.maxApiCallsPerRun = 60;
+
+    fetchImpl = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          candidates: [{
+            content: {
+              parts: [{ text: JSON.stringify({ cells: [{ cellIndex: 1, code: 'def add(a, b):\n    return a + b' }] }) }]
+            }
+          }]
+        };
+      }
+    });
+
+    const sampleIpcNotebook = {
+      metadata: { kernelspec: { name: 'python3' } },
+      cells: [
+        { cell_type: 'markdown', source: 'Implement add(a, b).' },
+        { cell_type: 'code', source: 'def add(a, b):\n    # YOUR CODE HERE\n    raise NotImplementedError()\n' },
+        { cell_type: 'code', source: 'assert add(2, 3) == 5' }
+      ]
+    };
+    const ipcScriptCalls = [];
+    executeScriptImpl = async (arg) => {
+      ipcScriptCalls.push(arg);
+      const firstArg = Array.isArray(arg.args) ? String(arg.args[0] || '') : '';
+      const method = Array.isArray(arg.args) ? String(arg.args[1] || '') : '';
+      if (firstArg.startsWith('wss://')) {
+        return [{
+          result: {
+            executed: true,
+            skippedExecution: false,
+            results: [{ cellIndex: 2, stdout: '', stderr: '', error: null }]
+          }
+        }];
+      }
+      if (firstArg.includes('/api/contents/work/W1.ipynb/checkpoints') && method === 'POST') {
+        return [{ result: { ok: true, status: 201, json: {}, text: '' } }];
+      }
+      if (firstArg.includes('/api/contents/work/W1.ipynb') && method === 'GET') {
+        return [{ result: { ok: true, status: 200, json: { type: 'notebook', content: sampleIpcNotebook }, text: '' } }];
+      }
+      if (firstArg.includes('/api/contents/work/W1.ipynb') && method === 'PUT') {
+        return [{ result: { ok: true, status: 200, json: {}, text: '' } }];
+      }
+      if (firstArg.includes('/api/kernels') && method === 'GET') {
+        return [{ result: { ok: true, status: 200, json: [{ id: 'kernel-ipc-1', execution_state: 'idle' }], text: '' } }];
+      }
+      return [{ result: { ok: true, status: 200, json: {}, text: '' } }];
+    };
+
+    const jupyterSolvedRes = await sendBgMessage(
+      { type: 'RUN_JUPYTER_SOLVER' },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/ungradedLti/1' } }
+    );
+    assert.strictEqual(jupyterSolvedRes.ok, true);
+    assert.strictEqual(jupyterSolvedRes.status, 'solved_unsubmitted');
+    assert.strictEqual(jupyterSolvedRes.passed, true);
+    assert.strictEqual(jupyterSolvedRes.solvedCells, 1);
+    assert.strictEqual(jupyterSolvedRes.attemptsUsed, 1);
+    assert.ok(ipcScriptCalls.every((c) => c.target && c.target.tabId === 88), 'Solver must target bound childTabId 88');
+
+    const jupyterLogsRes = await sendBgMessage({ type: 'GET_EXECUTION_LOGS', tabId: 77 });
+    assert.strictEqual(jupyterLogsRes.ok, true);
+    assert.ok(jupyterLogsRes.logs.some((l) => l.message.includes('Starting JupyterLab solver on tab 88')));
+    assert.ok(jupyterLogsRes.logs.some((l) => l.message.includes('JupyterLab solver finished (solved_unsubmitted, solvedCells=1, attempts=1)')));
+
+    // Closing parentTabId deletes the entire session as before
+    alarmsCleared = [];
+    await onTabRemovedCb(77);
+    assert.strictEqual(await fsm.getSession(77), null, 'Closing parentTabId must delete session');
+    assert.ok(alarmsCleared.includes('cqs-autopilot-heartbeat'));
+    executeScriptImpl = null;
+    permissionContainsImpl = null;
+    permissionContainsResult = true;
   }),
 
   test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener and clearing Auto-Advance pill/observers without clobbering storage', async () => {
@@ -4796,6 +4985,495 @@ const tests = [
     assert.strictEqual(extLabRes.status, 'paused');
     assert.strictEqual(extLabRes.passed, false);
     assert.strictEqual(extLabRes.isExternalLab, true);
+
+    automator.cleanup();
+  }),
+
+  test('Section L: Phase 4 — JupyterLab REST API solver & external lab automator trigger', async () => {
+    // ------------------------------------------------------------------
+    // L1. bg/jupyter_solver.js unit & orchestrator tests
+    // ------------------------------------------------------------------
+    let solverPermContains = true;
+    let solverPermChecks = [];
+    let solverExecuteCalls = 0;
+
+    const solverContext = {
+      console,
+      URL,
+      encodeURIComponent,
+      decodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      chrome: {
+        permissions: {
+          async contains(opts) {
+            solverPermChecks.push(opts);
+            return solverPermContains;
+          }
+        },
+        scripting: {
+          async executeScript() {
+            solverExecuteCalls++;
+            return [{ result: null }];
+          }
+        }
+      }
+    };
+    solverContext.globalThis = solverContext;
+    vm.createContext(solverContext);
+    vm.runInContext(readRepoFile('bg/jupyter_solver.js'), solverContext, { filename: 'bg/jupyter_solver.js' });
+    const jupyterSolver = solverContext.CQS_BG.jupyterSolver;
+    assert.ok(jupyterSolver, 'CQS_BG.jupyterSolver must be registered');
+
+    // parseJupyterLabUrl
+    const parsedNotebooks = jupyterSolver.parseJupyterLabUrl('https://abc.labs.coursera.org/notebooks/work/W1.ipynb?token=x#top');
+    assert.strictEqual(parsedNotebooks.isJupyter, true);
+    assert.strictEqual(parsedNotebooks.origin, 'https://abc.labs.coursera.org');
+    assert.strictEqual(parsedNotebooks.baseUrl, 'https://abc.labs.coursera.org/');
+    assert.strictEqual(parsedNotebooks.notebookPath, 'work/W1.ipynb');
+
+    const parsedLabTree = jupyterSolver.parseJupyterLabUrl('https://xyz.coursera-apps.org/lab/tree/assign.ipynb#cell1');
+    assert.strictEqual(parsedLabTree.isJupyter, true);
+    assert.strictEqual(parsedLabTree.origin, 'https://xyz.coursera-apps.org');
+    assert.strictEqual(parsedLabTree.baseUrl, 'https://xyz.coursera-apps.org/');
+    assert.strictEqual(parsedLabTree.notebookPath, 'assign.ipynb');
+
+    assert.strictEqual(jupyterSolver.parseJupyterLabUrl('http://abc.labs.coursera.org/notebooks/work/W1.ipynb').isJupyter, false);
+    assert.strictEqual(jupyterSolver.parseJupyterLabUrl('https://www.coursera.org/learn/ml/home/welcome').isJupyter, false);
+    assert.strictEqual(jupyterSolver.parseJupyterLabUrl('https://evil.example.com/quiz').isJupyter, false);
+    assert.strictEqual(jupyterSolver.parseJupyterLabUrl('').isJupyter, false);
+
+    // extractNotebookExercises
+    const baseNotebook = {
+      metadata: { kernelspec: { name: 'python3' } },
+      cells: [
+        { cell_type: 'code', source: 'import math\nSCALE = 2' },
+        { cell_type: 'markdown', source: '### Exercise 1\nCompute scaled value.' },
+        { cell_type: 'code', source: 'def scale_val(x):\n    # YOUR CODE HERE\n    return 0\n' },
+        { cell_type: 'code', source: 'assert scale_val(3) == 6' },
+        { cell_type: 'markdown', source: '### Exercise 2\nIncrement x by 1.' },
+        { cell_type: 'code', source: ['def inc_val(x):\n', '    raise NotImplementedError\n'] },
+        { cell_type: 'code', source: 'assert inc_val(4) == 5' },
+        { cell_type: 'markdown', source: '### Exercise 3\nSet ANSWER = 42 in the cell below.' },
+        { cell_type: 'code', source: '' }
+      ]
+    };
+    const exercises = jupyterSolver.extractNotebookExercises(baseNotebook);
+    assert.strictEqual(exercises.length, 3);
+    assert.deepStrictEqual(Array.from(exercises.map((e) => e.cellIndex)), [2, 5, 8]);
+    assert.ok(exercises[0].instructions.includes('Exercise 1'));
+    assert.ok(exercises[0].contextCode.includes('import math'));
+    assert.ok(exercises[0].testCode.includes('assert scale_val(3) == 6'));
+    assert.ok(exercises[1].instructions.includes('Exercise 2'));
+    assert.ok(exercises[1].starterCode.includes('NotImplementedError'));
+    assert.ok(exercises[1].testCode.includes('assert inc_val(4) == 5'));
+    assert.ok(exercises[2].instructions.includes('Exercise 3'));
+    assert.strictEqual(exercises[2].starterCode, '');
+
+    // applyCellSolutions immutability & selective code-cell patching
+    const originalNotebookSnapshot = JSON.stringify(baseNotebook);
+    const patchedNotebook = jupyterSolver.applyCellSolutions(baseNotebook, [
+      { cellIndex: 1, code: '# should not overwrite markdown' },
+      { cellIndex: 2, code: 'def scale_val(x):\n    return x * SCALE' },
+      { cellIndex: 5, code: 'def inc_val(x):\n    return x + 1' }
+    ]);
+    assert.strictEqual(JSON.stringify(baseNotebook), originalNotebookSnapshot, 'applyCellSolutions must not mutate original notebook');
+    assert.strictEqual(patchedNotebook.cells[1].source, '### Exercise 1\nCompute scaled value.');
+    assert.strictEqual(patchedNotebook.cells[2].source, 'def scale_val(x):\n    return x * SCALE');
+    assert.strictEqual(patchedNotebook.cells[3].source, 'assert scale_val(3) == 6');
+    assert.ok(Array.isArray(patchedNotebook.cells[5].source), 'Array-of-lines source format must be preserved');
+    assert.strictEqual(patchedNotebook.cells[5].source.join(''), 'def inc_val(x):\n    return x + 1');
+
+    // solveNotebook: permission denied -> { ok: false, permissionRequired: true, origin } without touching transport
+    solverPermContains = false;
+    solverPermChecks = [];
+    solverExecuteCalls = 0;
+    const permDeniedResult = await jupyterSolver.solveNotebook({
+      tabId: 501,
+      labUrl: 'https://abc.labs.coursera.org/notebooks/work/W1.ipynb?token=x',
+      settings: { autopilotMode: 'full_autopilot', automateLabsAndLti: true, autoSubmitQuizzes: true },
+      llmGenerate: async () => ({ ok: true, parsed: { cells: [] } })
+    });
+    assert.strictEqual(permDeniedResult.ok, false);
+    assert.strictEqual(permDeniedResult.permissionRequired, true);
+    assert.strictEqual(permDeniedResult.origin, 'https://abc.labs.coursera.org');
+    assert.strictEqual(solverExecuteCalls, 0, 'Transport must NOT be touched when origin permission is denied');
+    assert.deepStrictEqual(Array.from(solverPermChecks[0].origins), ['https://abc.labs.coursera.org/*']);
+
+    // solveNotebook: multi-attempt self-debug loop (AssertionError -> debug prompt -> pass -> checkpoint)
+    const twoCellNotebook = {
+      metadata: { kernelspec: { name: 'python3' } },
+      cells: [
+        { cell_type: 'markdown', source: 'Implement add_one(x).' },
+        { cell_type: 'code', source: 'def add_one(x):\n    # YOUR CODE HERE\n    raise NotImplementedError()\n' },
+        { cell_type: 'code', source: 'assert add_one(4) == 5' }
+      ]
+    };
+
+    function createMockNotebookTransport(execHandler) {
+      let currentNb = JSON.parse(JSON.stringify(twoCellNotebook));
+      const writtenNotebooks = [];
+      let checkpointCalls = 0;
+      let submitCalls = 0;
+      let execCalls = 0;
+      return {
+        writtenNotebooks,
+        getStats() {
+          return { writes: writtenNotebooks.length, checkpoints: checkpointCalls, submits: submitCalls, execs: execCalls };
+        },
+        transport: {
+          async readNotebook() {
+            return JSON.parse(JSON.stringify(currentNb));
+          },
+          async writeNotebook(_nbPath, nbJson) {
+            currentNb = JSON.parse(JSON.stringify(nbJson));
+            writtenNotebooks.push(currentNb);
+            return { ok: true };
+          },
+          async createCheckpoint() {
+            checkpointCalls++;
+            return { ok: true };
+          },
+          async ensureKernel() {
+            return 'kernel-mock-1';
+          },
+          async executeCells(_kernelId, cellsToRun) {
+            execCalls++;
+            return await execHandler(execCalls, cellsToRun);
+          },
+          async clickSubmitButton() {
+            submitCalls++;
+            return { clicked: true, buttonText: 'Submit' };
+          }
+        }
+      };
+    }
+
+    const debugPrompts = [];
+    const selfDebugHarness = createMockNotebookTransport(async (attemptNo) => {
+      if (attemptNo === 1) {
+        return {
+          executed: true,
+          skippedExecution: false,
+          results: [{
+            cellIndex: 2,
+            stdout: '',
+            stderr: '',
+            error: {
+              ename: 'AssertionError',
+              evalue: 'expected 5, got 3',
+              traceback: ['\u001b[31mAssertionError\u001b[0m: expected 5, got 3']
+            }
+          }]
+        };
+      }
+      return {
+        executed: true,
+        skippedExecution: false,
+        results: [{ cellIndex: 2, stdout: 'passed', stderr: '', error: null }]
+      };
+    });
+
+    const selfDebugRes = await jupyterSolver.solveNotebook({
+      tabId: 501,
+      labUrl: 'https://abc.labs.coursera.org/notebooks/work/W1.ipynb',
+      transport: selfDebugHarness.transport,
+      settings: { autopilotMode: 'copilot', automateLabsAndLti: true, autoSubmitQuizzes: false },
+      llmGenerate: async ({ userPrompt }) => {
+        debugPrompts.push(userPrompt);
+        if (debugPrompts.length === 1) {
+          return { ok: true, parsed: { cells: [{ cellIndex: 1, code: 'def add_one(x):\n    return x - 1' }] } };
+        }
+        return { ok: true, parsed: { cells: [{ cellIndex: 1, code: 'def add_one(x):\n    return x + 1' }] } };
+      }
+    });
+    assert.strictEqual(selfDebugRes.ok, true);
+    assert.strictEqual(selfDebugRes.passed, true);
+    assert.strictEqual(selfDebugRes.status, 'solved_unsubmitted');
+    assert.strictEqual(selfDebugRes.attemptsUsed, 2);
+    assert.strictEqual(selfDebugRes.solvedCells, 1);
+    assert.strictEqual(debugPrompts.length, 2);
+    assert.ok(debugPrompts[1].includes('AssertionError'), 'Attempt 2 prompt must include AssertionError traceback');
+    assert.strictEqual(debugPrompts[1].includes('\u001b[31m'), false, 'ANSI escape codes must be stripped from traceback');
+    const debugStats = selfDebugHarness.getStats();
+    assert.strictEqual(debugStats.writes, 2);
+    assert.strictEqual(debugStats.checkpoints, 1);
+    assert.strictEqual(debugStats.submits, 0);
+
+    // solveNotebook: skippedExecution: true -> { status: 'drafted_unexecuted', passed: false } & NEVER calls clickSubmitButton()
+    const skippedExecHarness = createMockNotebookTransport(async () => ({
+      executed: false,
+      skippedExecution: true,
+      results: []
+    }));
+    const skippedExecRes = await jupyterSolver.solveNotebook({
+      tabId: 501,
+      labUrl: 'https://abc.labs.coursera.org/notebooks/work/W1.ipynb',
+      transport: skippedExecHarness.transport,
+      settings: { autopilotMode: 'full_autopilot', automateLabsAndLti: true, autoSubmitQuizzes: true },
+      llmGenerate: async () => ({
+        ok: true,
+        parsed: { cells: [{ cellIndex: 1, code: 'def add_one(x):\n    return x + 1' }] }
+      })
+    });
+    assert.strictEqual(skippedExecRes.ok, true);
+    assert.strictEqual(skippedExecRes.status, 'drafted_unexecuted');
+    assert.strictEqual(skippedExecRes.passed, false);
+    assert.strictEqual(skippedExecHarness.getStats().submits, 0, 'skippedExecution must NEVER call clickSubmitButton()');
+
+    // solveNotebook: Submit Safety Gate across all flag combinations
+    const gateCases = [
+      { settings: { autopilotMode: 'copilot', automateLabsAndLti: true, autoSubmitQuizzes: true }, expectedSubmits: 0, expectedStatus: 'solved_unsubmitted' },
+      { settings: { autopilotMode: 'full_autopilot', automateLabsAndLti: true, autoSubmitQuizzes: false }, expectedSubmits: 0, expectedStatus: 'solved_unsubmitted' },
+      { settings: { autopilotMode: 'full_autopilot', automateLabsAndLti: false, autoSubmitQuizzes: true }, expectedSubmits: 0, expectedStatus: 'solved_unsubmitted' },
+      { settings: { autopilotMode: 'full_autopilot', automateLabsAndLti: true, autoSubmitQuizzes: true }, expectedSubmits: 1, expectedStatus: 'submitted' }
+    ];
+    for (const tc of gateCases) {
+      const gateHarness = createMockNotebookTransport(async () => ({
+        executed: true,
+        skippedExecution: false,
+        results: [{ cellIndex: 2, stdout: 'ok', stderr: '', error: null }]
+      }));
+      const gateRes = await jupyterSolver.solveNotebook({
+        tabId: 501,
+        labUrl: 'https://abc.labs.coursera.org/notebooks/work/W1.ipynb',
+        transport: gateHarness.transport,
+        settings: tc.settings,
+        llmGenerate: async () => ({
+          ok: true,
+          parsed: { cells: [{ cellIndex: 1, code: 'def add_one(x):\n    return x + 1' }] }
+        })
+      });
+      assert.strictEqual(gateRes.ok, true);
+      assert.strictEqual(gateRes.passed, true);
+      assert.strictEqual(gateRes.status, tc.expectedStatus);
+      assert.strictEqual(gateHarness.getStats().submits, tc.expectedSubmits);
+    }
+
+    // ------------------------------------------------------------------
+    // L2. content/course_automator.js external lab trigger tests
+    // ------------------------------------------------------------------
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+    for (const f of CONTENT_SCRIPT_FILES) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+    const { automator } = env.window.CQS;
+
+    function resetLabDom(clearStorage = false) {
+      for (const ch of document.body.childNodes.slice()) {
+        if (ch.id === 'cqs-auto-pill' || ch.id === 'cqs-toast-root') continue;
+        document.body.removeChild(ch);
+      }
+      if (clearStorage) {
+        for (const k of Object.keys(env.storageData)) {
+          delete env.storageData[k];
+        }
+      }
+    }
+
+    let solverDispatches = [];
+    let fsmReports = [];
+    let nextSolverResponse = { ok: true, status: 'submitted', passed: true, solvedCells: 1, attemptsUsed: 1 };
+    env.setRuntimeHandler(async (msg) => {
+      if (msg && msg.type === 'RUN_JUPYTER_SOLVER') {
+        solverDispatches.push(msg);
+        return nextSolverResponse;
+      }
+      if (msg && msg.type === 'FSM_STEP_REPORT') {
+        fsmReports.push(msg.report);
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+
+    function mountExternalJupyterIframePage(url, iframeSrc, onNextClick) {
+      resetLabDom();
+      env.window.location.href = url;
+      const main = document.createElement('main');
+      const h1 = document.createElement('h1');
+      h1.textContent = 'External JupyterLab Assignment';
+      const iframe = document.createElement('iframe');
+      iframe.setAttribute('src', iframeSrc);
+      main.appendChild(h1);
+      main.appendChild(iframe);
+      if (typeof onNextClick === 'function') {
+        const nextBtn = document.createElement('button');
+        nextBtn.setAttribute('data-testid', 'next-item-button');
+        nextBtn.textContent = 'Next';
+        nextBtn.addEventListener('click', onNextClick);
+        main.appendChild(nextBtn);
+      }
+      document.body.appendChild(main);
+    }
+
+    // Co-Pilot mode & automateLabsAndLti: false stay paused on manual completeCurrentItem()
+    mountExternalJupyterIframePage(
+      'https://www.coursera.org/learn/python/ungradedLab/ext1/lab',
+      'https://abc.labs.coursera.org/notebooks/work/W1.ipynb'
+    );
+    Object.assign(env.storageData, {
+      autopilotMode: 'copilot',
+      automateLabsAndLti: true,
+      pauseOnAssignments: false
+    });
+    const copilotManualRes = await automator.completeCurrentItem();
+    assert.strictEqual(copilotManualRes.ok, false);
+    assert.strictEqual(copilotManualRes.itemType, 'code_lab');
+    assert.strictEqual(copilotManualRes.status, 'paused');
+    assert.strictEqual(solverDispatches.length, 0, 'Co-Pilot mode must NOT dispatch RUN_JUPYTER_SOLVER');
+
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateLabsAndLti: false
+    });
+    const flagOffManualRes = await automator.completeCurrentItem();
+    assert.strictEqual(flagOffManualRes.ok, false);
+    assert.strictEqual(flagOffManualRes.itemType, 'code_lab');
+    assert.strictEqual(flagOffManualRes.status, 'paused');
+    assert.strictEqual(solverDispatches.length, 0, 'automateLabsAndLti:false must NOT dispatch RUN_JUPYTER_SOLVER');
+
+    // Auto-Advance with automateLabsAndLti: false skips external code_lab cleanly to next item
+    let skippedToReading = false;
+    let readingMarkedDone = false;
+    mountExternalJupyterIframePage(
+      'https://www.coursera.org/learn/python/ungradedLab/ext-skip/lab',
+      'https://abc.labs.coursera.org/notebooks/work/W1.ipynb',
+      () => {
+        skippedToReading = true;
+        resetLabDom();
+        env.window.location.href = 'https://www.coursera.org/learn/python/supplement/read-after/notes';
+        const rMain = document.createElement('main');
+        const rH1 = document.createElement('h1');
+        rH1.textContent = 'Reading Summary';
+        const rBox = document.createElement('div');
+        rBox.className = 'rc-ReadingItem';
+        const rBtn = document.createElement('button');
+        rBtn.setAttribute('data-testid', 'mark-complete');
+        rBtn.textContent = 'Mark as completed';
+        rBtn.addEventListener('click', () => {
+          readingMarkedDone = true;
+        });
+        rBox.appendChild(rBtn);
+        rMain.appendChild(rH1);
+        rMain.appendChild(rBox);
+        document.body.appendChild(rMain);
+      }
+    );
+    Object.assign(env.storageData, {
+      autopilotMode: 'copilot',
+      automateLabsAndLti: false,
+      pauseOnAssignments: false,
+      automateReadings: true,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000
+    });
+    await automator.startAutoAdvance();
+    const skippedCleanly = await waitUntil(
+      () => skippedToReading && readingMarkedDone && !automator.getAutoAdvanceStatus().enabled,
+      7000
+    );
+    assert.strictEqual(skippedCleanly, true, 'Auto-Advance must skip external code_lab cleanly when disabled/Co-Pilot');
+    assert.strictEqual(solverDispatches.length, 0);
+
+    // Full Autopilot + automateLabsAndLti: true -> dispatches RUN_JUPYTER_SOLVER and handles { permissionRequired: true }
+    solverDispatches = [];
+    fsmReports = [];
+    nextSolverResponse = {
+      ok: false,
+      permissionRequired: true,
+      origin: 'https://abc.labs.coursera.org',
+      status: 'permission_required'
+    };
+    mountExternalJupyterIframePage(
+      'https://www.coursera.org/learn/python/notebook/ext2/lab',
+      'https://abc.labs.coursera.org/notebooks/work/W1.ipynb'
+    );
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateLabsAndLti: true,
+      autoSubmitQuizzes: true
+    });
+    const permPauseRes = await automator.completeCurrentItem();
+    assert.strictEqual(solverDispatches.length, 1);
+    assert.strictEqual(solverDispatches[0].labUrl, 'https://abc.labs.coursera.org/notebooks/work/W1.ipynb');
+    assert.strictEqual(permPauseRes.ok, false);
+    assert.strictEqual(permPauseRes.status, 'paused');
+    assert.strictEqual(permPauseRes.pauseImmediately, true);
+    assert.strictEqual(permPauseRes.permissionRequired, true);
+    assert.ok(/permission required/i.test(permPauseRes.message));
+    assert.ok(fsmReports.some((r) => r.event === 'ERROR' && r.itemType === 'code_lab'));
+
+    // Full Autopilot + automateLabsAndLti: true -> Launch Lab button click triggers RUN_JUPYTER_SOLVER & completes
+    solverDispatches = [];
+    fsmReports = [];
+    nextSolverResponse = { ok: true, status: 'submitted', passed: true, solvedCells: 2, attemptsUsed: 1 };
+    resetLabDom();
+    env.window.location.href = 'https://www.coursera.org/learn/python/programming/ext-btn/lab';
+    const btnMain = document.createElement('main');
+    const btnH1 = document.createElement('h1');
+    btnH1.textContent = 'Lab Launcher';
+    const launchBtn = document.createElement('button');
+    launchBtn.textContent = 'Launch Lab';
+    launchBtn.addEventListener('click', () => {
+      const dynIframe = document.createElement('iframe');
+      dynIframe.setAttribute('src', 'https://xyz.coursera-apps.org/lab/tree/assign.ipynb');
+      btnMain.appendChild(dynIframe);
+    });
+    btnMain.appendChild(btnH1);
+    btnMain.appendChild(launchBtn);
+    document.body.appendChild(btnMain);
+
+    const launchRes = await automator.completeCurrentItem();
+    assert.strictEqual(launchBtn.clicked, 1, 'Launch Lab button must be clicked');
+    assert.strictEqual(solverDispatches.length, 1);
+    assert.strictEqual(solverDispatches[0].labUrl, 'https://xyz.coursera-apps.org/lab/tree/assign.ipynb');
+    assert.strictEqual(launchRes.ok, true);
+    assert.strictEqual(launchRes.itemType, 'code_lab');
+    assert.strictEqual(launchRes.status, 'completed');
+    assert.ok(fsmReports.some((r) => r.event === 'ITEM_COMPLETED' && r.itemType === 'code_lab' && r.passed === true));
+
+    // Full Autopilot Auto-Advance marks solved external lab completed and advances cleanly to Next item
+    solverDispatches = [];
+    fsmReports = [];
+    let advancedAfterJupyter = false;
+    nextSolverResponse = { ok: true, status: 'submitted', passed: true, solvedCells: 1, attemptsUsed: 1 };
+    mountExternalJupyterIframePage(
+      'https://www.coursera.org/learn/python/ungradedLab/ext-advance/lab',
+      'https://abc.labs.coursera.org/notebooks/work/W1.ipynb',
+      () => {
+        advancedAfterJupyter = true;
+        resetLabDom();
+        env.window.location.href = 'https://www.coursera.org/learn/python/supplement/final-notes';
+        const fMain = document.createElement('main');
+        const fH1 = document.createElement('h1');
+        fH1.textContent = 'Final Notes';
+        const fDone = document.createElement('span');
+        fDone.setAttribute('data-testid', 'item-completed-badge');
+        fDone.textContent = 'Completed';
+        fMain.appendChild(fH1);
+        fMain.appendChild(fDone);
+        document.body.appendChild(fMain);
+      }
+    );
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateLabsAndLti: true,
+      autoSubmitQuizzes: true,
+      automateReadings: true,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000
+    });
+    await automator.startAutoAdvance();
+    const advancedCleanly = await waitUntil(
+      () => advancedAfterJupyter && !automator.getAutoAdvanceStatus().enabled,
+      7000
+    );
+    assert.strictEqual(advancedCleanly, true, 'Full Autopilot Auto-Advance must solve external JupyterLab and advance cleanly');
+    assert.strictEqual(solverDispatches.length, 1);
 
     automator.cleanup();
   })
