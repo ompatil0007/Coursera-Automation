@@ -202,6 +202,9 @@ async function run() {
   let solveAttempts = 0;
   let diagAttempts = 0;
   let completeAttempts = 0;
+  let nextCompleteResponse = null;
+  let statusDuringSolve = null;
+  let solveBtnDisabledDuringSolve = null;
   let autoAdvanceAttempts = 0;
   let shareLinkAttempts = 0;
   let copiedTexts = [];
@@ -267,6 +270,9 @@ async function run() {
             if (completeAttempts === 1) {
               throw new Error('Receiving end does not exist');
             }
+            if (nextCompleteResponse) {
+              return nextCompleteResponse;
+            }
             return { ok: true, itemType: 'reading', status: 'completed', message: 'Marked item as completed.' };
           }
           if (msg.type === 'SET_AUTO_ADVANCE') {
@@ -293,6 +299,8 @@ async function run() {
           }
           if (msg.type === 'SOLVE_CURRENT_QUIZ') {
             solveAttempts++;
+            statusDuringSolve = popupElements.get('statusBox').textContent;
+            solveBtnDisabledDuringSolve = popupElements.get('solveQuizBtn').disabled;
             if (solveAttempts === 1) {
               throw new Error('Receiving end does not exist');
             }
@@ -463,6 +471,51 @@ async function run() {
   assert.ok(popupElements.get('statusBox').textContent.includes('Copied Shareable Link'));
   assert.ok(popupElements.get('statusBox').classList.contains('success'));
   console.log('PASS: popup.js Course Tools (Complete Item, Auto-Advance toggle, Shareable Link) work with 5-file fallback.');
+
+  // 3a-2. Verify manual Complete Item -> Solve This Quiz handoff vs Peer Assignment pause
+  await popupElements.get('clearDraftsBtn').trigger('click');
+  assert.strictEqual(popupElements.get('draftsPanel').classList.contains('show'), false);
+
+  const solveCountBeforeHandoff = solveAttempts;
+  nextCompleteResponse = {
+    ok: false,
+    itemType: 'quiz_or_assignment',
+    status: 'paused',
+    message: 'Paused: Quiz or Assignment detected. Use Solve This Quiz (Ctrl+Shift+S).'
+  };
+  await popupElements.get('completeItemBtn').trigger('click');
+  assert.strictEqual(solveAttempts, solveCountBeforeHandoff + 1, 'Manual Complete Item on quiz must hand off to SOLVE_CURRENT_QUIZ');
+  assert.strictEqual(
+    statusDuringSolve,
+    'Quiz detected — handing off to AI Quiz Solver...',
+    'Handoff must display transition status before SOLVE_CURRENT_QUIZ completes'
+  );
+  assert.strictEqual(solveBtnDisabledDuringSolve, true, 'solveQuizBtn must be disabled while handoff solve is running');
+  assert.strictEqual(popupElements.get('draftsPanel').classList.contains('show'), true, 'Handoff must render draft cards in #draftsPanel');
+  assert.strictEqual(popupElements.get('draftsTitle').textContent, 'Drafts & Manual Review (2)');
+  assert.strictEqual(popupElements.get('draftsList').children.length, 2);
+  assert.ok(popupElements.get('statusBox').textContent.includes('4/6'));
+  assert.ok(popupElements.get('statusBox').classList.contains('success'));
+  assert.strictEqual(popupElements.get('completeItemBtn').disabled, false, 'completeItemBtn must be re-enabled after handoff');
+  assert.strictEqual(popupElements.get('solveQuizBtn').disabled, false, 'solveQuizBtn must be re-enabled after handoff');
+  assert.strictEqual(popupElements.get('solveQuizBtn').classList.contains('loading'), false);
+  assert.strictEqual(popupElements.get('solveBtnLabel').textContent, 'Solve This Quiz');
+
+  const solveCountBeforePeer = solveAttempts;
+  nextCompleteResponse = {
+    ok: false,
+    itemType: 'peer_assignment',
+    status: 'paused',
+    message: 'Paused: Peer-Graded Assignment detected. Review and submit manually.'
+  };
+  await popupElements.get('completeItemBtn').trigger('click');
+  assert.strictEqual(solveAttempts, solveCountBeforePeer, 'Complete Item on peer_assignment must NOT invoke SOLVE_CURRENT_QUIZ');
+  assert.ok(popupElements.get('statusBox').textContent.includes('Shareable Link'));
+  assert.ok(popupElements.get('statusBox').textContent.includes('Solve This Quiz'));
+  assert.strictEqual(popupElements.get('completeItemBtn').disabled, false, 'completeItemBtn must be re-enabled after peer_assignment pause');
+  assert.strictEqual(popupElements.get('solveQuizBtn').disabled, false);
+  nextCompleteResponse = null;
+  console.log('PASS: popup.js manual Complete Item hands off quizzes to Solve This Quiz and never auto-solves peer assignments.');
 
   // 3b. Verify popup.js restores drafts on reopen without injecting scripts
   const reopenElements = new Map();

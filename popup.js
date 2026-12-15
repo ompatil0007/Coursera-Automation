@@ -420,16 +420,35 @@
     }
   }
 
-  solveQuizBtn.addEventListener('click', async () => {
+  async function runSolveCurrentQuiz(options = {}) {
+    if (solveQuizBtn.disabled) return;
+
     solveQuizBtn.disabled = true;
     solveQuizBtn.classList.add('loading');
     solveBtnLabel.textContent = 'Solving Quiz...';
-    setStatus('Reading quiz questions from Coursera tab...', 'info');
+    if (options.statusMessage !== null) {
+      setStatus(
+        typeof options.statusMessage === 'string' && options.statusMessage
+          ? options.statusMessage
+          : 'Reading quiz questions from Coursera tab...',
+        'info'
+      );
+    }
     renderDraftItems([]);
 
     try {
-      const tab = await getActiveCourseraTab('Open an HTTPS Coursera quiz page first.');
-      if (!tab) return;
+      let tab = null;
+      if (options && options.tab && typeof options.tab.id === 'number') {
+        if (!isCourseraUrl(options.tab.url)) {
+          setStatus('Open an HTTPS Coursera quiz page first.', 'error');
+          return;
+        }
+        activeTabId = options.tab.id;
+        tab = options.tab;
+      } else {
+        tab = await getActiveCourseraTab('Open an HTTPS Coursera quiz page first.');
+        if (!tab) return;
+      }
 
       const response = await sendTabMessageWithInject(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
 
@@ -446,10 +465,12 @@
       solveQuizBtn.classList.remove('loading');
       solveBtnLabel.textContent = 'Solve This Quiz';
     }
-  });
+  }
+
+  solveQuizBtn.addEventListener('click', () => runSolveCurrentQuiz());
 
   completeItemBtn.addEventListener('click', async () => {
-    if (completeItemBtn.disabled) return;
+    if (completeItemBtn.disabled || solveQuizBtn.disabled) return;
     completeItemBtn.disabled = true;
     setStatus('Completing current course item...', 'info');
     try {
@@ -459,8 +480,22 @@
       const res = await sendTabMessageWithInject(tab.id, { type: 'COMPLETE_CURRENT_ITEM' });
       if (res && res.ok) {
         setStatus(res.message || 'Item completed.', 'success');
+      } else if (res && res.itemType === 'quiz_or_assignment' && res.status === 'paused') {
+        setStatus('Quiz detected — handing off to AI Quiz Solver...', 'info');
+        completeItemBtn.disabled = false;
+        await runSolveCurrentQuiz({ tab, statusMessage: null });
+      } else if (res && res.itemType === 'peer_assignment') {
+        setStatus(
+          'Paused: Peer-Graded Assignment detected. Use Shareable Link on the My Submission tab, or Solve This Quiz for essay prompts.',
+          'info'
+        );
+      } else if (res && (res.itemType === 'code_lab' || res.itemType === 'unsupported')) {
+        setStatus(res.message || res.error || 'Paused on this item.', 'info');
       } else {
-        setStatus(res?.error || res?.message || 'Could not complete this item.', 'error');
+        setStatus(
+          res?.error || res?.message || 'Could not complete this item.',
+          res?.status === 'disabled_by_setting' ? 'info' : 'error'
+        );
       }
     } catch (err) {
       setStatus((err && err.message) || 'Could not complete this item.', 'error');
