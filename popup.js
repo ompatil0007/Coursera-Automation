@@ -1,6 +1,23 @@
 (function () {
   const { GROQ_MODELS, GEMINI_MODELS, DEFAULT_SETTINGS, validateApiKey } = CourseraSolverDefaults;
 
+  const CONTENT_SCRIPT_FILES = [
+    'content/dom_utils.js',
+    'content/extractors.js',
+    'content/injectors.js',
+    'content.js'
+  ];
+
+  const TYPE_BADGE_LABELS = {
+    essay: 'Essay',
+    discussion: 'Discussion',
+    code_block: 'Code Block',
+    lab: 'Lab',
+    ordering: 'Ordering',
+    math: 'Math',
+    dropdown: 'Dropdown'
+  };
+
   const solveQuizBtn = document.getElementById('solveQuizBtn');
   const solveBtnLabel = document.getElementById('solveBtnLabel');
   const providerButtons = Array.from(document.querySelectorAll('.seg-btn[data-provider]'));
@@ -14,10 +31,32 @@
   const backupApiKeyInputEl = document.getElementById('backupApiKeyInput');
   const toggleBackupKeyBtn = document.getElementById('toggleBackupKeyBtn');
   const saveBackupKeyBtn = document.getElementById('saveBackupKeyBtn');
+  const testBackupKeyBtn = document.getElementById('testBackupKeyBtn');
   const statusBoxEl = document.getElementById('statusBox');
+  const draftsPanelEl = document.getElementById('draftsPanel');
+  const draftsTitleEl = document.getElementById('draftsTitle');
+  const clearDraftsBtn = document.getElementById('clearDraftsBtn');
+  const draftsListEl = document.getElementById('draftsList');
   const openOptionsBtn = document.getElementById('openOptionsBtn');
 
   let settings = { ...DEFAULT_SETTINGS };
+  let activeTabId = null;
+
+  /**
+   * Validate that a tab URL belongs strictly to HTTPS Coursera domains.
+   */
+  function isCourseraUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    try {
+      const parsed = new URL(url);
+      return (
+        parsed.protocol === 'https:' &&
+        (parsed.hostname === 'coursera.org' || parsed.hostname.endsWith('.coursera.org'))
+      );
+    } catch {
+      return false;
+    }
+  }
 
   function setStatus(message, type = 'info') {
     statusBoxEl.textContent = message;
@@ -37,7 +76,7 @@
 
   function populateModels(provider, selectedModel) {
     const models = provider === 'groq' ? GROQ_MODELS : GEMINI_MODELS;
-    modelSelectEl.innerHTML = '';
+    modelSelectEl.replaceChildren();
     for (const m of models) {
       const opt = document.createElement('option');
       opt.value = m.id;
@@ -74,6 +113,190 @@
     const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
     settings = { ...DEFAULT_SETTINGS, ...stored };
     syncUiFromSettings();
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fallback to textarea selection below
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    ta.remove();
+    return copied;
+  }
+
+  function createDraftCard(item) {
+    const card = document.createElement('div');
+    card.className = 'draft-card';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'draft-card-top';
+
+    const rawType = typeof item.type === 'string' ? item.type : 'essay';
+    const badge = document.createElement('span');
+    badge.className = 'draft-badge';
+    badge.dataset.type = rawType;
+    badge.textContent = TYPE_BADGE_LABELS[rawType] || rawType;
+
+    const indexLabel = document.createElement('span');
+    indexLabel.className = 'draft-index';
+    const qNum = typeof item.questionIndex === 'number' ? item.questionIndex + 1 : '?';
+    indexLabel.textContent = `Item #${qNum}`;
+
+    topRow.appendChild(badge);
+    topRow.appendChild(indexLabel);
+    card.appendChild(topRow);
+
+    const promptEl = document.createElement('div');
+    promptEl.className = 'draft-prompt';
+    promptEl.textContent = item.promptPreview || item.title || `Question #${qNum}`;
+    card.appendChild(promptEl);
+
+    if (item.note) {
+      const noteEl = document.createElement('div');
+      noteEl.className = 'draft-note';
+      noteEl.textContent = item.note;
+      card.appendChild(noteEl);
+    }
+
+    const contentEl = document.createElement('pre');
+    contentEl.className = 'draft-content';
+    contentEl.textContent = item.content || '';
+    card.appendChild(contentEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'draft-actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn-draft';
+    copyBtn.textContent = 'Copy';
+
+    let copyResetTimer = null;
+    copyBtn.addEventListener('click', async () => {
+      const ok = await copyText(item.content || '');
+      if (!ok) {
+        setStatus('Could not copy to clipboard.', 'error');
+        return;
+      }
+      copyBtn.textContent = 'Copied!';
+      clearTimeout(copyResetTimer);
+      copyResetTimer = setTimeout(() => {
+        copyBtn.textContent = 'Copy';
+      }, 1500);
+    });
+    actions.appendChild(copyBtn);
+
+    if (item.canInsert === true) {
+      const insertBtn = document.createElement('button');
+      insertBtn.type = 'button';
+      insertBtn.className = 'btn-draft btn-draft-insert';
+      insertBtn.textContent = 'Insert';
+
+      insertBtn.addEventListener('click', async () => {
+        insertBtn.disabled = true;
+        insertBtn.textContent = 'Inserting...';
+        try {
+          let targetTabId = activeTabId;
+          if (targetTabId === null) {
+            const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+            targetTabId = tab && tab.id ? tab.id : null;
+          }
+          if (targetTabId === null) {
+            throw new Error('No active Coursera tab found.');
+          }
+          const res = await chrome.tabs.sendMessage(targetTabId, {
+            type: 'INSERT_DRAFT',
+            questionIndex: item.questionIndex,
+            content: item.content || ''
+          });
+          if (res && res.ok) {
+            insertBtn.textContent = 'Inserted';
+            setStatus(`Inserted draft for item #${qNum}.`, 'success');
+          } else {
+            insertBtn.textContent = 'Insert';
+            setStatus((res && res.error) || 'Failed to insert draft.', 'error');
+          }
+        } catch (err) {
+          insertBtn.textContent = 'Insert';
+          setStatus((err && err.message) || 'Failed to insert draft.', 'error');
+        } finally {
+          insertBtn.disabled = false;
+        }
+      });
+
+      actions.appendChild(insertBtn);
+    }
+
+    card.appendChild(actions);
+    return card;
+  }
+
+  function renderDraftItems(draftItems) {
+    const items = Array.isArray(draftItems) ? draftItems : [];
+    draftsListEl.replaceChildren();
+    if (items.length === 0) {
+      draftsPanelEl.classList.remove('show');
+      draftsTitleEl.textContent = 'Drafts & Manual Review (0)';
+      return;
+    }
+
+    draftsTitleEl.textContent = `Drafts & Manual Review (${items.length})`;
+    for (const item of items) {
+      draftsListEl.appendChild(createDraftCard(item));
+    }
+    draftsPanelEl.classList.add('show');
+  }
+
+  function buildSolveSummary(response) {
+    const draftCount = Array.isArray(response.draftItems) ? response.draftItems.length : 0;
+    const skippedCount = typeof response.skipped === 'number' ? response.skipped : 0;
+    const parts = [`Filled ${response.applied}/${response.total}`];
+    if (draftCount > 0) {
+      parts.push(`${draftCount} draft(s)`);
+    }
+    if (skippedCount > 0) {
+      parts.push(`${skippedCount} skipped`);
+    }
+    const modelSuffix = response.model ? ` (${response.model})` : '';
+    return `${parts.join(' · ')}${modelSuffix}.`;
+  }
+
+  async function runKeyTest(btn, provider, keyInput) {
+    const key = keyInput.value.trim();
+    const originalLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '...';
+    setStatus('Testing API key...', 'info');
+    try {
+      const result = await chrome.runtime.sendMessage({
+        type: 'TEST_API_KEY',
+        provider,
+        apiKey: key
+      });
+      setStatus(result?.message || 'Test failed.', result?.ok ? 'success' : 'error');
+    } catch (err) {
+      setStatus((err && err.message) || 'Test failed.', 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = originalLabel;
+    }
   }
 
   providerButtons.forEach((btn) => {
@@ -130,22 +353,22 @@
     setStatus(key ? 'Backup Gemini key saved.' : 'Backup Gemini key cleared.', 'success');
   });
 
-  testKeyBtn.addEventListener('click', async () => {
-    const provider = settings.llmProvider;
-    const key = apiKeyInputEl.value.trim();
-    testKeyBtn.disabled = true;
-    testKeyBtn.textContent = '...';
-    setStatus('Testing API key...', 'info');
-    try {
-      const result = await chrome.runtime.sendMessage({
-        type: 'TEST_API_KEY',
-        provider,
-        apiKey: key
-      });
-      setStatus(result?.message || 'Test failed.', result?.ok ? 'success' : 'error');
-    } finally {
-      testKeyBtn.disabled = false;
-      testKeyBtn.textContent = 'Test';
+  testKeyBtn.addEventListener('click', () => {
+    runKeyTest(testKeyBtn, settings.llmProvider, apiKeyInputEl);
+  });
+
+  testBackupKeyBtn.addEventListener('click', () => {
+    runKeyTest(testBackupKeyBtn, 'gemini', backupApiKeyInputEl);
+  });
+
+  clearDraftsBtn.addEventListener('click', async () => {
+    renderDraftItems([]);
+    if (activeTabId !== null) {
+      try {
+        await chrome.tabs.sendMessage(activeTabId, { type: 'CLEAR_DRAFTS' });
+      } catch {
+        // Silent no-op if tab is closed or content script is unavailable
+      }
     }
   });
 
@@ -154,6 +377,7 @@
     solveQuizBtn.classList.add('loading');
     solveBtnLabel.textContent = 'Solving Quiz...';
     setStatus('Reading quiz questions from Coursera tab...', 'info');
+    renderDraftItems([]);
 
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -161,30 +385,33 @@
         setStatus('No active browser tab found.', 'error');
         return;
       }
-      if (!tab.url || !tab.url.includes('coursera.org')) {
-        setStatus('Open a Coursera quiz page first.', 'error');
+      if (!isCourseraUrl(tab.url)) {
+        setStatus('Open an HTTPS Coursera quiz page first.', 'error');
         return;
       }
+
+      activeTabId = tab.id;
 
       let response;
       try {
         response = await chrome.tabs.sendMessage(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
       } catch {
-        // Inject content.js if the tab was open before the extension loaded
+        // Inject modular content scripts in manifest dependency order if tab pre-dated extension load
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['content.js']
+          files: CONTENT_SCRIPT_FILES
         });
         response = await chrome.tabs.sendMessage(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
       }
 
       if (response && response.ok) {
-        setStatus(`Filled ${response.applied}/${response.total} answers (${response.model}).`, 'success');
+        setStatus(buildSolveSummary(response), 'success');
+        renderDraftItems(response.draftItems || []);
       } else {
         setStatus(response?.error || 'Could not solve quiz on this page.', 'error');
       }
     } catch (err) {
-      setStatus(err.message || 'Unexpected error.', 'error');
+      setStatus((err && err.message) || 'Unexpected error.', 'error');
     } finally {
       solveQuizBtn.disabled = false;
       solveQuizBtn.classList.remove('loading');
@@ -196,5 +423,31 @@
     chrome.runtime.openOptionsPage();
   });
 
-  loadSettings();
+  async function restoreLastDrafts() {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || typeof tab.id !== 'number' || !isCourseraUrl(tab.url)) {
+        return;
+      }
+      const res = await chrome.tabs.sendMessage(tab.id, { type: 'GET_LAST_DRAFTS' });
+      if (res?.ok && Array.isArray(res.draftItems) && res.draftItems.length > 0) {
+        activeTabId = tab.id;
+        renderDraftItems(res.draftItems);
+      }
+    } catch {
+      // Silent no-op: do not inject scripts on passive popup open
+    }
+  }
+
+  async function init() {
+    await loadSettings();
+    await restoreLastDrafts();
+  }
+
+  window.CQS_POPUP = {
+    isCourseraUrl,
+    CONTENT_SCRIPT_FILES
+  };
+
+  init();
 })();

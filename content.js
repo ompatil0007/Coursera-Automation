@@ -1,6 +1,12 @@
 (function () {
-  if (window.__courseraQuizSolverLoaded) return;
-  window.__courseraQuizSolverLoaded = true;
+  'use strict';
+
+  if (typeof window.__cqsCleanup === 'function') {
+    window.__cqsCleanup();
+  }
+
+  let lastExtractedQuestions = [];
+  let lastDraftItems = [];
 
   function showToast(text, type = 'info') {
     let toast = document.getElementById('cqs-toast');
@@ -49,148 +55,20 @@
     }, 5000);
   }
 
-  function cleanText(el) {
-    return (el?.innerText || el?.textContent || '').replace(/\s+/g, ' ').trim();
-  }
-
-  function findQuestionContainers() {
-    const selectors = [
-      '[data-testid^="part-Submission_"]',
-      '.rc-FormPartsQuestion',
-      '[role="group"][aria-labelledby]',
-      'fieldset'
-    ];
-
-    for (const sel of selectors) {
-      const found = Array.from(document.querySelectorAll(sel)).filter((el) => {
-        const inputs = el.querySelectorAll('input[type="radio"], input[type="checkbox"], input[type="text"], input[type="number"], textarea');
-        return inputs.length > 0;
-      });
-      if (found.length > 0) {
-        // Filter out nested containers if a parent already matched
-        return found.filter((el) => !found.some((other) => other !== el && other.contains(el)));
-      }
-    }
-    return [];
-  }
-
-  function extractPrompt(container, inputs) {
-    const clone = container.cloneNode(true);
-    clone.querySelectorAll('input, label, [role="radiogroup"], [role="group"]').forEach((n) => {
-      if (n.querySelector && n.querySelector('input')) {
-        n.remove();
-      }
-    });
-    const text = cleanText(clone);
-    if (text) return text;
-
-    const heading = container.querySelector('[data-testid="cml-viewer"], .rc-CML, h3, h4, p, legend');
-    if (heading) return cleanText(heading);
-
-    if (inputs[0]?.getAttribute('aria-label')) {
-      return inputs[0].getAttribute('aria-label');
-    }
-    return 'Question';
-  }
-
-  function getOptionLabel(input) {
-    const labelEl = input.closest('label')
-      || (input.id ? document.querySelector(`label[for="${CSS.escape(input.id)}"]`) : null)
-      || input.parentElement;
-    return cleanText(labelEl);
-  }
-
-  function extractQuestions() {
-    const containers = findQuestionContainers();
-    const questions = [];
-
-    containers.forEach((container) => {
-      const radios = Array.from(container.querySelectorAll('input[type="radio"]'));
-      const checkboxes = Array.from(container.querySelectorAll('input[type="checkbox"]'));
-      const textInputs = Array.from(container.querySelectorAll('input[type="text"], input[type="number"], textarea'));
-
-      if (radios.length > 0) {
-        questions.push({
-          type: 'single_choice',
-          prompt: extractPrompt(container, radios),
-          options: radios.map(getOptionLabel),
-          elements: radios
-        });
-      } else if (checkboxes.length > 0) {
-        questions.push({
-          type: 'multi_choice',
-          prompt: extractPrompt(container, checkboxes),
-          options: checkboxes.map(getOptionLabel),
-          elements: checkboxes
-        });
-      } else if (textInputs.length > 0) {
-        questions.push({
-          type: 'text',
-          prompt: extractPrompt(container, textInputs),
-          options: [],
-          elements: textInputs
-        });
-      }
-    });
-
-    return questions;
-  }
-
-  function setNativeValue(el, value) {
-    const proto = el.tagName === 'TEXTAREA'
-      ? window.HTMLTextAreaElement.prototype
-      : window.HTMLInputElement.prototype;
-    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (descriptor && descriptor.set) {
-      descriptor.set.call(el, value);
-    } else {
-      el.value = value;
-    }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  }
-
-  function selectInput(input, shouldCheck) {
-    if (input.checked === shouldCheck) return;
-    input.click();
-    if (input.checked !== shouldCheck) {
-      input.checked = shouldCheck;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-  }
-
-  function applyAnswers(questions, answers) {
-    let appliedCount = 0;
-
-    for (const ans of answers) {
-      const q = questions[ans.questionIndex];
-      if (!q) continue;
-
-      if (q.type === 'single_choice' && Array.isArray(ans.selectedIndices) && ans.selectedIndices.length > 0) {
-        const idx = ans.selectedIndices[0];
-        const target = q.elements[idx];
-        if (target) {
-          selectInput(target, true);
-          appliedCount++;
-        }
-      } else if (q.type === 'multi_choice' && Array.isArray(ans.selectedIndices)) {
-        const wanted = new Set(ans.selectedIndices);
-        q.elements.forEach((el, idx) => {
-          selectInput(el, wanted.has(idx));
-        });
-        if (ans.selectedIndices.length > 0) appliedCount++;
-      } else if (q.type === 'text' && typeof ans.textAnswer === 'string' && ans.textAnswer.trim()) {
-        setNativeValue(q.elements[0], ans.textAnswer.trim());
-        appliedCount++;
-      }
-    }
-
-    return appliedCount;
-  }
-
   async function solveCurrentQuiz() {
-    const questions = extractQuestions();
+    lastDraftItems = [];
+    const extractors = window.CQS && window.CQS.extractors;
+    const injectors = window.CQS && window.CQS.injectors;
+
+    if (!extractors || !injectors) {
+      const err = 'Extension modules not loaded. Reload the extension or refresh the tab.';
+      showToast(err, 'error');
+      return { ok: false, error: err };
+    }
+
+    const questions = extractors.extractQuestions();
+    lastExtractedQuestions = questions;
+
     if (questions.length === 0) {
       showToast('No quiz questions detected on this page.', 'error');
       return { ok: false, error: 'No quiz questions detected on this page.' };
@@ -198,31 +76,112 @@
 
     showToast(`Solving ${questions.length} question(s)...`, 'info');
 
-    const payload = questions.map(({ type, prompt, options }) => ({ type, prompt, options }));
+    const payload = extractors.serializeForBackground(questions);
     const response = await chrome.runtime.sendMessage({
       type: 'SOLVE_QUESTIONS',
       questions: payload
     });
 
     if (!response || !response.ok) {
-      const errMsg = response?.error || 'Failed to solve quiz.';
+      const errMsg = (response && response.error) || 'Failed to solve quiz.';
       showToast(errMsg, 'error');
       return { ok: false, error: errMsg };
     }
 
-    const applied = applyAnswers(questions, response.answers);
-    const summary = `Filled ${applied}/${questions.length} answers using ${response.provider} (${response.model}). Review before submitting.`;
+    const result = await injectors.applyAnswers(questions, response.answers || []);
+    lastDraftItems = Array.isArray(result.draftItems) ? result.draftItems : [];
+    const draftCount = lastDraftItems.length;
+    const batchCount = response.batchCount || 1;
+
+    const summary = draftCount > 0
+      ? `Filled ${result.applied}/${questions.length} items (${draftCount} draft(s) ready in popup) using ${response.provider} (${response.model}). Review before submitting.`
+      : `Filled ${result.applied}/${questions.length} answers using ${response.provider} (${response.model}). Review before submitting.`;
+
     showToast(summary, 'success');
-    return { ok: true, applied, total: questions.length, provider: response.provider, model: response.model };
+
+    return {
+      ok: true,
+      applied: result.applied,
+      total: questions.length,
+      skipped: result.skipped,
+      provider: response.provider,
+      model: response.model,
+      batchCount,
+      draftItems: lastDraftItems
+    };
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (message?.type === 'SOLVE_CURRENT_QUIZ') {
+  function handleInsertDraft(message) {
+    const injectors = window.CQS && window.CQS.injectors;
+    if (!injectors) {
+      return { ok: false, error: 'Extension modules not loaded.' };
+    }
+
+    const qIdx = message.questionIndex;
+    if (typeof qIdx !== 'number' || !Number.isInteger(qIdx)) {
+      return { ok: false, error: 'Invalid question index for draft insertion.' };
+    }
+
+    const question = lastExtractedQuestions.find(
+      (q, i) => (typeof q.questionIndex === 'number' ? q.questionIndex : i) === qIdx
+    );
+
+    if (!question) {
+      const err = 'Target editor no longer found on page.';
+      showToast(err, 'error');
+      return { ok: false, error: err };
+    }
+
+    const res = injectors.insertDraftContent(question, message.content);
+    if (res.ok) {
+      showToast(`Inserted draft for item ${qIdx + 1}. Review before submitting.`, 'success');
+      return { ok: true };
+    }
+
+    const err = res.error || 'Failed to insert draft content.';
+    showToast(err, 'error');
+    return { ok: false, error: err };
+  }
+
+  function handleMessage(message, _sender, sendResponse) {
+    if (!message || !message.type) return false;
+
+    if (message.type === 'SOLVE_CURRENT_QUIZ') {
       solveCurrentQuiz()
         .then((res) => sendResponse(res))
-        .catch((err) => sendResponse({ ok: false, error: err.message }));
+        .catch((err) => {
+          const errMsg = err && err.message ? err.message : 'Unexpected error solving quiz.';
+          showToast(errMsg, 'error');
+          sendResponse({ ok: false, error: errMsg });
+        });
       return true;
     }
+
+    if (message.type === 'INSERT_DRAFT') {
+      try {
+        sendResponse(handleInsertDraft(message));
+      } catch (err) {
+        sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to insert draft.' });
+      }
+      return false;
+    }
+
+    if (message.type === 'GET_LAST_DRAFTS') {
+      sendResponse({ ok: true, draftItems: lastDraftItems });
+      return false;
+    }
+
+    if (message.type === 'CLEAR_DRAFTS') {
+      lastDraftItems = [];
+      sendResponse({ ok: true });
+      return false;
+    }
+
     return false;
-  });
+  }
+
+  chrome.runtime.onMessage.addListener(handleMessage);
+  window.__cqsCleanup = function () {
+    chrome.runtime.onMessage.removeListener(handleMessage);
+  };
 })();

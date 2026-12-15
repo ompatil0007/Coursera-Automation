@@ -19,7 +19,9 @@
     groqModel: 'openai/gpt-oss-20b',
     geminiApiKey: '', // Add your Gemini API key (AIza... or AQ....) in the extension popup or options
     geminiBackupApiKey: '', // Optional backup Gemini API key for automatic failover
-    geminiModel: 'gemini-3.5-flash-lite'
+    geminiModel: 'gemini-3.5-flash-lite',
+    requestTimeoutMs: 30000,
+    maxCharsPerBatch: 14000
   };
 
   /**

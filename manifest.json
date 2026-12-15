@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Coursera Quiz Solver",
-  "version": "3.2.0",
+  "version": "4.0.0",
   "description": "AI-powered Coursera quiz assistant using Groq and Gemini",
   "author": "Om Patil (ompatil0007)",
   "icons": {
@@ -30,6 +30,9 @@
         "https://*.coursera.org/*"
       ],
       "js": [
+        "content/dom_utils.js",
+        "content/extractors.js",
+        "content/injectors.js",
         "content.js"
       ],
       "run_at": "document_idle"

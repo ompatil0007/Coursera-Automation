@@ -1,15 +1,35 @@
 (function () {
   const { GROQ_MODELS, GEMINI_MODELS, DEFAULT_SETTINGS, validateApiKey } = CourseraSolverDefaults;
 
+  const TIMEOUT_MIN = 5000;
+  const TIMEOUT_MAX = 120000;
+  const BATCH_MIN = 2000;
+  const BATCH_MAX = 60000;
+
   const defaultProviderEl = document.getElementById('defaultProvider');
   const geminiKeyEl = document.getElementById('geminiKey');
   const geminiBackupKeyEl = document.getElementById('geminiBackupKey');
   const geminiModelEl = document.getElementById('geminiModel');
   const groqKeyEl = document.getElementById('groqKey');
   const groqModelEl = document.getElementById('groqModel');
+  const requestTimeoutMsEl = document.getElementById('requestTimeoutMs');
+  const maxCharsPerBatchEl = document.getElementById('maxCharsPerBatch');
   const saveBtn = document.getElementById('saveBtn');
   const resetBtn = document.getElementById('resetBtn');
   const statusEl = document.getElementById('status');
+
+  const DEFAULT_RESET_BTN_TEXT = resetBtn.textContent || 'Reset to Defaults';
+  let confirmResetPending = false;
+  let resetConfirmTimer = null;
+
+  function clearResetConfirmation() {
+    confirmResetPending = false;
+    if (resetConfirmTimer !== null) {
+      clearTimeout(resetConfirmTimer);
+      resetConfirmTimer = null;
+    }
+    resetBtn.textContent = DEFAULT_RESET_BTN_TEXT;
+  }
 
   function showStatus(msg, type = 'success') {
     statusEl.textContent = msg;
@@ -27,7 +47,7 @@
   });
 
   function populateSelect(selectEl, models, current) {
-    selectEl.innerHTML = '';
+    selectEl.replaceChildren();
     for (const m of models) {
       const opt = document.createElement('option');
       opt.value = m.id;
@@ -37,6 +57,18 @@
     selectEl.value = models.some((m) => m.id === current) ? current : models[0].id;
   }
 
+  function parseBoundedInteger(inputEl, label, min, max) {
+    const raw = inputEl.value.trim();
+    if (!raw) {
+      return { valid: false, error: `${label} is required (${min}–${max}).` };
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < min || num > max) {
+      return { valid: false, error: `${label} must be a whole number between ${min} and ${max}.` };
+    }
+    return { valid: true, value: num };
+  }
+
   async function load() {
     const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
     const s = { ...DEFAULT_SETTINGS, ...stored };
@@ -44,11 +76,14 @@
     geminiKeyEl.value = s.geminiApiKey;
     geminiBackupKeyEl.value = s.geminiBackupApiKey || '';
     groqKeyEl.value = s.groqApiKey;
+    requestTimeoutMsEl.value = String(s.requestTimeoutMs);
+    maxCharsPerBatchEl.value = String(s.maxCharsPerBatch);
     populateSelect(geminiModelEl, GEMINI_MODELS, s.geminiModel);
     populateSelect(groqModelEl, GROQ_MODELS, s.groqModel);
   }
 
   saveBtn.addEventListener('click', async () => {
+    clearResetConfirmation();
     const geminiKey = geminiKeyEl.value.trim();
     const geminiBackupKey = geminiBackupKeyEl.value.trim();
     const groqKey = groqKeyEl.value.trim();
@@ -75,22 +110,60 @@
       }
     }
 
+    const timeoutCheck = parseBoundedInteger(
+      requestTimeoutMsEl,
+      'Request Timeout (ms)',
+      TIMEOUT_MIN,
+      TIMEOUT_MAX
+    );
+    if (!timeoutCheck.valid) {
+      showStatus(timeoutCheck.error, 'error');
+      return;
+    }
+
+    const batchCheck = parseBoundedInteger(
+      maxCharsPerBatchEl,
+      'Max Characters per Batch',
+      BATCH_MIN,
+      BATCH_MAX
+    );
+    if (!batchCheck.valid) {
+      showStatus(batchCheck.error, 'error');
+      return;
+    }
+
     await chrome.storage.local.set({
       llmProvider: defaultProviderEl.value,
       geminiApiKey: geminiKey,
       geminiBackupApiKey: geminiBackupKey,
       geminiModel: geminiModelEl.value,
       groqApiKey: groqKey,
-      groqModel: groqModelEl.value
+      groqModel: groqModelEl.value,
+      requestTimeoutMs: timeoutCheck.value,
+      maxCharsPerBatch: batchCheck.value
     });
 
     showStatus('Settings saved successfully.', 'success');
   });
 
   resetBtn.addEventListener('click', async () => {
+    if (!confirmResetPending) {
+      confirmResetPending = true;
+      resetBtn.textContent = 'Click again to confirm reset';
+      showStatus(
+        'Warning: Click again within 4 seconds to reset all settings and API keys to defaults.',
+        'warning'
+      );
+      resetConfirmTimer = setTimeout(() => {
+        clearResetConfirmation();
+      }, 4000);
+      return;
+    }
+
+    clearResetConfirmation();
     await chrome.storage.local.set({ ...DEFAULT_SETTINGS });
     await load();
-    showStatus('Reset to default keys and models.', 'success');
+    showStatus('Reset to default settings.', 'success');
   });
 
   load();

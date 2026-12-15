@@ -1,0 +1,1158 @@
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function readRepoFile(relPath) {
+  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+}
+
+function test(name, fn) {
+  return { name, fn };
+}
+
+// ============================================================================
+// Lightweight DOM Mock for Content Script & Injector Tests
+// ============================================================================
+function createMockDomEnv() {
+  class MockEvent {
+    constructor(type, opts = {}) {
+      this.type = type;
+      this.bubbles = Boolean(opts.bubbles);
+      this.cancelable = Boolean(opts.cancelable);
+    }
+  }
+
+  class MockInputEvent extends MockEvent {
+    constructor(type, opts = {}) {
+      super(type, opts);
+      this.inputType = opts.inputType || '';
+      this.data = opts.data || '';
+    }
+  }
+
+  class MockNode {
+    constructor(nodeType, doc) {
+      this.nodeType = nodeType;
+      this.ownerDocument = doc;
+      this.parentNode = null;
+      this.parentElement = null;
+      this.childNodes = [];
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx > 0 ? this.parentNode.childNodes[idx - 1] : null;
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      child.parentElement = this.nodeType === 1 ? this : null;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        child.parentElement = null;
+      }
+      return child;
+    }
+    replaceChild(newChild, oldChild) {
+      const idx = this.childNodes.indexOf(oldChild);
+      if (idx === -1) return oldChild;
+      if (newChild.parentNode) newChild.parentNode.removeChild(newChild);
+      newChild.parentNode = this;
+      newChild.parentElement = this.nodeType === 1 ? this : null;
+      oldChild.parentNode = null;
+      oldChild.parentElement = null;
+      this.childNodes[idx] = newChild;
+      return oldChild;
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    get textContent() {
+      if (this.nodeType === 3) return this._text || '';
+      return this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(val) {
+      if (this.nodeType === 3) {
+        this._text = String(val);
+        return;
+      }
+      this.childNodes = [];
+      if (val !== '' && val !== null && val !== undefined) {
+        this.appendChild(new MockTextNode(String(val), this.ownerDocument));
+      }
+    }
+  }
+
+  class MockTextNode extends MockNode {
+    constructor(text, doc) {
+      super(3, doc);
+      this._text = String(text);
+    }
+  }
+
+  class MockClassList {
+    constructor(el) {
+      this._el = el;
+    }
+    _getSet() {
+      const raw = this._el.getAttribute('class') || '';
+      return new Set(raw.split(/\s+/).filter(Boolean));
+    }
+    _save(set) {
+      this._el.setAttribute('class', Array.from(set).join(' '));
+    }
+    add(...cls) {
+      const s = this._getSet();
+      cls.forEach((c) => s.add(c));
+      this._save(s);
+    }
+    contains(c) {
+      return this._getSet().has(c);
+    }
+  }
+
+  class MockElement extends MockNode {
+    constructor(tagName, doc) {
+      super(1, doc);
+      this.tagName = String(tagName).toUpperCase();
+      this.attributes = new Map();
+      this.style = {};
+      this.events = [];
+      this._listeners = new Map();
+      this.classList = new MockClassList(this);
+      this.isConnected = true;
+    }
+    get id() {
+      return this.getAttribute('id') || '';
+    }
+    set id(v) {
+      this.setAttribute('id', v);
+    }
+    get className() {
+      return this.getAttribute('class') || '';
+    }
+    set className(v) {
+      this.setAttribute('class', v);
+    }
+    get children() {
+      return this.childNodes.filter((c) => c.nodeType === 1);
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    setAttribute(name, val) {
+      this.attributes.set(name, String(val));
+    }
+    hasAttribute(name) {
+      return this.attributes.has(name);
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    dispatchEvent(evt) {
+      this.events.push(evt.type);
+      const list = this._listeners.get(evt.type) || [];
+      for (const fn of list) fn(evt);
+      if (evt.bubbles && this.parentElement) {
+        this.parentElement.dispatchEvent(evt);
+      }
+      return true;
+    }
+    focus() {
+      this.focused = true;
+    }
+    click() {
+      this.clicked = (this.clicked || 0) + 1;
+      if (this.tagName === 'INPUT') {
+        const t = (this.getAttribute('type') || 'text').toLowerCase();
+        if (t === 'radio') {
+          this.checked = true;
+        } else if (t === 'checkbox') {
+          this.checked = !this.checked;
+        }
+      }
+      this.dispatchEvent(new MockEvent('click', { bubbles: true }));
+    }
+    cloneNode(deep) {
+      const copy = this.ownerDocument.createElement(this.tagName.toLowerCase());
+      for (const [k, v] of this.attributes.entries()) copy.setAttribute(k, v);
+      if ('value' in this) copy.value = this.value;
+      if ('checked' in this) copy.checked = this.checked;
+      if ('disabled' in this) copy.disabled = this.disabled;
+      if (deep) {
+        for (const ch of this.childNodes) {
+          copy.appendChild(
+            ch.nodeType === 3
+              ? new MockTextNode(ch.textContent, this.ownerDocument)
+              : ch.cloneNode(true)
+          );
+        }
+      }
+      return copy;
+    }
+    matches(selector) {
+      return selector.split(',').some((part) => matchesSingleSelector(this, part.trim()));
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const results = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (ch.matches(selector)) results.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return results;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+    compareDocumentPosition(other) {
+      if (this === other) return 0;
+      const root = this.ownerDocument && this.ownerDocument.body;
+      if (!root) return 0;
+      const order = [];
+      const walk = (n) => {
+        order.push(n);
+        for (const ch of n.childNodes) walk(ch);
+      };
+      walk(root);
+      const aIdx = order.indexOf(this);
+      const bIdx = order.indexOf(other);
+      if (aIdx === -1 || bIdx === -1) return 0;
+      return aIdx < bIdx ? 4 : 2;
+    }
+  }
+
+  class MockHTMLInputElement extends MockElement {
+    constructor(doc) {
+      super('input', doc);
+      this._value = '';
+      this.checked = false;
+    }
+    get type() {
+      return (this.getAttribute('type') || 'text').toLowerCase();
+    }
+    set type(v) {
+      this.setAttribute('type', v);
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v);
+    }
+  }
+
+  class MockHTMLTextAreaElement extends MockElement {
+    constructor(doc) {
+      super('textarea', doc);
+      this._value = '';
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v);
+    }
+  }
+
+  class MockHTMLSelectElement extends MockElement {
+    constructor(doc) {
+      super('select', doc);
+      this._value = '';
+      this.selectedIndex = -1;
+    }
+    get options() {
+      return this.children.filter((c) => c.tagName === 'OPTION');
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v);
+    }
+  }
+
+  function matchesSingleSelector(el, sel) {
+    if (!sel) return false;
+    // Handle descendant combinators like `[role="listbox"] [role="option"]` or `[data-testid*="math"] input`
+    const parts = sel.trim().split(/\s+/);
+    if (parts.length > 1) {
+      const last = parts[parts.length - 1];
+      if (!matchesCompound(el, last)) return false;
+      let cur = el.parentElement;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        while (cur && !matchesCompound(cur, parts[i])) {
+          cur = cur.parentElement;
+        }
+        if (!cur) return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    }
+    return matchesCompound(el, sel);
+  }
+
+  function matchesCompound(el, sel) {
+    let remaining = sel.trim();
+    if (!remaining) return false;
+
+    const notMatch = remaining.match(/:not\(([^)]+)\)/);
+    if (notMatch) {
+      if (matchesCompound(el, notMatch[1])) return false;
+      remaining = remaining.replace(notMatch[0], '');
+    }
+
+    const tagMatch = remaining.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+    if (tagMatch) {
+      if (el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
+      remaining = remaining.slice(tagMatch[0].length);
+    }
+
+    while (remaining.length > 0) {
+      if (remaining[0] === '#') {
+        const m = remaining.match(/^#([a-zA-Z0-9_-]+)/);
+        if (!m || el.id !== m[1]) return false;
+        remaining = remaining.slice(m[0].length);
+      } else if (remaining[0] === '.') {
+        const m = remaining.match(/^\.([a-zA-Z0-9_-]+)/);
+        if (!m || !el.classList.contains(m[1])) return false;
+        remaining = remaining.slice(m[0].length);
+      } else if (remaining[0] === '[') {
+        const m = remaining.match(/^\[([a-zA-Z0-9_-]+)(?:(\^=|\*=|=)"([^"]*)"(?:\s+i)?)?\]/);
+        if (!m) return false;
+        const attrName = m[1];
+        const op = m[2];
+        const expected = m[3];
+        const actual = el.getAttribute(attrName);
+        if (actual === null) return false;
+        if (op === '=' && actual !== expected) return false;
+        if (op === '^=' && !actual.startsWith(expected)) return false;
+        if (op === '*=' && !actual.toLowerCase().includes(expected.toLowerCase())) return false;
+        remaining = remaining.slice(m[0].length);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const document = {
+    body: null,
+    createElement(tag) {
+      const lower = String(tag).toLowerCase();
+      if (lower === 'input') return new MockHTMLInputElement(document);
+      if (lower === 'textarea') return new MockHTMLTextAreaElement(document);
+      if (lower === 'select') return new MockHTMLSelectElement(document);
+      const el = new MockElement(lower, document);
+      if (lower === 'option') el.value = '';
+      return el;
+    },
+    createTextNode(text) {
+      return new MockTextNode(text, document);
+    },
+    querySelector(sel) {
+      return document.body ? document.body.querySelector(sel) : null;
+    },
+    querySelectorAll(sel) {
+      return document.body ? document.body.querySelectorAll(sel) : [];
+    },
+    getElementById(id) {
+      return document.querySelector(`#${id}`);
+    }
+  };
+  document.body = new MockElement('body', document);
+
+  const listeners = [];
+  let runtimeHandler = null;
+
+  const windowObj = {
+    document,
+    Node: {
+      DOCUMENT_POSITION_PRECEDING: 2,
+      DOCUMENT_POSITION_FOLLOWING: 4
+    },
+    Event: MockEvent,
+    InputEvent: MockInputEvent,
+    HTMLInputElement: MockHTMLInputElement,
+    HTMLTextAreaElement: MockHTMLTextAreaElement,
+    HTMLSelectElement: MockHTMLSelectElement,
+    CSS: { escape: (s) => String(s) },
+    setTimeout,
+    clearTimeout,
+    chrome: {
+      runtime: {
+        onMessage: {
+          addListener(fn) {
+            listeners.push(fn);
+          },
+          removeListener(fn) {
+            const idx = listeners.indexOf(fn);
+            if (idx !== -1) listeners.splice(idx, 1);
+          }
+        },
+        async sendMessage(msg) {
+          if (runtimeHandler) return runtimeHandler(msg);
+          return { ok: false, error: 'No mock runtime handler' };
+        }
+      }
+    }
+  };
+  windowObj.window = windowObj;
+  windowObj.globalThis = windowObj;
+  document.defaultView = windowObj;
+
+  return {
+    document,
+    window: windowObj,
+    listeners,
+    setRuntimeHandler(fn) {
+      runtimeHandler = fn;
+    }
+  };
+}
+
+// ============================================================================
+// Test Suite
+// ============================================================================
+const tests = [
+  test('defaults.js preserves all 6 v3.2.0 keys + adds v4 keys + validates API keys', () => {
+    const defaults = require(path.join(ROOT, 'defaults.js'));
+    const expectedKeys = [
+      'llmProvider',
+      'groqApiKey',
+      'groqModel',
+      'geminiApiKey',
+      'geminiBackupApiKey',
+      'geminiModel',
+      'requestTimeoutMs',
+      'maxCharsPerBatch'
+    ];
+    for (const k of expectedKeys) {
+      assert.ok(Object.prototype.hasOwnProperty.call(defaults.DEFAULT_SETTINGS, k), `Missing key: ${k}`);
+    }
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.llmProvider, 'gemini');
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.requestTimeoutMs, 30000);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.maxCharsPerBatch, 14000);
+    assert.ok(Array.isArray(defaults.GROQ_MODELS) && defaults.GROQ_MODELS.length > 0);
+    assert.ok(Array.isArray(defaults.GEMINI_MODELS) && defaults.GEMINI_MODELS.length > 0);
+
+    assert.strictEqual(defaults.validateApiKey('gemini', 'AIzaSyTestKey123').valid, true);
+    assert.strictEqual(defaults.validateApiKey('gemini', 'AQ.TestKey123').valid, true);
+    assert.strictEqual(defaults.validateApiKey('gemini', 'bad_key').valid, false);
+    assert.strictEqual(defaults.validateApiKey('groq', 'gsk_test123').valid, true);
+    assert.strictEqual(defaults.validateApiKey('groq', 'AIzaBad').valid, false);
+    assert.strictEqual(defaults.validateApiKey('groq', '').valid, false);
+    assert.strictEqual(defaults.validateApiKey('other', 'xyz').valid, false);
+  }),
+
+  test('bg/prompt_builder.js handles all 8 question types and preserves questionIndex across batches', () => {
+    const pb = require(path.join(ROOT, 'bg/prompt_builder.js'));
+    const questions = [
+      { questionIndex: 0, type: 'single_choice', prompt: 'Pick one', options: ['A', 'B'] },
+      { questionIndex: 1, type: 'multi_choice', prompt: 'Pick many', options: ['X', 'Y', 'Z'] },
+      {
+        questionIndex: 2,
+        type: 'short_answer',
+        prompt: 'Fill blanks',
+        fields: [
+          { fieldIndex: 0, label: 'Protocol', inputType: 'text' },
+          { fieldIndex: 1, label: 'Port', inputType: 'number' }
+        ]
+      },
+      {
+        questionIndex: 3,
+        type: 'dropdown',
+        prompt: 'Choose complexity',
+        fields: [
+          {
+            fieldIndex: 0,
+            label: 'Binary search',
+            options: [{ index: 0, text: 'O(1)' }, { index: 1, text: 'O(log n)' }]
+          }
+        ]
+      },
+      {
+        questionIndex: 4,
+        type: 'ordering',
+        prompt: 'Order steps',
+        items: [{ index: 0, text: 'Deploy' }, { index: 1, text: 'Build' }]
+      },
+      {
+        questionIndex: 5,
+        type: 'math',
+        prompt: 'Derivative of x^2',
+        fields: [{ fieldIndex: 0, label: 'Answer', isCustomMathWidget: true }]
+      },
+      {
+        questionIndex: 6,
+        type: 'essay',
+        prompt: 'Explain bias-variance tradeoff',
+        rubricHint: 'Mention underfitting and overfitting',
+        wordLimitHint: '200 words'
+      },
+      {
+        questionIndex: 7,
+        type: 'discussion',
+        prompt: 'Reflect on ethics in AI'
+      },
+      {
+        questionIndex: 8,
+        type: 'code_block',
+        prompt: 'Write sum function',
+        languageHint: 'python',
+        starterCode: 'def solve(nums):\n    pass'
+      },
+      {
+        questionIndex: 9,
+        type: 'lab',
+        prompt: 'Implement gradient descent in notebook',
+        languageHint: 'python'
+      }
+    ];
+
+    const prompt = pb.buildQuizPrompt(questions);
+    for (let i = 0; i < questions.length; i++) {
+      assert.ok(prompt.includes(`Question ${i} (type: ${questions[i].type}):`), `Missing header for Q${i}`);
+    }
+    assert.ok(prompt.includes('Field [1] (label: "Port", type: number)'));
+    assert.ok(prompt.includes('[1] O(log n)'));
+    assert.ok(prompt.includes('Items to order:'));
+    assert.ok(prompt.includes('custom_math_widget'));
+    assert.ok(prompt.includes('Rubric: Mention underfitting'));
+    assert.ok(prompt.includes('Language: python'));
+    assert.ok(prompt.includes('def solve(nums):'));
+
+    // Batch splitting test with small maxCharsPerBatch
+    const batches = pb.batchQuestions(questions, 350);
+    assert.ok(batches.length >= 2, 'Expected multiple batches for small maxCharsPerBatch');
+    const flattened = batches.flat();
+    assert.strictEqual(flattened.length, questions.length);
+    flattened.forEach((q, idx) => {
+      assert.strictEqual(q.questionIndex, idx, `questionIndex ${q.questionIndex} mismatch at ${idx}`);
+    });
+
+    // Oversized single question still forms a 1-element batch
+    const hugeQ = [{ questionIndex: 42, type: 'essay', prompt: 'x'.repeat(2000) }];
+    const hugeBatches = pb.batchQuestions(hugeQ, 200);
+    assert.strictEqual(hugeBatches.length, 1);
+    assert.strictEqual(hugeBatches[0][0].questionIndex, 42);
+  }),
+
+  test('bg/response_parser.js extracts JSON, detects truncation, and normalizes all 7 fields', () => {
+    const rp = require(path.join(ROOT, 'bg/response_parser.js'));
+
+    // Raw JSON with backticks inside codeText
+    const rawWithBackticks = JSON.stringify({
+      answers: [
+        { questionIndex: 0, type: 'code_block', codeText: 'const s = "`hello`";\n  return s;' }
+      ]
+    });
+    const parsedDirect = rp.extractJsonFromText(rawWithBackticks);
+    assert.strictEqual(parsedDirect.answers[0].codeText, 'const s = "`hello`";\n  return s;');
+
+    // Fenced JSON
+    const fenced = '```json\n{"answers":[{"questionIndex":0,"selectedIndices":[2]}]}\n```';
+    assert.deepStrictEqual(rp.extractJsonFromText(fenced).answers[0].selectedIndices, [2]);
+
+    // Text-wrapped JSON
+    const wrapped = 'Sure, here is your JSON:\n{"answers":[{"questionIndex":1,"selectedIndices":[0,1]}]}\nHope that helps!';
+    assert.deepStrictEqual(rp.extractJsonFromText(wrapped).answers[0].selectedIndices, [0, 1]);
+
+    // Truncated JSON detection
+    assert.throws(
+      () => rp.extractJsonFromText('{"answers": [{"questionIndex": 0, "draftText": "incomplete'),
+      /truncated/i
+    );
+
+    // Non-JSON detection
+    assert.throws(
+      () => rp.extractJsonFromText('No JSON here at all'),
+      /valid JSON/i
+    );
+
+    // Full schema normalization
+    const normalized = rp.validateAnswersPayload({
+      answers: [
+        { questionIndex: -1, selectedIndices: [0] }, // invalid index -> skipped
+        { questionIndex: 'bad', selectedIndices: [0] }, // invalid index -> skipped
+        {
+          questionIndex: 0,
+          type: 'short_answer',
+          selectedIndices: [1, -2, 'x'],
+          fieldValues: [{ fieldIndex: 0, value: 443 }, { fieldIndex: -1, value: 'ignore' }],
+          dropdownSelections: [{ fieldIndex: 0, optionIndex: 2, optionText: '  O(log n)  ' }],
+          orderedIndices: [2, 0, 1, 'bad'],
+          mathAnswer: '  2x + 5  ',
+          draftText: '  Essay draft  ',
+          codeText: '```python\n    def f():\n        return 1\n```'
+        }
+      ]
+    });
+
+    assert.strictEqual(normalized.length, 1);
+    const item = normalized[0];
+    assert.strictEqual(item.questionIndex, 0);
+    assert.deepStrictEqual(item.selectedIndices, [1]);
+    assert.deepStrictEqual(item.fieldValues, [{ fieldIndex: 0, value: '443' }]);
+    assert.deepStrictEqual(item.dropdownSelections, [{ fieldIndex: 0, optionIndex: 2, optionText: 'O(log n)' }]);
+    assert.deepStrictEqual(item.orderedIndices, [2, 0, 1]);
+    assert.strictEqual(item.mathAnswer, '2x + 5');
+    assert.strictEqual(item.draftText, 'Essay draft');
+    assert.strictEqual(item.codeText, '    def f():\n        return 1');
+  }),
+
+  test('background.js handles selective failover, AbortController timeout, batching, and onInstalled', async () => {
+    // background.js tests: isFailoverEligible, selective failover, AbortController timeout, batching, onInstalled
+    const storageData = {
+      llmProvider: 'gemini',
+      geminiApiKey: 'AIzaPrimaryKey123',
+      geminiBackupApiKey: 'AIzaBackupKey456',
+      geminiModel: 'gemini-3.5-flash-lite',
+      requestTimeoutMs: 50,
+      maxCharsPerBatch: 180
+    };
+    let onInstalledCb = null;
+    let fetchImpl = null;
+
+    const bgContext = {
+      console,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      URLSearchParams,
+      encodeURIComponent,
+      importScripts(...files) {
+        for (const f of files) {
+          const code = readRepoFile(f);
+          vm.runInContext(code, bgContext, { filename: f });
+        }
+      },
+      fetch(url, opts) {
+        return fetchImpl(url, opts);
+      },
+      chrome: {
+        storage: {
+          local: {
+            async get(keys) {
+              const out = {};
+              for (const k of keys) {
+                if (Object.prototype.hasOwnProperty.call(storageData, k)) {
+                  out[k] = storageData[k];
+                }
+              }
+              return out;
+            },
+            async set(obj) {
+              Object.assign(storageData, obj);
+            }
+          }
+        },
+        runtime: {
+          onInstalled: {
+            addListener(cb) {
+              onInstalledCb = cb;
+            }
+          },
+          onMessage: {
+            addListener() {}
+          }
+        }
+      }
+    };
+    bgContext.globalThis = bgContext;
+    vm.createContext(bgContext);
+    vm.runInContext(readRepoFile('background.js'), bgContext, { filename: 'background.js' });
+
+    // 1. isFailoverEligible checks
+    assert.strictEqual(bgContext.isFailoverEligible({ status: 400 }), false);
+    assert.strictEqual(bgContext.isFailoverEligible({ status: 404 }), false);
+    assert.strictEqual(bgContext.isFailoverEligible(new Error('JSON parse failed')), false);
+    for (const s of [429, 401, 403, 500, 502, 503, 504]) {
+      assert.strictEqual(bgContext.isFailoverEligible({ status: s }), true, `Expected failover for HTTP ${s}`);
+    }
+    assert.strictEqual(bgContext.isFailoverEligible({ name: 'AbortError' }), true);
+
+    // 2. HTTP 400 fails fast without calling backup key
+    let calledUrls = [];
+    fetchImpl = async (url) => {
+      calledUrls.push(url);
+      return { ok: false, status: 400, async text() { return 'Bad Request'; } };
+    };
+    await assert.rejects(
+      () => bgContext.callGeminiWithFailover(['AIzaPrimaryKey123', 'AIzaBackupKey456'], 'gemini-3.5-flash-lite', 'prompt', 500),
+      /400/
+    );
+    assert.strictEqual(calledUrls.length, 1, 'HTTP 400 must NOT fail over to backup key');
+
+    // 3. HTTP 429 fails over to backup key and succeeds
+    calledUrls = [];
+    fetchImpl = async (url) => {
+      calledUrls.push(url);
+      if (url.includes('AIzaPrimaryKey123')) {
+        return { ok: false, status: 429, async text() { return 'Rate limited'; } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [{ content: { parts: [{ text: '{"answers":[{"questionIndex":0,"selectedIndices":[1]}]}' }] } }]
+          };
+        }
+      };
+    };
+    const failoverRes = await bgContext.callGeminiWithFailover(
+      ['AIzaPrimaryKey123', 'AIzaBackupKey456'],
+      'gemini-3.5-flash-lite',
+      'prompt',
+      500
+    );
+    assert.strictEqual(calledUrls.length, 2, 'HTTP 429 should fail over to backup key');
+    assert.deepStrictEqual(Array.from(failoverRes.answers[0].selectedIndices), [1]);
+
+    // 4. fetchWithTimeout aborts hung request
+    fetchImpl = (_url, opts) =>
+      new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => {
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      });
+    await assert.rejects(
+      () => bgContext.fetchWithTimeout('https://example.com', {}, 30),
+      (err) => err.name === 'AbortError' && /timed out/i.test(err.message)
+    );
+
+    // 5. solveQuestions multi-batch execution & deduplication
+    let batchCallCount = 0;
+    fetchImpl = async () => {
+      const idx = batchCallCount++;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: JSON.stringify({ answers: [{ questionIndex: idx, selectedIndices: [0] }] }) }
+                  ]
+                }
+              }
+            ]
+          };
+        }
+      };
+    };
+    const solved = await bgContext.solveQuestions([
+      { questionIndex: 0, type: 'single_choice', prompt: 'Q0 ' + 'a'.repeat(80), options: ['A', 'B'] },
+      { questionIndex: 1, type: 'single_choice', prompt: 'Q1 ' + 'b'.repeat(80), options: ['C', 'D'] }
+    ]);
+    assert.strictEqual(solved.batchCount, 2);
+    assert.strictEqual(solved.answers.length, 2);
+    assert.strictEqual(solved.answers[0].questionIndex, 0);
+    assert.strictEqual(solved.answers[1].questionIndex, 1);
+
+    // 6. onInstalled preserves existing v3.2.0 keys
+    storageData.geminiApiKey = 'AIzaKeepMe';
+    delete storageData.requestTimeoutMs;
+    await onInstalledCb();
+    assert.strictEqual(storageData.geminiApiKey, 'AIzaKeepMe');
+    assert.strictEqual(storageData.requestTimeoutMs, 30000);
+  }),
+
+  test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener', () => {
+    const env = createMockDomEnv();
+    vm.createContext(env.window);
+
+    const files = [
+      'content/dom_utils.js',
+      'content/extractors.js',
+      'content/injectors.js',
+      'content.js'
+    ];
+
+    // Inject pass 1
+    for (const f of files) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+    assert.strictEqual(env.listeners.length, 1);
+    assert.strictEqual(typeof env.window.__cqsCleanup, 'function');
+
+    // Inject pass 2 (simulates extension reload + re-injection into open tab)
+    for (const f of files) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+    assert.strictEqual(env.listeners.length, 1, 'Re-injection must clean up previous listener');
+  }),
+
+  test('E2E content extraction, applyAnswers, SOLVE_CURRENT_QUIZ, and INSERT_DRAFT across all 8 types', async () => {
+    // Full E2E content extraction + applyAnswers + SOLVE_CURRENT_QUIZ + INSERT_DRAFT across all 8 types
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+
+    for (const f of ['content/dom_utils.js', 'content/extractors.js', 'content/injectors.js', 'content.js']) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+
+    function makeContainer(testId) {
+      const div = document.createElement('div');
+      div.setAttribute('data-testid', testId);
+      document.body.appendChild(div);
+      return div;
+    }
+
+    // Q0: single_choice
+    const c0 = makeContainer('part-Submission_0');
+    const p0 = document.createElement('p');
+    p0.textContent = 'Q0: Capital of France?';
+    c0.appendChild(p0);
+    const radios = ['London', 'Paris'].map((labelText, idx) => {
+      const lbl = document.createElement('label');
+      const r = document.createElement('input');
+      r.type = 'radio';
+      r.id = `r_${idx}`;
+      lbl.appendChild(r);
+      lbl.appendChild(document.createTextNode(labelText));
+      c0.appendChild(lbl);
+      return r;
+    });
+
+    // Q1: multi_choice (pre-check wrong item 0 to ensure uncheck sync)
+    const c1 = makeContainer('part-Submission_1');
+    const p1 = document.createElement('p');
+    p1.textContent = 'Q1: Prime numbers?';
+    c1.appendChild(p1);
+    const checkboxes = ['4', '2', '3'].map((labelText, idx) => {
+      const lbl = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.id = `cb_${idx}`;
+      if (idx === 0) cb.checked = true; // Should be unchecked!
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(labelText));
+      c1.appendChild(lbl);
+      return cb;
+    });
+
+    // Q2: multi-blank short_answer
+    const c2 = makeContainer('part-Submission_2');
+    const p2 = document.createElement('p');
+    p2.textContent = 'Q2: HTTPS protocol and port';
+    c2.appendChild(p2);
+    const blank0 = document.createElement('input');
+    blank0.type = 'text';
+    blank0.setAttribute('aria-label', 'Protocol');
+    const blank1 = document.createElement('input');
+    blank1.type = 'number';
+    blank1.setAttribute('aria-label', 'Port');
+    c2.appendChild(blank0);
+    c2.appendChild(blank1);
+
+    // Q3: native <select> dropdown with disabled placeholder
+    const c3 = makeContainer('part-Submission_3');
+    const p3 = document.createElement('p');
+    p3.textContent = 'Q3: Binary search complexity';
+    c3.appendChild(p3);
+    const sel = document.createElement('select');
+    sel.setAttribute('aria-label', 'Complexity');
+    const optPlaceholder = document.createElement('option');
+    optPlaceholder.disabled = true;
+    optPlaceholder.value = '';
+    optPlaceholder.textContent = 'Select an option';
+    const opt0 = document.createElement('option');
+    opt0.value = 'o1';
+    opt0.textContent = 'O(1)';
+    const opt1 = document.createElement('option');
+    opt1.value = 'ologn';
+    opt1.textContent = 'O(log n)';
+    sel.appendChild(optPlaceholder);
+    sel.appendChild(opt0);
+    sel.appendChild(opt1);
+    c3.appendChild(sel);
+
+    // Q4: ordering (draggable -> hybrid Draft & Review)
+    const c4 = makeContainer('part-Submission_4');
+    const p4 = document.createElement('p');
+    p4.textContent = 'Q4: Order SDLC phases';
+    c4.appendChild(p4);
+    const sortZone = document.createElement('ul');
+    sortZone.setAttribute('data-testid', 'order-list');
+    ['Test', 'Design', 'Code'].forEach((t) => {
+      const li = document.createElement('li');
+      li.setAttribute('draggable', 'true');
+      li.textContent = t;
+      sortZone.appendChild(li);
+    });
+    c4.appendChild(sortZone);
+
+    // Q5: ordering with <select> rank pickers -> Auto-Fill
+    const c5 = makeContainer('part-Submission_5');
+    const p5 = document.createElement('p');
+    p5.textContent = 'Q5: Rank steps';
+    c5.appendChild(p5);
+    const rankZone = document.createElement('ul');
+    rankZone.setAttribute('data-testid', 'order-ranks');
+    const rankSelects = ['Second', 'First'].map((label) => {
+      const li = document.createElement('li');
+      li.appendChild(document.createTextNode(label));
+      const rSel = document.createElement('select');
+      ['1', '2'].forEach((n) => {
+        const o = document.createElement('option');
+        o.value = n;
+        o.textContent = n;
+        rSel.appendChild(o);
+      });
+      li.appendChild(rSel);
+      rankZone.appendChild(li);
+      return rSel;
+    });
+    c5.appendChild(rankZone);
+
+    // Q6: math custom widget (.mq-editable-field -> Draft & Review)
+    const c6 = makeContainer('part-Submission_6');
+    const p6 = document.createElement('p');
+    p6.textContent = 'Q6: Simplify 2x + 3x';
+    c6.appendChild(p6);
+    const mq = document.createElement('div');
+    mq.setAttribute('class', 'mq-editable-field');
+    c6.appendChild(mq);
+
+    // Q7: math standard input -> Auto-Fill
+    const c7 = makeContainer('part-Submission_7');
+    const p7 = document.createElement('p');
+    p7.textContent = 'Q7: Evaluate 3 + 4';
+    c7.appendChild(p7);
+    const mathWrap = document.createElement('div');
+    mathWrap.setAttribute('data-testid', 'math-input');
+    const mathInput = document.createElement('input');
+    mathInput.type = 'text';
+    mathWrap.appendChild(mathInput);
+    c7.appendChild(mathWrap);
+
+    // Q8: essay (contenteditable -> Draft & Review + Insert)
+    const c8 = makeContainer('part-Submission_8');
+    const p8 = document.createElement('p');
+    p8.textContent = 'Q8: Discuss overfitting';
+    c8.appendChild(p8);
+    const richEditor = document.createElement('div');
+    richEditor.setAttribute('contenteditable', 'true');
+    c8.appendChild(richEditor);
+
+    // Q9: code_block with in-page textarea -> Draft & Review + Insert
+    const c9 = makeContainer('code-block-container');
+    c9.classList.add('rc-CodeBlock');
+    const p9 = document.createElement('p');
+    p9.textContent = 'Q9: Write Python add';
+    c9.appendChild(p9);
+    const codeTa = document.createElement('textarea');
+    c9.appendChild(codeTa);
+
+    // Q10: lab iframe -> Draft & Review (canInsert: false)
+    const c10 = makeContainer('part-Submission_10');
+    const p10 = document.createElement('p');
+    p10.textContent = 'Q10: Jupyter Lab exercise';
+    c10.appendChild(p10);
+    const labFrame = document.createElement('iframe');
+    labFrame.setAttribute('src', 'https://labs.coursera.org/notebook/123');
+    c10.appendChild(labFrame);
+
+    // Mock background response
+    env.setRuntimeHandler(async (msg) => {
+      assert.strictEqual(msg.type, 'SOLVE_QUESTIONS');
+      assert.strictEqual(msg.questions.length, 11);
+      // Verify zero DOM elements serialized across IPC
+      const serialized = JSON.stringify(msg.questions);
+      assert.ok(!serialized.includes('tagName'));
+
+      return {
+        ok: true,
+        provider: 'gemini',
+        model: 'gemini-3.5-flash-lite',
+        batchCount: 1,
+        answers: [
+          { questionIndex: 0, selectedIndices: [1] },
+          { questionIndex: 1, selectedIndices: [1, 2] },
+          { questionIndex: 2, fieldValues: [{ fieldIndex: 0, value: 'HTTPS' }, { fieldIndex: 1, value: '443' }] },
+          { questionIndex: 3, dropdownSelections: [{ fieldIndex: 0, optionIndex: 1, optionText: 'O(log n)' }] },
+          { questionIndex: 4, orderedIndices: [1, 2, 0] },
+          { questionIndex: 5, orderedIndices: [1, 0] },
+          { questionIndex: 6, mathAnswer: '5x' },
+          { questionIndex: 7, fieldValues: [{ fieldIndex: 0, value: '7' }], mathAnswer: '7' },
+          { questionIndex: 8, draftText: 'Line one\nLine two' },
+          { questionIndex: 9, codeText: 'def add(a, b):\n    return a + b' },
+          { questionIndex: 10, codeText: 'print("lab")' }
+        ]
+      };
+    });
+
+    // Trigger SOLVE_CURRENT_QUIZ via registered message listener
+    const listener = env.listeners[0];
+    const solveResponse = await new Promise((resolve) => {
+      listener({ type: 'SOLVE_CURRENT_QUIZ' }, null, resolve);
+    });
+
+    assert.strictEqual(solveResponse.ok, true);
+    assert.strictEqual(solveResponse.total, 11);
+    assert.strictEqual(solveResponse.applied, 6, 'Q0, Q1, Q2, Q3, Q5, Q7 should auto-fill');
+    assert.strictEqual(solveResponse.skipped, 0);
+    assert.strictEqual(solveResponse.draftItems.length, 5, 'Q4, Q6, Q8, Q9, Q10 should produce draftItems');
+
+    // Verify DOM mutations from Auto-Fill
+    assert.strictEqual(radios[1].checked, true);
+    assert.strictEqual(checkboxes[0].checked, false);
+    assert.strictEqual(checkboxes[1].checked, true);
+    assert.strictEqual(checkboxes[2].checked, true);
+    assert.strictEqual(blank0.value, 'HTTPS');
+    assert.strictEqual(blank1.value, '443');
+    assert.ok(blank0.events.includes('input') && blank0.events.includes('change'));
+    assert.strictEqual(sel.selectedIndex, 2); // Index 2 in DOM (skipping disabled placeholder at 0)
+    assert.strictEqual(sel.value, 'ologn');
+    assert.strictEqual(rankSelects[1].value, '1'); // 'First' -> rank 1
+    assert.strictEqual(rankSelects[0].value, '2'); // 'Second' -> rank 2
+    assert.strictEqual(mathInput.value, '7');
+
+    // Verify draftItems contract shape
+    const q4Draft = solveResponse.draftItems.find((d) => d.questionIndex === 4);
+    assert.strictEqual(q4Draft.type, 'ordering');
+    assert.strictEqual(q4Draft.content, '1. Design\n2. Code\n3. Test');
+    assert.strictEqual(q4Draft.canInsert, false);
+    assert.ok(q4Draft.promptPreview && q4Draft.note);
+
+    const q6Draft = solveResponse.draftItems.find((d) => d.questionIndex === 6);
+    assert.strictEqual(q6Draft.type, 'math');
+    assert.strictEqual(q6Draft.content, '5x');
+    assert.strictEqual(q6Draft.canInsert, false);
+
+    const q8Draft = solveResponse.draftItems.find((d) => d.questionIndex === 8);
+    assert.strictEqual(q8Draft.type, 'essay');
+    assert.strictEqual(q8Draft.canInsert, true);
+
+    const q9Draft = solveResponse.draftItems.find((d) => d.questionIndex === 9);
+    assert.strictEqual(q9Draft.type, 'code_block');
+    assert.strictEqual(q9Draft.canInsert, true);
+
+    const q10Draft = solveResponse.draftItems.find((d) => d.questionIndex === 10);
+    assert.strictEqual(q10Draft.type, 'lab');
+    assert.strictEqual(q10Draft.canInsert, false);
+
+    // Verify toast contains "Review before submitting."
+    const toast = document.getElementById('cqs-toast');
+    assert.ok(toast && toast.textContent.includes('Review before submitting.'));
+
+    // Verify INSERT_DRAFT for Q8 (contenteditable)
+    let insertRes = null;
+    listener({ type: 'INSERT_DRAFT', questionIndex: 8, content: 'Line one\nLine two' }, null, (r) => {
+      insertRes = r;
+    });
+    assert.strictEqual(insertRes.ok, true);
+    assert.strictEqual(richEditor.children.length, 2);
+    assert.strictEqual(richEditor.children[0].tagName, 'P');
+    assert.strictEqual(richEditor.children[0].textContent, 'Line one');
+    assert.strictEqual(richEditor.children[1].textContent, 'Line two');
+    assert.ok(richEditor.events.includes('beforeinput') && richEditor.events.includes('input'));
+
+    // Verify INSERT_DRAFT for Q9 (code_block textarea)
+    listener({ type: 'INSERT_DRAFT', questionIndex: 9, content: 'def add(a, b):\n    return a + b' }, null, (r) => {
+      insertRes = r;
+    });
+    assert.strictEqual(insertRes.ok, true);
+    assert.strictEqual(codeTa.value, 'def add(a, b):\n    return a + b');
+
+    // Verify INSERT_DRAFT rejects Q10 (lab iframe) safely
+    listener({ type: 'INSERT_DRAFT', questionIndex: 10, content: 'print("lab")' }, null, (r) => {
+      insertRes = r;
+    });
+    assert.strictEqual(insertRes.ok, false);
+    assert.ok(insertRes.error.includes('manual paste'));
+
+    // Verify custom ARIA dropdown fallback to draftItems when no options open
+    const ariaTrigger = document.createElement('div');
+    ariaTrigger.setAttribute('role', 'combobox');
+    const ariaRes = await env.window.CQS.injectors.applyAnswers(
+      [{ questionIndex: 0, type: 'dropdown', prompt: 'Pick item', fields: [{ fieldIndex: 0, label: 'Choice' }], elements: [ariaTrigger] }],
+      [{ questionIndex: 0, dropdownSelections: [{ fieldIndex: 0, optionIndex: 0, optionText: 'Alpha' }] }]
+    );
+    assert.strictEqual(ariaRes.applied, 0);
+    assert.strictEqual(ariaRes.draftItems.length, 1);
+    assert.strictEqual(ariaRes.draftItems[0].type, 'dropdown');
+    assert.strictEqual(ariaRes.draftItems[0].content, 'Choice: Alpha');
+
+    // Verify GET_LAST_DRAFTS and CLEAR_DRAFTS persistence IPC
+    let draftsRes = null;
+    listener({ type: 'GET_LAST_DRAFTS' }, null, (r) => {
+      draftsRes = r;
+    });
+    assert.strictEqual(draftsRes.ok, true);
+    assert.strictEqual(draftsRes.draftItems.length, 5, 'GET_LAST_DRAFTS should return last solved drafts');
+
+    let clearRes = null;
+    listener({ type: 'CLEAR_DRAFTS' }, null, (r) => {
+      clearRes = r;
+    });
+    assert.strictEqual(clearRes.ok, true);
+
+    listener({ type: 'GET_LAST_DRAFTS' }, null, (r) => {
+      draftsRes = r;
+    });
+    assert.strictEqual(draftsRes.ok, true);
+    assert.strictEqual(draftsRes.draftItems.length, 0, 'CLEAR_DRAFTS must clear stored drafts');
+  })
+];
+
+async function run() {
+  let passed = 0;
+  for (let i = 0; i < tests.length; i++) {
+    const entry = tests[i];
+    const name = typeof entry === 'function' ? `Async Test #${i + 1}` : entry.name;
+    const fn = typeof entry === 'function' ? entry : entry.fn;
+    try {
+      await fn();
+      passed++;
+      console.log(`PASS: ${name}`);
+    } catch (err) {
+      console.error(`FAIL: ${name}`);
+      console.error(err);
+      process.exit(1);
+    }
+  }
+  console.log(`\nALL ${passed}/${tests.length} VERIFICATION CHECKS PASSED.`);
+}
+
+run();

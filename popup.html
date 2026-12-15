@@ -378,6 +378,188 @@
       color: #c7d2fe;
       text-decoration: underline;
     }
+
+    .drafts-panel {
+      display: none;
+      margin-top: 12px;
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 12px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+      animation: fadeSlideUp 0.25s ease both;
+    }
+
+    .drafts-panel.show {
+      display: block;
+    }
+
+    .drafts-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .drafts-title {
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: #c7d2fe;
+      letter-spacing: 0.02em;
+    }
+
+    .btn-clear-drafts {
+      background: none;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      color: var(--text-muted);
+      font-size: 0.68rem;
+      font-weight: 600;
+      padding: 3px 8px;
+      cursor: pointer;
+      transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .btn-clear-drafts:hover {
+      color: var(--text);
+      border-color: var(--border-focus);
+      background: rgba(99, 102, 241, 0.12);
+    }
+
+    .drafts-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      max-height: 230px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .draft-card {
+      background: rgba(8, 10, 18, 0.8);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .draft-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .draft-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 0.62rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(99, 102, 241, 0.18);
+      color: #a5b4fc;
+      border: 1px solid rgba(99, 102, 241, 0.32);
+    }
+
+    .draft-badge[data-type="code_block"],
+    .draft-badge[data-type="lab"] {
+      background: rgba(14, 165, 233, 0.16);
+      color: #38bdf8;
+      border-color: rgba(14, 165, 233, 0.32);
+    }
+
+    .draft-badge[data-type="ordering"],
+    .draft-badge[data-type="math"],
+    .draft-badge[data-type="dropdown"] {
+      background: rgba(16, 185, 129, 0.15);
+      color: #34d399;
+      border-color: rgba(16, 185, 129, 0.3);
+    }
+
+    .draft-index {
+      font-size: 0.68rem;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .draft-prompt {
+      font-size: 0.74rem;
+      color: var(--text);
+      line-height: 1.35;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .draft-note {
+      font-size: 0.68rem;
+      color: var(--text-muted);
+      line-height: 1.3;
+    }
+
+    .draft-content {
+      margin: 0;
+      padding: 8px 9px;
+      border-radius: 8px;
+      background: rgba(17, 21, 34, 0.92);
+      border: 1px solid rgba(148, 163, 184, 0.12);
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.72rem;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 115px;
+      overflow-y: auto;
+    }
+
+    .draft-actions {
+      display: flex;
+      gap: 6px;
+      justify-content: flex-end;
+    }
+
+    .btn-draft {
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-elevated);
+      color: var(--text);
+      font-size: 0.71rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .btn-draft:hover:not(:disabled) {
+      border-color: var(--border-focus);
+      background: rgba(99, 102, 241, 0.18);
+    }
+
+    .btn-draft:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .btn-draft-insert {
+      background: rgba(16, 185, 129, 0.15);
+      border-color: rgba(16, 185, 129, 0.35);
+      color: #34d399;
+    }
+
+    .btn-draft-insert:hover:not(:disabled) {
+      border-color: rgba(16, 185, 129, 0.6);
+      background: rgba(16, 185, 129, 0.25);
+    }
   </style>
 </head>
 <body>
@@ -385,7 +567,7 @@
     <div class="brand">
       <img src="icons/icon64.png" alt="Logo" class="brand-logo">
       <div class="brand-text">
-        <h1>Coursera Quiz Solver <span class="version-pill">v3.2</span></h1>
+        <h1>Coursera Quiz Solver <span class="version-pill">v4.0</span></h1>
         <div class="subtitle">Groq &amp; Gemini AI · by Om Patil</div>
       </div>
     </div>
@@ -444,11 +626,20 @@
           </button>
         </div>
         <button id="saveBackupKeyBtn" class="btn-small">Save</button>
+        <button id="testBackupKeyBtn" class="btn-small">Test</button>
       </div>
     </div>
   </div>
 
   <div id="statusBox" class="status"></div>
+
+  <div id="draftsPanel" class="drafts-panel" aria-live="polite">
+    <div class="drafts-header">
+      <span id="draftsTitle" class="drafts-title">Drafts &amp; Manual Review (0)</span>
+      <button type="button" id="clearDraftsBtn" class="btn-clear-drafts">Clear</button>
+    </div>
+    <div id="draftsList" class="drafts-list"></div>
+  </div>
 
   <div class="footer">
     <button id="openOptionsBtn" class="link-btn">Open Full Settings</button>

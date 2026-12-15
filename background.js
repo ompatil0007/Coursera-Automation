@@ -1,6 +1,9 @@
-importScripts('defaults.js');
+importScripts('defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js');
 
 const { DEFAULT_SETTINGS, validateApiKey } = CourseraSolverDefaults;
+const { promptBuilder, responseParser } = CQS_BG;
+
+const FAILOVER_ELIGIBLE_STATUSES = new Set([429, 401, 403, 500, 502, 503, 504]);
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
@@ -20,74 +23,62 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
-function buildQuizPrompt(questions) {
-  const formatted = questions.map((q, idx) => {
-    if (q.type === 'text') {
-      return `Question ${idx} (type: text_input):\n${q.prompt}`;
-    }
-    const opts = q.options.map((opt, oIdx) => `  [${oIdx}] ${opt}`).join('\n');
-    return `Question ${idx} (type: ${q.type}):\n${q.prompt}\nOptions:\n${opts}`;
-  }).join('\n\n');
+async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_SETTINGS.requestTimeoutMs) {
+  const effectiveTimeout = typeof timeoutMs === 'number' && timeoutMs > 0
+    ? timeoutMs
+    : DEFAULT_SETTINGS.requestTimeoutMs;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), effectiveTimeout);
 
-  return [
-    'You are an expert academic tutor solving a Coursera quiz.',
-    'Solve each question carefully and return ONLY valid JSON matching this schema:',
-    '{',
-    '  "answers": [',
-    '    {',
-    '      "questionIndex": <integer>,',
-    '      "selectedIndices": [<integer>, ...],',
-    '      "textAnswer": "<string>"',
-    '    }',
-    '  ]',
-    '}',
-    'Rules:',
-    '- For "single_choice", "selectedIndices" must contain exactly 1 integer index.',
-    '- For "multi_choice", "selectedIndices" must contain all correct integer indices.',
-    '- For "text_input", set "selectedIndices" to [] and put the concise exact answer in "textAnswer".',
-    '- Do not include markdown fences or any text outside the JSON object.',
-    '',
-    'Questions:',
-    formatted
-  ].join('\n');
-}
-
-function extractJsonFromText(raw) {
-  const trimmed = (raw || '').trim();
-  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
   try {
-    return JSON.parse(candidate);
-  } catch {
-    const firstBrace = candidate.indexOf('{');
-    const lastBrace = candidate.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      const timeoutErr = new Error(`Request timed out after ${Math.round(effectiveTimeout / 1000)}s.`);
+      timeoutErr.name = 'AbortError';
+      throw timeoutErr;
     }
-    throw new Error('Model did not return valid JSON.');
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-async function callGroq(apiKey, model, prompt) {
-  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${apiKey}`
+function isFailoverEligible(err) {
+  if (!err) return false;
+  if (err.name === 'AbortError') return true;
+  return typeof err.status === 'number' && FAILOVER_ELIGIBLE_STATUSES.has(err.status);
+}
+
+async function callGroq(apiKey, model, prompt, timeoutMs) {
+  const response = await fetchWithTimeout(
+    'https://api.groq.com/openai/v1/chat/completions',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        messages: [
+          { role: 'system', content: 'You output strictly valid JSON with no extra commentary.' },
+          { role: 'user', content: prompt }
+        ]
+      })
     },
-    body: JSON.stringify({
-      model,
-      temperature: 0.1,
-      messages: [
-        { role: 'system', content: 'You output strictly valid JSON with no extra commentary.' },
-        { role: 'user', content: prompt }
-      ]
-    })
-  });
+    timeoutMs
+  );
 
   if (!response.ok) {
     const errText = await response.text();
-    throw new Error(`Groq API error (${response.status}): ${errText.slice(0, 200)}`);
+    const err = new Error(`Groq API error (${response.status}): ${errText.slice(0, 200)}`);
+    err.status = response.status;
+    throw err;
   }
 
   const data = await response.json();
@@ -95,33 +86,39 @@ async function callGroq(apiKey, model, prompt) {
   if (!content) {
     throw new Error('Groq API returned an empty response.');
   }
-  return extractJsonFromText(content);
+  return responseParser.extractJsonFromText(content);
 }
 
-async function callGemini(apiKey, model, prompt) {
+async function callGemini(apiKey, model, prompt, timeoutMs) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: prompt }]
+  const response = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: prompt }]
+          }
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json'
         }
-      ],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json'
-      }
-    })
-  });
+      })
+    },
+    timeoutMs
+  );
 
   if (!response.ok) {
     const errText = await response.text();
-    throw new Error(`Gemini API error (${response.status}): ${errText.slice(0, 200)}`);
+    const err = new Error(`Gemini API error (${response.status}): ${errText.slice(0, 200)}`);
+    err.status = response.status;
+    throw err;
   }
 
   const data = await response.json();
@@ -129,20 +126,22 @@ async function callGemini(apiKey, model, prompt) {
   if (!content) {
     throw new Error('Gemini API returned an empty response.');
   }
-  return extractJsonFromText(content);
+  return responseParser.extractJsonFromText(content);
 }
 
-async function callGeminiWithFailover(keys, model, prompt) {
+async function callGeminiWithFailover(keys, model, prompt, timeoutMs) {
   const validKeys = keys.map((k) => (k || '').trim()).filter(Boolean);
   let lastError = null;
   for (let i = 0; i < validKeys.length; i++) {
     try {
-      return await callGemini(validKeys[i], model, prompt);
+      return await callGemini(validKeys[i], model, prompt, timeoutMs);
     } catch (err) {
       lastError = err;
-      if (i < validKeys.length - 1) {
+      if (i < validKeys.length - 1 && isFailoverEligible(err)) {
         console.warn(`Primary Gemini key failed (${err.message}); failing over to backup Gemini key.`);
+        continue;
       }
+      throw err;
     }
   }
   throw lastError || new Error('No Gemini API key configured.');
@@ -152,27 +151,48 @@ async function solveQuestions(questions) {
   const settings = await getSettings();
   const provider = settings.llmProvider;
   const model = provider === 'groq' ? settings.groqModel : settings.geminiModel;
-  const prompt = buildQuizPrompt(questions);
+  const timeoutMs = settings.requestTimeoutMs;
+  const maxCharsPerBatch = settings.maxCharsPerBatch;
 
-  let parsed;
+  let candidateGeminiKeys = [];
   if (provider === 'groq') {
     const check = validateApiKey('groq', settings.groqApiKey);
     if (!check.valid) throw new Error(check.error);
-    parsed = await callGroq(settings.groqApiKey.trim(), model, prompt);
   } else {
-    const candidateKeys = [settings.geminiApiKey, settings.geminiBackupApiKey]
+    candidateGeminiKeys = [settings.geminiApiKey, settings.geminiBackupApiKey]
       .map((k) => (k || '').trim())
       .filter((k) => k && validateApiKey('gemini', k).valid);
-    if (candidateKeys.length === 0) {
+    if (candidateGeminiKeys.length === 0) {
       throw new Error('Please enter a valid Gemini API key (starts with "AIza" or "AQ.").');
     }
-    parsed = await callGeminiWithFailover(candidateKeys, model, prompt);
   }
 
-  if (!parsed || !Array.isArray(parsed.answers)) {
-    throw new Error('Response JSON is missing the "answers" array.');
+  const batches = promptBuilder.batchQuestions(questions, maxCharsPerBatch);
+  if (batches.length === 0) {
+    return { answers: [], provider, model, batchCount: 0 };
   }
-  return { answers: parsed.answers, provider, model };
+
+  const mergedByIndex = new Map();
+
+  for (const batch of batches) {
+    const prompt = promptBuilder.buildQuizPrompt(batch);
+    const parsed = provider === 'groq'
+      ? await callGroq(settings.groqApiKey.trim(), model, prompt, timeoutMs)
+      : await callGeminiWithFailover(candidateGeminiKeys, model, prompt, timeoutMs);
+
+    const normalized = responseParser.validateAnswersPayload(parsed);
+    for (const ans of normalized) {
+      if (!mergedByIndex.has(ans.questionIndex)) {
+        mergedByIndex.set(ans.questionIndex, ans);
+      }
+    }
+  }
+
+  const answers = Array.from(mergedByIndex.values()).sort(
+    (a, b) => a.questionIndex - b.questionIndex
+  );
+
+  return { answers, provider, model, batchCount: batches.length };
 }
 
 async function testApiKey(provider, apiKey) {
@@ -181,18 +201,29 @@ async function testApiKey(provider, apiKey) {
     return { ok: false, message: check.error };
   }
 
+  const settings = await getSettings();
+  const timeoutMs = settings.requestTimeoutMs;
   const key = apiKey.trim();
+
   if (provider === 'groq') {
-    const res = await fetch('https://api.groq.com/openai/v1/models', {
-      headers: { 'Authorization': `Bearer ${key}` }
-    });
+    const res = await fetchWithTimeout(
+      'https://api.groq.com/openai/v1/models',
+      {
+        headers: { 'Authorization': `Bearer ${key}` }
+      },
+      timeoutMs
+    );
     if (!res.ok) {
       return { ok: false, message: `Groq rejected the key (HTTP ${res.status}).` };
     }
     return { ok: true, message: 'Groq API key is valid and active.' };
   }
 
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`);
+  const res = await fetchWithTimeout(
+    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`,
+    {},
+    timeoutMs
+  );
   if (!res.ok) {
     return { ok: false, message: `Gemini rejected the key (HTTP ${res.status}).` };
   }
