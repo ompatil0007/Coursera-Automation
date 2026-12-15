@@ -156,7 +156,7 @@ async function run() {
   }
   console.log(`PASS: All ${optionsJsIds.length} DOM IDs and ${optionsDataTargets.length} data-target attributes exist in options.html.`);
 
-  // 2. Verify Forbidden Patterns Scan across all 19 extension JS and HTML files
+  // 2. Verify Forbidden Patterns Scan across all 21 extension JS and HTML files
   const scanFiles = [
     'defaults.js',
     'background.js',
@@ -164,6 +164,8 @@ async function run() {
     'bg/response_parser.js',
     'bg/autopilot_fsm.js',
     'bg/jupyter_solver.js',
+    'bg/cdp_controller.js',
+    'bg/computer_use_agent.js',
     'content/dom_utils.js',
     'content/extractors.js',
     'content/injectors.js',
@@ -178,7 +180,7 @@ async function run() {
     'popup.html',
     'options.html'
   ];
-  assert.strictEqual(scanFiles.length, 19, 'Expected 19 runtime JS/HTML files in security scan');
+  assert.strictEqual(scanFiles.length, 21, 'Expected 21 runtime JS/HTML files in security scan');
   const forbidden = [
     { name: '.innerHTML', re: /\.innerHTML\b/ },
     { name: '.outerHTML', re: /\.outerHTML\b/ },

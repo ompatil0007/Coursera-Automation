@@ -997,6 +997,12 @@ const tests = [
     let onTabCreatedCb = null;
     let onTabUpdatedCb = null;
     let onTabRemovedCb = null;
+    let onDebuggerDetachCb = null;
+    let debuggerCalls = [];
+    let debuggerAttachImpl = null;
+    let debuggerDetachImpl = null;
+    let debuggerSendCommandImpl = null;
+    let removedTabIds = [];
     let fetchImpl = null;
     let activeTab = { id: 77, url: 'https://www.coursera.org/learn/ml/exam/123' };
     const tabsById = new Map();
@@ -1101,6 +1107,10 @@ const tests = [
             captureVisibleTabCalls.push({ windowId, opts });
             return captureVisibleTabImpl(windowId, opts);
           },
+          async remove(tabId) {
+            removedTabIds.push(tabId);
+            tabsById.delete(tabId);
+          },
           onCreated: {
             addListener(cb) {
               onTabCreatedCb = cb;
@@ -1177,7 +1187,45 @@ const tests = [
             }
           }
         },
+        debugger: {
+          async attach(target, version) {
+            debuggerCalls.push({ method: 'attach', target, version });
+            if (typeof debuggerAttachImpl === 'function') {
+              return await debuggerAttachImpl(target, version);
+            }
+            return undefined;
+          },
+          async detach(target) {
+            debuggerCalls.push({ method: 'detach', target });
+            if (typeof debuggerDetachImpl === 'function') {
+              return await debuggerDetachImpl(target);
+            }
+            return undefined;
+          },
+          async sendCommand(target, method, params) {
+            debuggerCalls.push({ method: 'sendCommand', target, command: method, params });
+            if (typeof debuggerSendCommandImpl === 'function') {
+              return await debuggerSendCommandImpl(target, method, params);
+            }
+            if (method === 'Page.getLayoutMetrics') {
+              return {
+                cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 },
+                cssVisualViewport: { scale: 1 }
+              };
+            }
+            if (method === 'Page.captureScreenshot') {
+              return { data: 'iVBORw0KGgo=' };
+            }
+            return {};
+          },
+          onDetach: {
+            addListener(cb) {
+              onDebuggerDetachCb = cb;
+            }
+          }
+        },
         runtime: {
+          lastError: null,
           onInstalled: {
             addListener(cb) {
               onInstalledCb = cb;
@@ -1329,7 +1377,7 @@ const tests = [
     const expectedContentScripts = CONTENT_SCRIPT_FILES.slice();
     assert.strictEqual(manifest.version, '5.0.0');
     assert.deepStrictEqual(manifest.content_scripts[0].js, expectedContentScripts);
-    assert.deepStrictEqual(manifest.permissions, ['activeTab', 'storage', 'scripting', 'tabs', 'alarms']);
+    assert.deepStrictEqual(manifest.permissions, ['activeTab', 'storage', 'scripting', 'tabs', 'alarms', 'debugger']);
     assert.deepStrictEqual(manifest.optional_host_permissions, ['https://*/*']);
     assert.strictEqual(manifest.web_accessible_resources, undefined);
 
@@ -1903,11 +1951,27 @@ const tests = [
     assert.ok(capturedGroqUrl.includes('groq.com'));
     assert.strictEqual(captureVisibleTabCalls.length, 0, 'Groq provider must NOT call captureVisibleTab');
 
-    // 9i. bg/jupyter_solver.js load check & Child-Tab Lifecycle (onCreated, onUpdated, onRemoved)
+    // 9i. bg/jupyter_solver.js, bg/cdp_controller.js & bg/computer_use_agent.js load check & Child-Tab Lifecycle
     assert.deepStrictEqual(
       importedBgFiles,
-      ['defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js', 'bg/autopilot_fsm.js', 'bg/jupyter_solver.js'],
-      'background.js must importScripts all 5 background modules including bg/jupyter_solver.js'
+      [
+        'defaults.js',
+        'bg/prompt_builder.js',
+        'bg/response_parser.js',
+        'bg/autopilot_fsm.js',
+        'bg/jupyter_solver.js',
+        'bg/cdp_controller.js',
+        'bg/computer_use_agent.js'
+      ],
+      'background.js must importScripts all 7 background modules including bg/cdp_controller.js and bg/computer_use_agent.js'
+    );
+    assert.ok(
+      bgContext.CQS_BG.cdpController && typeof bgContext.CQS_BG.cdpController.dragAndDrop === 'function',
+      'bg/cdp_controller.js must be loaded into background context'
+    );
+    assert.ok(
+      bgContext.CQS_BG.computerUseAgent && typeof bgContext.CQS_BG.computerUseAgent.runTask === 'function',
+      'bg/computer_use_agent.js must be loaded into background context'
     );
     assert.ok(
       bgContext.CQS_BG.jupyterSolver && typeof bgContext.CQS_BG.jupyterSolver.solveNotebook === 'function',
@@ -2061,6 +2125,229 @@ const tests = [
     executeScriptImpl = null;
     permissionContainsImpl = null;
     permissionContainsResult = true;
+
+    // 9k. CDP_DRAG_ORDERING IPC: origin guard, stepped drag moves & guaranteed finally detach
+    const cdpCtrl = bgContext.CQS_BG.cdpController;
+    const cuAgent = bgContext.CQS_BG.computerUseAgent;
+    assert.strictEqual(typeof onDebuggerDetachCb, 'function');
+
+    debuggerCalls = [];
+    const cdpEvilRes = await sendBgMessage(
+      { type: 'CDP_DRAG_ORDERING', moves: [{ fromX: 10, fromY: 20, toX: 10, toY: 80 }] },
+      { tab: { id: 77, url: 'https://evil.example.com/quiz' } }
+    );
+    assert.strictEqual(cdpEvilRes.ok, false);
+    assert.strictEqual(cdpEvilRes.movesExecuted, 0);
+    assert.strictEqual(debuggerCalls.filter((c) => c.method === 'attach').length, 0, 'Non-Coursera tab must never attach CDP');
+
+    debuggerCalls = [];
+    const cdpHttpRes = await sendBgMessage(
+      { type: 'CDP_DRAG_ORDERING', moves: [{ fromX: 10, fromY: 20, toX: 10, toY: 80 }] },
+      { tab: { id: 77, url: 'http://www.coursera.org/learn/ml/exam/123' } }
+    );
+    assert.strictEqual(cdpHttpRes.ok, false);
+    assert.strictEqual(debuggerCalls.filter((c) => c.method === 'attach').length, 0, 'HTTP Coursera tab must never attach CDP');
+
+    debuggerCalls = [];
+    const cdpOkRes = await sendBgMessage(
+      { type: 'CDP_DRAG_ORDERING', moves: [{ fromX: 100, fromY: 200, toX: 100, toY: 80, steps: 4 }] },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/exam/123' } }
+    );
+    assert.strictEqual(cdpOkRes.ok, true, cdpOkRes.error || 'Valid CDP_DRAG_ORDERING should succeed');
+    assert.strictEqual(cdpOkRes.movesExecuted, 1);
+    assert.strictEqual(debuggerCalls[0].method, 'attach');
+    assert.strictEqual(debuggerCalls[debuggerCalls.length - 1].method, 'detach');
+    const dragMouseMoves = debuggerCalls.filter(
+      (c) => c.method === 'sendCommand' && c.command === 'Input.dispatchMouseEvent' && c.params.type === 'mouseMoved'
+    );
+    assert.strictEqual(dragMouseMoves.length, 5, 'Expected initial mouseMoved + 4 stepped drag moves');
+    assert.strictEqual(cdpCtrl.isAttached(77), false, 'CDP must detach in finally after drag ordering');
+
+    // Error during sendCommand still triggers detach in finally
+    debuggerCalls = [];
+    debuggerSendCommandImpl = async (_target, method) => {
+      if (method === 'Input.dispatchMouseEvent') {
+        throw new Error('Synthetic CDP mouse dispatch failure');
+      }
+      return {};
+    };
+    const cdpErrRes = await sendBgMessage(
+      { type: 'CDP_DRAG_ORDERING', moves: [{ fromX: 10, fromY: 20, toX: 10, toY: 80, steps: 3 }] },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/exam/123' } }
+    );
+    assert.strictEqual(cdpErrRes.ok, false);
+    assert.ok(/Synthetic CDP mouse dispatch failure/i.test(cdpErrRes.error || ''));
+    assert.strictEqual(debuggerCalls.some((c) => c.method === 'detach' && c.target.tabId === 77), true);
+    assert.strictEqual(cdpCtrl.isAttached(77), false, 'CDP must detach in finally even when drag command throws');
+    debuggerSendCommandImpl = null;
+
+    // 9l. RUN_COMPUTER_USE_TASK IPC: missing key, optional origin permission, failover + budget + childTab close, STOP_AUTOPILOT & onRemoved
+    storageData.geminiApiKey = '';
+    storageData.geminiBackupApiKey = '';
+    debuggerCalls = [];
+    const cuMissingKeyRes = await sendBgMessage(
+      { type: 'RUN_COMPUTER_USE_TASK', goal: 'Complete lab' },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/gradedLti/1' } }
+    );
+    assert.strictEqual(cuMissingKeyRes.ok, false);
+    assert.strictEqual(cuMissingKeyRes.status, 'failed');
+    assert.ok(/gemini api key/i.test(cuMissingKeyRes.error || ''));
+    assert.strictEqual(debuggerCalls.filter((c) => c.method === 'attach').length, 0);
+
+    // Non-Coursera origin permission check BEFORE attaching debugger
+    storageData.geminiApiKey = 'AIzaPrimaryKey123';
+    storageData.geminiBackupApiKey = 'AIzaBackupKey456';
+    storageData.geminiModel = 'gemini-3.5-flash-lite';
+    storageData.maxApiCallsPerRun = 10;
+    tabsById.set(88, { id: 88, url: 'https://external-lti.example.org/launch' });
+    await sendBgMessage({ type: 'START_AUTOPILOT', mode: 'full_autopilot', tabId: 77 });
+    await onTabCreatedCb({ id: 88, openerTabId: 77, url: 'https://external-lti.example.org/launch' });
+
+    permissionContainsCalls = [];
+    permissionContainsResult = false;
+    debuggerCalls = [];
+    const cuPermDeniedRes = await sendBgMessage(
+      { type: 'RUN_COMPUTER_USE_TASK', goal: 'Complete LTI lab' },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/gradedLti/1' } }
+    );
+    assert.strictEqual(cuPermDeniedRes.ok, false);
+    assert.strictEqual(cuPermDeniedRes.permissionRequired, true);
+    assert.strictEqual(cuPermDeniedRes.origin, 'https://external-lti.example.org');
+    assert.ok(permissionContainsCalls.some((c) => Array.isArray(c.origins) && c.origins[0] === 'https://external-lti.example.org/*'));
+    assert.strictEqual(debuggerCalls.filter((c) => c.method === 'attach').length, 0, 'Permission denied must not attach debugger');
+
+    // Bounded run with Gemini 429 failover, FSM budget tracking & closeChildTabOnDone
+    permissionContainsResult = true;
+    removedTabIds = [];
+    debuggerCalls = [];
+    let cuFetchTurn = 0;
+    const cuFetchUrls = [];
+    fetchImpl = async (url) => {
+      cuFetchUrls.push(url);
+      if (url.includes('AIzaPrimaryKey123') && cuFetchTurn === 0) {
+        return { ok: false, status: 429, async text() { return 'Rate limited'; } };
+      }
+      cuFetchTurn++;
+      if (cuFetchTurn === 1) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              candidates: [{
+                content: {
+                  parts: [{ functionCall: { name: 'click_at', args: { x: 500, y: 500 } } }]
+                }
+              }]
+            };
+          }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [{
+              content: {
+                parts: [{ functionCall: { name: 'task_complete', args: { summary: 'LTI task submitted.' } } }]
+              }
+            }]
+          };
+        }
+      };
+    };
+
+    const cuSuccessRes = await sendBgMessage(
+      { type: 'RUN_COMPUTER_USE_TASK', goal: 'Complete LTI lab', closeChildTabOnDone: true, maxTurns: 5 },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/gradedLti/1' } }
+    );
+    assert.strictEqual(cuSuccessRes.ok, true, cuSuccessRes.error || 'RUN_COMPUTER_USE_TASK should succeed');
+    assert.strictEqual(cuSuccessRes.status, 'completed');
+    assert.strictEqual(cuSuccessRes.completed, true);
+    assert.strictEqual(cuSuccessRes.turnsUsed, 2);
+    assert.strictEqual(cuFetchUrls.some((u) => u.includes('AIzaPrimaryKey123')), true);
+    assert.strictEqual(cuFetchUrls.some((u) => u.includes('AIzaBackupKey456')), true);
+    assert.ok(removedTabIds.includes(88), 'closeChildTabOnDone must remove childTabId 88 on completion');
+    assert.strictEqual(cdpCtrl.isAttached(88), false);
+    const sessAfterCu = await fsm.getSession(77);
+    assert.strictEqual(sessAfterCu.childTabId, null);
+    assert.strictEqual(sessAfterCu.apiCallsUsed, 2, 'FSM budget must count Computer Use turns');
+
+    // STOP_AUTOPILOT triggers abortTask + detach for both tabId (77) and childTabId (88)
+    tabsById.set(88, { id: 88, url: 'https://external-lti.example.org/launch' });
+    await onTabCreatedCb({ id: 88, openerTabId: 77, url: 'https://external-lti.example.org/launch' });
+    await cdpCtrl.attach(77);
+    let releaseCuFetch1 = null;
+    let cuFetchStarted1 = false;
+    fetchImpl = () => new Promise((resolve) => {
+      cuFetchStarted1 = true;
+      releaseCuFetch1 = () => resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return { candidates: [{ content: { parts: [{ functionCall: { name: 'click_at', args: { x: 100, y: 100 } } }] } }] };
+        }
+      });
+    });
+    debuggerCalls = [];
+    const pendingStopCuPromise = sendBgMessage(
+      { type: 'RUN_COMPUTER_USE_TASK', goal: 'Wait for stop', maxTurns: 3 },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/gradedLti/1' } }
+    );
+    const stopFetchReady = await waitUntil(() => cuFetchStarted1 && cdpCtrl.isAttached(88), 3000);
+    assert.strictEqual(stopFetchReady, true);
+
+    const stopCuRes = await sendBgMessage({ type: 'STOP_AUTOPILOT', tabId: 77, reason: 'User paused' });
+    assert.strictEqual(stopCuRes.ok, true);
+    assert.strictEqual(cuAgent.isAborted(77), true);
+    assert.strictEqual(cuAgent.isAborted(88), true);
+    assert.strictEqual(cdpCtrl.isAttached(77), false);
+    assert.strictEqual(cdpCtrl.isAttached(88), false);
+    assert.strictEqual(debuggerCalls.some((c) => c.method === 'detach' && c.target.tabId === 77), true);
+    assert.strictEqual(debuggerCalls.some((c) => c.method === 'detach' && c.target.tabId === 88), true);
+    releaseCuFetch1();
+    const stoppedCuTaskRes = await pendingStopCuPromise;
+    assert.strictEqual(stoppedCuTaskRes.ok, false);
+    assert.strictEqual(stoppedCuTaskRes.status, 'aborted');
+
+    // chrome.tabs.onRemoved triggers abortTask + detach for both tabId (77) and childTabId (88)
+    await sendBgMessage({ type: 'START_AUTOPILOT', mode: 'full_autopilot', tabId: 77 });
+    tabsById.set(88, { id: 88, url: 'https://external-lti.example.org/launch' });
+    await onTabCreatedCb({ id: 88, openerTabId: 77, url: 'https://external-lti.example.org/launch' });
+    await cdpCtrl.attach(77);
+    let releaseCuFetch2 = null;
+    let cuFetchStarted2 = false;
+    fetchImpl = () => new Promise((resolve) => {
+      cuFetchStarted2 = true;
+      releaseCuFetch2 = () => resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return { candidates: [{ content: { parts: [{ functionCall: { name: 'click_at', args: { x: 100, y: 100 } } }] } }] };
+        }
+      });
+    });
+    debuggerCalls = [];
+    const pendingRemoveCuPromise = sendBgMessage(
+      { type: 'RUN_COMPUTER_USE_TASK', goal: 'Wait for tab removal', maxTurns: 3 },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/gradedLti/1' } }
+    );
+    const removeFetchReady = await waitUntil(() => cuFetchStarted2 && cdpCtrl.isAttached(88), 3000);
+    assert.strictEqual(removeFetchReady, true);
+
+    await onTabRemovedCb(77);
+    assert.strictEqual(cuAgent.isAborted(77), true);
+    assert.strictEqual(cuAgent.isAborted(88), true);
+    assert.strictEqual(cdpCtrl.isAttached(77), false);
+    assert.strictEqual(cdpCtrl.isAttached(88), false);
+    assert.strictEqual(debuggerCalls.some((c) => c.method === 'detach' && c.target.tabId === 77), true);
+    assert.strictEqual(debuggerCalls.some((c) => c.method === 'detach' && c.target.tabId === 88), true);
+    releaseCuFetch2();
+    const removedCuTaskRes = await pendingRemoveCuPromise;
+    assert.strictEqual(removedCuTaskRes.ok, false);
+    assert.strictEqual(removedCuTaskRes.status, 'aborted');
+    assert.strictEqual(await fsm.getSession(77), null);
   }),
 
   test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener and clearing Auto-Advance pill/observers without clobbering storage', async () => {
@@ -5474,6 +5761,630 @@ const tests = [
     );
     assert.strictEqual(advancedCleanly, true, 'Full Autopilot Auto-Advance must solve external JupyterLab and advance cleanly');
     assert.strictEqual(solverDispatches.length, 1);
+
+    automator.cleanup();
+  }),
+
+  test('Section M: Phase 5 — CDP Controller, Computer Use Agent, Trusted Drag & Launch App Fallback', async () => {
+    // ------------------------------------------------------------------
+    // M1. bg/cdp_controller.js unit tests
+    // ------------------------------------------------------------------
+    const cdpCommands = [];
+    const cdpLifecycle = [];
+    let cdpCommandHandler = null;
+
+    const cdpContext = {
+      console,
+      URL,
+      URLSearchParams,
+      setTimeout,
+      clearTimeout,
+      chrome: {
+        runtime: { lastError: null },
+        debugger: {
+          async attach(target, version) {
+            cdpLifecycle.push({ op: 'attach', tabId: target.tabId, version });
+          },
+          async detach(target) {
+            cdpLifecycle.push({ op: 'detach', tabId: target.tabId });
+          },
+          async sendCommand(target, method, params) {
+            cdpCommands.push({ tabId: target.tabId, method, params });
+            if (typeof cdpCommandHandler === 'function') {
+              return await cdpCommandHandler(target.tabId, method, params);
+            }
+            return {};
+          }
+        }
+      }
+    };
+    cdpContext.globalThis = cdpContext;
+    vm.createContext(cdpContext);
+    vm.runInContext(readRepoFile('bg/cdp_controller.js'), cdpContext, { filename: 'bg/cdp_controller.js' });
+    vm.runInContext(readRepoFile('bg/computer_use_agent.js'), cdpContext, { filename: 'bg/computer_use_agent.js' });
+
+    const cdp = cdpContext.CQS_BG.cdpController;
+    const cuAgent = cdpContext.CQS_BG.computerUseAgent;
+    assert.ok(cdp, 'CQS_BG.cdpController must be registered');
+    assert.ok(cuAgent, 'CQS_BG.computerUseAgent must be registered');
+
+    const plain = (val) => JSON.parse(JSON.stringify(val));
+
+    // denormalizeCoords accuracy + clamping
+    assert.deepStrictEqual(plain(cdp.denormalizeCoords(500, 500, 1280, 720)), { x: 640, y: 360 });
+    assert.deepStrictEqual(plain(cdp.denormalizeCoords(0, 0, 1280, 720)), { x: 0, y: 0 });
+    assert.deepStrictEqual(plain(cdp.denormalizeCoords(1000, 1000, 1280, 720)), { x: 1279, y: 719 });
+    assert.deepStrictEqual(plain(cdp.denormalizeCoords(-50, 1500, 1280, 720)), { x: 0, y: 719 });
+    assert.deepStrictEqual(plain(cdp.denormalizeCoords(Number.NaN, Infinity, 1280, 720)), { x: 0, y: 0 });
+
+    // getViewportMetrics auto-attaches first + primary Page.getLayoutMetrics path
+    cdpCommandHandler = async (_tabId, method) => {
+      if (method === 'Page.getLayoutMetrics') {
+        return {
+          cssLayoutViewport: { clientWidth: 1440, clientHeight: 900 },
+          cssVisualViewport: { scale: 2 }
+        };
+      }
+      if (method === 'Page.captureScreenshot') {
+        return { data: 'iVBORw0KGgoMockPng' };
+      }
+      return {};
+    };
+    const vpPrimary = await cdp.getViewportMetrics(101);
+    assert.deepStrictEqual(plain(vpPrimary), { width: 1440, height: 900, deviceScaleFactor: 2 });
+    assert.strictEqual(cdp.isAttached(101), true);
+    assert.strictEqual(cdpLifecycle[0].op, 'attach');
+    assert.strictEqual(cdpLifecycle[0].tabId, 101);
+    assert.strictEqual(cdpCommands[0].method, 'Page.getLayoutMetrics');
+
+    // getViewportMetrics Runtime.evaluate fallback when Page.getLayoutMetrics throws
+    cdpCommandHandler = async (_tabId, method) => {
+      if (method === 'Page.getLayoutMetrics') {
+        throw new Error('Layout metrics unsupported');
+      }
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: { width: 1024, height: 768, deviceScaleFactor: 1.5 } } };
+      }
+      return {};
+    };
+    const vpFallback = await cdp.getViewportMetrics(102);
+    assert.deepStrictEqual(plain(vpFallback), { width: 1024, height: 768, deviceScaleFactor: 1.5 });
+    assert.strictEqual(cdp.isAttached(102), true);
+
+    // clickAt with right-button + double-click + Control modifier
+    cdpCommands.length = 0;
+    cdpCommandHandler = async () => ({});
+    await cdp.clickAt(101, 200, 300, { button: 'right', clickCount: 2, modifiers: 2 });
+    assert.strictEqual(cdpCommands.length, 3);
+    assert.strictEqual(cdpCommands[0].params.type, 'mouseMoved');
+    assert.strictEqual(cdpCommands[1].params.type, 'mousePressed');
+    assert.strictEqual(cdpCommands[1].params.button, 'right');
+    assert.strictEqual(cdpCommands[1].params.buttons, 2);
+    assert.strictEqual(cdpCommands[1].params.clickCount, 2);
+    assert.strictEqual(cdpCommands[1].params.modifiers, 2);
+    assert.strictEqual(cdpCommands[2].params.type, 'mouseReleased');
+    assert.strictEqual(cdpCommands[2].params.buttons, 0);
+
+    // pressKey modifier bitmasks (Control+A, Shift+Tab, Enter)
+    cdpCommands.length = 0;
+    const ctrlA = await cdp.pressKey(101, 'Control+A');
+    assert.strictEqual(ctrlA.modifiers, 2);
+    assert.strictEqual(cdpCommands[0].method, 'Input.dispatchKeyEvent');
+    assert.strictEqual(cdpCommands[0].params.type, 'rawKeyDown');
+    assert.strictEqual(cdpCommands[0].params.code, 'KeyA');
+    assert.strictEqual(cdpCommands[0].params.windowsVirtualKeyCode, 65);
+    assert.strictEqual(cdpCommands[0].params.modifiers, 2);
+    assert.strictEqual(cdpCommands[1].params.type, 'keyUp');
+
+    cdpCommands.length = 0;
+    const shiftTab = await cdp.pressKey(101, 'Shift+Tab');
+    assert.strictEqual(shiftTab.modifiers, 8);
+    assert.strictEqual(cdpCommands[0].params.code, 'Tab');
+    assert.strictEqual(cdpCommands[0].params.windowsVirtualKeyCode, 9);
+    assert.strictEqual(cdpCommands[0].params.modifiers, 8);
+
+    cdpCommands.length = 0;
+    const enterKey = await cdp.pressKey(101, 'Enter');
+    assert.strictEqual(enterKey.modifiers, 0);
+    assert.strictEqual(cdpCommands[0].params.code, 'Enter');
+    assert.strictEqual(cdpCommands[0].params.windowsVirtualKeyCode, 13);
+    assert.strictEqual(cdpCommands[0].params.text, '\r');
+
+    // typeText with clearFirst
+    cdpCommands.length = 0;
+    await cdp.typeText(101, 'hello', { clearFirst: true });
+    assert.strictEqual(cdpCommands.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.code === 'KeyA' && c.params.modifiers === 2), true);
+    assert.strictEqual(cdpCommands.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.code === 'Backspace'), true);
+    const insertCmd = cdpCommands.find((c) => c.method === 'Input.insertText');
+    assert.ok(insertCmd);
+    assert.strictEqual(insertCmd.params.text, 'hello');
+
+    // scrollAt
+    cdpCommands.length = 0;
+    await cdp.scrollAt(101, 640, 360, 0, 500);
+    assert.strictEqual(cdpCommands[0].method, 'Input.dispatchMouseEvent');
+    assert.strictEqual(cdpCommands[0].params.type, 'mouseWheel');
+    assert.strictEqual(cdpCommands[0].params.deltaX, 0);
+    assert.strictEqual(cdpCommands[0].params.deltaY, 500);
+
+    // stepped dragAndDrop
+    cdpCommands.length = 0;
+    await cdp.dragAndDrop(101, 10, 20, 110, 220, 4);
+    assert.strictEqual(cdpCommands.length, 7, 'Expected mouseMoved + mousePressed + 4 stepped moves + mouseReleased');
+    assert.strictEqual(cdpCommands[0].params.type, 'mouseMoved');
+    assert.strictEqual(cdpCommands[1].params.type, 'mousePressed');
+    for (let i = 2; i <= 5; i++) {
+      assert.strictEqual(cdpCommands[i].params.type, 'mouseMoved');
+      assert.strictEqual(cdpCommands[i].params.button, 'left');
+      assert.strictEqual(cdpCommands[i].params.buttons, 1);
+    }
+    assert.strictEqual(cdpCommands[5].params.x, 110);
+    assert.strictEqual(cdpCommands[5].params.y, 220);
+    assert.strictEqual(cdpCommands[6].params.type, 'mouseReleased');
+    assert.strictEqual(cdpCommands[6].params.buttons, 0);
+
+    // handleExternalDetach & detachAll
+    cdp.handleExternalDetach({ tabId: 101 });
+    assert.strictEqual(cdp.isAttached(101), false);
+    await cdp.attach(103);
+    assert.strictEqual(cdp.isAttached(102), true);
+    assert.strictEqual(cdp.isAttached(103), true);
+    const detachAllRes = await cdp.detachAll();
+    assert.strictEqual(detachAllRes.count, 2);
+    assert.strictEqual(cdp.isAttached(102), false);
+    assert.strictEqual(cdp.isAttached(103), false);
+
+    // ------------------------------------------------------------------
+    // M2. bg/computer_use_agent.js unit & orchestrator tests
+    // ------------------------------------------------------------------
+    const cuReq = cuAgent.buildComputerUseRequest({
+      goal: 'Click Submit',
+      screenshotBase64: 'PNG_BASE64_DATA',
+      viewport: { width: 1280, height: 720 },
+      history: ['click_at({"x":100,"y":200}) -> ok'],
+      turn: 2
+    });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(cuReq.tools)), [
+      {
+        computer_use: {
+          environment: 'ENVIRONMENT_BROWSER',
+          enable_prompt_injection_detection: true
+        }
+      }
+    ]);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(cuReq.contents[0].parts[1])), {
+      inline_data: { mime_type: 'image/png', data: 'PNG_BASE64_DATA' }
+    });
+    assert.ok(cuReq.contents[0].parts[0].text.includes('Turn: 2'));
+    assert.ok(cuReq.contents[0].parts[0].text.includes('Click Submit'));
+
+    // parseComputerUseActions: functionCall, require_confirmation, prompt injection
+    const parsedNormal = cuAgent.parseComputerUseActions({
+      candidates: [{
+        content: {
+          parts: [
+            { functionCall: { name: 'click_at', args: { x: 500, y: 250 } } },
+            { functionCall: { name: 'type_text_at', args: { x: 300, y: 400, text: 'abc' } } }
+          ]
+        }
+      }]
+    });
+    assert.strictEqual(parsedNormal.actions.length, 2);
+    assert.strictEqual(parsedNormal.requireConfirmation, false);
+    assert.strictEqual(parsedNormal.promptInjectionDetected, false);
+    assert.strictEqual(parsedNormal.completed, false);
+
+    const parsedSafety = cuAgent.parseComputerUseActions({
+      candidates: [{
+        content: {
+          parts: [{
+            functionCall: {
+              name: 'click_at',
+              args: { x: 500, y: 500 },
+              safety_decision: { decision: 'require_confirmation', explanation: 'Confirm sensitive action' }
+            }
+          }]
+        }
+      }]
+    });
+    assert.strictEqual(parsedSafety.requireConfirmation, true);
+    assert.ok(parsedSafety.safetyReason.includes('Confirm sensitive action'));
+
+    const parsedInjection = cuAgent.parseComputerUseActions({
+      promptFeedback: { blockReason: 'PROMPT_INJECTION' },
+      candidates: [{ prompt_injection_detected: true, content: { parts: [] } }]
+    });
+    assert.strictEqual(parsedInjection.promptInjectionDetected, true);
+
+    // executeAction: unsafe navigation schemes blocked before Page.navigate
+    cdpCommands.length = 0;
+    for (const badUrl of ['javascript:alert(1)', 'chrome://settings', 'file:///etc/passwd', 'http://insecure.example.com']) {
+      const navBlockRes = await cuAgent.executeAction(
+        201,
+        { name: 'navigate', args: { url: badUrl } },
+        { width: 1280, height: 720 },
+        cdp
+      );
+      assert.strictEqual(navBlockRes.ok, false);
+      assert.strictEqual(navBlockRes.blockedUnsafeNavigation, true);
+    }
+    assert.strictEqual(cdpCommands.filter((c) => c.method === 'Page.navigate').length, 0);
+
+    const navOkRes = await cuAgent.executeAction(
+      201,
+      { name: 'navigate', args: { url: 'https://labs.coursera.org/step2' } },
+      { width: 1280, height: 720 },
+      cdp
+    );
+    assert.strictEqual(navOkRes.ok, true);
+    assert.strictEqual(cdpCommands.some((c) => c.method === 'Page.navigate' && c.params.url === 'https://labs.coursera.org/step2'), true);
+
+    // runTask: multi-turn click -> complete loop
+    cdpCommandHandler = async (_tabId, method) => {
+      if (method === 'Page.getLayoutMetrics') {
+        return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } };
+      }
+      if (method === 'Page.captureScreenshot') {
+        return { data: 'iVBORw0KGgoScreen' };
+      }
+      return {};
+    };
+    let cuTurnIdx = 0;
+    const runCompleteRes = await cuAgent.runTask({
+      tabId: 201,
+      goal: 'Finish exercise',
+      cdp,
+      actionSettleMs: 0,
+      callGeminiApi: async () => {
+        cuTurnIdx++;
+        if (cuTurnIdx === 1) {
+          return {
+            candidates: [{ content: { parts: [{ functionCall: { name: 'click_at', args: { x: 500, y: 500 } } }] } }]
+          };
+        }
+        return {
+          candidates: [{ content: { parts: [{ functionCall: { name: 'task_complete', args: { summary: 'Exercise done' } } }] } }]
+        };
+      }
+    });
+    assert.strictEqual(runCompleteRes.ok, true);
+    assert.strictEqual(runCompleteRes.status, 'completed');
+    assert.strictEqual(runCompleteRes.completed, true);
+    assert.strictEqual(runCompleteRes.turnsUsed, 2);
+    assert.strictEqual(cdp.isAttached(201), false, 'CDP must detach after runTask completion');
+
+    // runTask: immediate paused_safety halt on require_confirmation
+    cdpCommands.length = 0;
+    const runSafetyRes = await cuAgent.runTask({
+      tabId: 201,
+      goal: 'Risky step',
+      cdp,
+      actionSettleMs: 0,
+      callGeminiApi: async () => ({
+        candidates: [{
+          content: {
+            parts: [{
+              functionCall: {
+                name: 'click_at',
+                args: { x: 400, y: 400 },
+                safety_decision: { decision: 'require_confirmation', explanation: 'Confirm payment' }
+              }
+            }]
+          }
+        }]
+      })
+    });
+    assert.strictEqual(runSafetyRes.ok, false);
+    assert.strictEqual(runSafetyRes.status, 'paused_safety');
+    assert.strictEqual(cdpCommands.some((c) => c.method === 'Input.dispatchMouseEvent'), false, 'require_confirmation must not execute mouse action');
+    assert.strictEqual(cdp.isAttached(201), false, 'CDP must detach after paused_safety');
+
+    // runTask: budget_exceeded halt
+    const runBudgetRes = await cuAgent.runTask({
+      tabId: 201,
+      goal: 'Budget check',
+      cdp,
+      actionSettleMs: 0,
+      recordApiCall: async () => ({ budgetExceeded: true, error: 'Budget cap reached' }),
+      callGeminiApi: async () => {
+        throw new Error('callGeminiApi must not run when budget is exceeded');
+      }
+    });
+    assert.strictEqual(runBudgetRes.ok, false);
+    assert.strictEqual(runBudgetRes.status, 'budget_exceeded');
+    assert.strictEqual(runBudgetRes.budgetExceeded, true);
+    assert.strictEqual(cdp.isAttached(201), false, 'CDP must detach after budget_exceeded');
+
+    // runTask: max_turns_reached
+    const runMaxTurnsRes = await cuAgent.runTask({
+      tabId: 201,
+      goal: 'Loop forever',
+      maxTurns: 2,
+      cdp,
+      actionSettleMs: 0,
+      callGeminiApi: async () => ({
+        candidates: [{ content: { parts: [{ functionCall: { name: 'click_at', args: { x: 100, y: 100 } } }] } }]
+      })
+    });
+    assert.strictEqual(runMaxTurnsRes.ok, false);
+    assert.strictEqual(runMaxTurnsRes.status, 'max_turns_reached');
+    assert.strictEqual(runMaxTurnsRes.turnsUsed, 2);
+    assert.strictEqual(cdp.isAttached(201), false, 'CDP must detach after max_turns_reached');
+
+    // runTask: abortTask(tabId) mid-run
+    const runAbortRes = await cuAgent.runTask({
+      tabId: 201,
+      goal: 'Abort mid-turn',
+      cdp,
+      actionSettleMs: 0,
+      callGeminiApi: async () => {
+        cuAgent.abortTask(201);
+        return {
+          candidates: [{ content: { parts: [{ functionCall: { name: 'click_at', args: { x: 250, y: 250 } } }] } }]
+        };
+      }
+    });
+    assert.strictEqual(runAbortRes.ok, false);
+    assert.strictEqual(runAbortRes.status, 'aborted');
+    assert.strictEqual(cdp.isAttached(201), false, 'CDP must detach after abortTask');
+
+    // ------------------------------------------------------------------
+    // M3. content/injectors.js & content/course_automator.js Tier-3 tests
+    // ------------------------------------------------------------------
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+    for (const f of CONTENT_SCRIPT_FILES) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+    const { injectors, automator } = env.window.CQS;
+
+    let cdpDragMessages = [];
+    let cdpDragShouldFail = false;
+    let cuMessages = [];
+    let jupyterM3Messages = [];
+    let nextCuResponse = { ok: true, completed: true, status: 'completed', summary: 'Completed via Tier-3 Computer Use.' };
+    let fsmReportsM3 = [];
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg && msg.type === 'CDP_DRAG_ORDERING') {
+        cdpDragMessages.push(msg);
+        if (cdpDragShouldFail) {
+          return { ok: false, movesExecuted: 0, error: 'CDP attach failed' };
+        }
+        return { ok: true, movesExecuted: msg.moves.length };
+      }
+      if (msg && msg.type === 'RUN_JUPYTER_SOLVER') {
+        jupyterM3Messages.push(msg);
+        return { ok: false, status: 'failed', error: 'URL is not a recognized JupyterLab notebook URL.' };
+      }
+      if (msg && msg.type === 'RUN_COMPUTER_USE_TASK') {
+        cuMessages.push(msg);
+        return nextCuResponse;
+      }
+      if (msg && msg.type === 'FSM_STEP_REPORT') {
+        fsmReportsM3.push(msg.report);
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+
+    // applyOrdering: Co-Pilot default vs useCdpDrag:true vs CDP failure fallback
+    const orderList = document.createElement('ul');
+    const rowA = document.createElement('li');
+    rowA.setAttribute('draggable', 'true');
+    rowA.textContent = 'Step A';
+    rowA.getBoundingClientRect = () => ({ left: 10, top: 100, width: 200, height: 40 });
+    const rowB = document.createElement('li');
+    rowB.setAttribute('draggable', 'true');
+    rowB.textContent = 'Step B';
+    rowB.getBoundingClientRect = () => ({ left: 10, top: 160, width: 200, height: 40 });
+    orderList.appendChild(rowA);
+    orderList.appendChild(rowB);
+    document.body.appendChild(orderList);
+
+    const orderQuestion = {
+      items: [{ index: 0, text: 'Step A' }, { index: 1, text: 'Step B' }],
+      elements: [rowA, rowB]
+    };
+
+    cdpDragMessages = [];
+    const orderDefaultRes = await injectors.applyOrdering(orderQuestion, [1, 0]);
+    assert.strictEqual(orderDefaultRes.status, 'draft');
+    assert.strictEqual(cdpDragMessages.length, 0, 'Omitted useCdpDrag must NEVER call CDP_DRAG_ORDERING');
+
+    const orderFalseRes = await injectors.applyOrdering(orderQuestion, [1, 0], { useCdpDrag: false });
+    assert.strictEqual(orderFalseRes.status, 'draft');
+    assert.strictEqual(cdpDragMessages.length, 0, 'useCdpDrag:false must NEVER call CDP_DRAG_ORDERING');
+
+    const orderCdpRes = await injectors.applyOrdering(orderQuestion, [1, 0], { useCdpDrag: true });
+    assert.strictEqual(orderCdpRes.status, 'applied');
+    assert.strictEqual(cdpDragMessages.length, 1);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(cdpDragMessages[0].moves)), [
+      { fromX: 110, fromY: 180, toX: 110, toY: 120 }
+    ]);
+
+    cdpDragShouldFail = true;
+    const orderCdpFailRes = await injectors.applyOrdering(orderQuestion, [1, 0], { useCdpDrag: true });
+    assert.strictEqual(orderCdpFailRes.status, 'draft', 'Failed CDP drag must fall back cleanly to draft');
+    cdpDragShouldFail = false;
+
+    function resetAutomatorDom() {
+      for (const ch of document.body.childNodes.slice()) {
+        if (ch.id === 'cqs-auto-pill' || ch.id === 'cqs-toast-root') continue;
+        document.body.removeChild(ch);
+      }
+    }
+
+    function mountLaunchAppPage(url = 'https://www.coursera.org/learn/cloud/gradedLti/lti-1/external') {
+      resetAutomatorDom();
+      env.window.location.href = url;
+      const main = document.createElement('main');
+      const h1 = document.createElement('h1');
+      h1.textContent = 'Graded External Tool';
+      const launchAppBtn = document.createElement('button');
+      launchAppBtn.textContent = 'Launch App';
+      main.appendChild(h1);
+      main.appendChild(launchAppBtn);
+      document.body.appendChild(main);
+      return launchAppBtn;
+    }
+
+    // Launch App: Co-Pilot & automateLabsAndLti:false pause without clicking Launch App or calling RUN_COMPUTER_USE_TASK
+    cuMessages = [];
+    const copilotLaunchBtn = mountLaunchAppPage();
+    Object.assign(env.storageData, {
+      autopilotMode: 'copilot',
+      automateLabsAndLti: true,
+      pauseOnAssignments: false
+    });
+    const copilotExtRes = await automator.completeCurrentItem();
+    assert.strictEqual(copilotExtRes.ok, false);
+    assert.strictEqual(copilotExtRes.itemType, 'external_app');
+    assert.strictEqual(copilotExtRes.status, 'paused');
+    assert.strictEqual(copilotLaunchBtn.clicked || 0, 0);
+    assert.strictEqual(cuMessages.length, 0);
+
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateLabsAndLti: false
+    });
+    const disabledExtRes = await automator.completeCurrentItem();
+    assert.strictEqual(disabledExtRes.ok, false);
+    assert.strictEqual(disabledExtRes.itemType, 'external_app');
+    assert.strictEqual(disabledExtRes.status, 'paused');
+    assert.strictEqual(copilotLaunchBtn.clicked || 0, 0);
+    assert.strictEqual(cuMessages.length, 0);
+
+    // Full Autopilot + automateLabsAndLti:true clicks Launch App & dispatches RUN_COMPUTER_USE_TASK
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateLabsAndLti: true,
+      autoSubmitQuizzes: true
+    });
+
+    // Pause on permissionRequired
+    cuMessages = [];
+    fsmReportsM3 = [];
+    nextCuResponse = { ok: false, permissionRequired: true, origin: 'https://lti.example.org', error: 'Permission required' };
+    const permLaunchBtn = mountLaunchAppPage();
+    const extPermRes = await automator.completeCurrentItem();
+    assert.strictEqual(permLaunchBtn.clicked, 1);
+    assert.strictEqual(cuMessages.length, 1);
+    assert.strictEqual(cuMessages[0].closeChildTabOnDone, true);
+    assert.strictEqual(extPermRes.ok, false);
+    assert.strictEqual(extPermRes.status, 'paused');
+    assert.strictEqual(extPermRes.pauseImmediately, true);
+    assert.strictEqual(extPermRes.permissionRequired, true);
+
+    // Pause on paused_safety
+    cuMessages = [];
+    nextCuResponse = { ok: false, status: 'paused_safety', completed: false, error: 'Prompt injection detected' };
+    mountLaunchAppPage();
+    const extSafetyRes = await automator.completeCurrentItem();
+    assert.strictEqual(cuMessages.length, 1);
+    assert.strictEqual(extSafetyRes.ok, false);
+    assert.strictEqual(extSafetyRes.status, 'paused');
+    assert.strictEqual(extSafetyRes.pauseImmediately, true);
+    assert.ok(/Prompt injection detected/i.test(extSafetyRes.message));
+
+    // Pause on budgetExceeded
+    cuMessages = [];
+    nextCuResponse = { ok: false, status: 'budget_exceeded', budgetExceeded: true, error: 'Budget exceeded' };
+    mountLaunchAppPage();
+    const extBudgetRes = await automator.completeCurrentItem();
+    assert.strictEqual(cuMessages.length, 1);
+    assert.strictEqual(extBudgetRes.ok, false);
+    assert.strictEqual(extBudgetRes.status, 'paused');
+    assert.strictEqual(extBudgetRes.pauseImmediately, true);
+    assert.strictEqual(extBudgetRes.budgetExceeded, true);
+
+    // Complete & advance cleanly on completed
+    cuMessages = [];
+    fsmReportsM3 = [];
+    nextCuResponse = { ok: true, completed: true, status: 'completed', summary: 'LTI assignment submitted.' };
+    let advancedFromExternalApp = false;
+    const advLaunchBtn = mountLaunchAppPage();
+    const advNextBtn = document.createElement('button');
+    advNextBtn.setAttribute('data-testid', 'next-item-button');
+    advNextBtn.textContent = 'Next';
+    advNextBtn.addEventListener('click', () => {
+      advancedFromExternalApp = true;
+      resetAutomatorDom();
+      env.window.location.href = 'https://www.coursera.org/learn/cloud/supplement/done-notes';
+      const fMain = document.createElement('main');
+      const fH1 = document.createElement('h1');
+      fH1.textContent = 'Done';
+      const fBadge = document.createElement('span');
+      fBadge.setAttribute('data-testid', 'item-completed-badge');
+      fBadge.textContent = 'Completed';
+      fMain.appendChild(fH1);
+      fMain.appendChild(fBadge);
+      document.body.appendChild(fMain);
+    });
+    document.querySelector('main').appendChild(advNextBtn);
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateLabsAndLti: true,
+      automateReadings: true,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000
+    });
+    await automator.startAutoAdvance();
+    const extAdvanced = await waitUntil(
+      () => advancedFromExternalApp && !automator.getAutoAdvanceStatus().enabled,
+      8000
+    );
+    assert.strictEqual(extAdvanced, true, 'Full Autopilot Auto-Advance must complete external_app via Computer Use and advance');
+    assert.strictEqual(advLaunchBtn.clicked, 1);
+    assert.strictEqual(cuMessages.length, 1);
+    assert.ok(fsmReportsM3.some((r) => r.event === 'ITEM_COMPLETED' && r.itemType === 'external_app'));
+
+    // Non-Jupyter lab fallback:
+    // (a) coursera-apps.org non-notebook iframe -> RUN_JUPYTER_SOLVER rejects as non-Jupyter -> falls back to RUN_COMPUTER_USE_TASK
+    cuMessages = [];
+    jupyterM3Messages = [];
+    fsmReportsM3 = [];
+    nextCuResponse = { ok: true, completed: true, status: 'completed', summary: 'Non-Jupyter lab completed.' };
+    resetAutomatorDom();
+    env.window.location.href = 'https://www.coursera.org/learn/cloud/ungradedLab/vscode-1/lab';
+    const labMain = document.createElement('main');
+    const labH1 = document.createElement('h1');
+    labH1.textContent = 'Cloud IDE Lab';
+    const nonJupyterFrame = document.createElement('iframe');
+    nonJupyterFrame.setAttribute('src', 'https://ide.coursera-apps.org/workspace');
+    labMain.appendChild(labH1);
+    labMain.appendChild(nonJupyterFrame);
+    document.body.appendChild(labMain);
+
+    const nonJupyterRes = await automator.completeCurrentItem();
+    assert.strictEqual(jupyterM3Messages.length, 1);
+    assert.strictEqual(cuMessages.length, 1);
+    assert.strictEqual(nonJupyterRes.ok, true);
+    assert.strictEqual(nonJupyterRes.itemType, 'code_lab');
+    assert.strictEqual(nonJupyterRes.status, 'completed');
+    assert.ok(fsmReportsM3.some((r) => r.event === 'ITEM_COMPLETED' && r.itemType === 'code_lab'));
+
+    // (b) No Jupyter target on ungradedLab -> directly dispatches RUN_COMPUTER_USE_TASK and pauses on safety
+    cuMessages = [];
+    jupyterM3Messages = [];
+    nextCuResponse = { ok: false, status: 'paused_safety', error: 'Action requires confirmation' };
+    resetAutomatorDom();
+    env.window.location.href = 'https://www.coursera.org/learn/cloud/ungradedLab/sandbox-2/lab';
+    const labMain2 = document.createElement('main');
+    const labH12 = document.createElement('h1');
+    labH12.textContent = 'Browser Lab Sandbox';
+    labMain2.appendChild(labH12);
+    document.body.appendChild(labMain2);
+
+    const directCuLabRes = await automator.completeCurrentItem();
+    assert.strictEqual(jupyterM3Messages.length, 0);
+    assert.strictEqual(cuMessages.length, 1);
+    assert.strictEqual(directCuLabRes.ok, false);
+    assert.strictEqual(directCuLabRes.itemType, 'code_lab');
+    assert.strictEqual(directCuLabRes.status, 'paused');
+    assert.strictEqual(directCuLabRes.pauseImmediately, true);
 
     automator.cleanup();
   })
