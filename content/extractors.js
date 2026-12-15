@@ -393,18 +393,150 @@
     return null;
   }
 
-  function extractQuestions() {
+  function extractQuestionsWithContainers() {
     const containers = findQuestionContainers();
     const questions = [];
+    const extractedContainers = [];
 
     for (const container of containers) {
       const extracted = extractContainerQuestion(container);
       if (!extracted) continue;
       extracted.questionIndex = questions.length;
       questions.push(extracted);
+      extractedContainers.push(container);
     }
 
-    return questions;
+    return { questions, containers: extractedContainers };
+  }
+
+  function extractQuestions() {
+    return extractQuestionsWithContainers().questions;
+  }
+
+  function countContainerInputs(container) {
+    const counts = {
+      radio: 0,
+      checkbox: 0,
+      text: 0,
+      select: 0,
+      combobox: 0,
+      contenteditable: 0,
+      iframe: 0
+    };
+    if (!container || typeof container.querySelectorAll !== 'function') {
+      return counts;
+    }
+
+    const inputAndTextareas = container.querySelectorAll('input, textarea');
+    for (const el of inputAndTextareas) {
+      if (el.tagName === 'TEXTAREA') {
+        counts.text++;
+        continue;
+      }
+      const type = ((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+      if (type === 'hidden') continue;
+      if (type === 'radio') counts.radio++;
+      else if (type === 'checkbox') counts.checkbox++;
+      else if (!['button', 'submit', 'reset', 'file', 'image'].includes(type)) counts.text++;
+    }
+
+    counts.select = container.querySelectorAll('select').length;
+    counts.combobox = container.querySelectorAll('[role="combobox"]').length;
+    counts.contenteditable = container.querySelectorAll('[contenteditable="true"]').length;
+    counts.iframe = container.querySelectorAll('iframe').length;
+    return counts;
+  }
+
+  function isElementVisibleForDiagnostics(el) {
+    if (!el) return false;
+    if (el.tagName === 'INPUT') {
+      const type = ((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+      if (type === 'hidden') return false;
+    }
+    if (el.hasAttribute && el.hasAttribute('hidden')) return false;
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+    if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"]')) return false;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
+    if (win && typeof win.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch {
+        // Ignore computed style failures in synthetic DOMs
+      }
+    }
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  function buildDiagnosticSnapshot() {
+    const { questions, containers } = extractQuestionsWithContainers();
+    const typeBreakdown = {};
+    const containerSummaries = [];
+
+    questions.forEach((q, idx) => {
+      typeBreakdown[q.type] = (typeBreakdown[q.type] || 0) + 1;
+      const container = containers[idx];
+      containerSummaries.push({
+        questionIndex: q.questionIndex,
+        type: q.type,
+        tagName: container && container.tagName ? container.tagName.toLowerCase() : '',
+        testId: container && container.getAttribute ? (container.getAttribute('data-testid') || '') : '',
+        role: container && container.getAttribute ? (container.getAttribute('role') || '') : '',
+        inputCounts: countContainerInputs(container),
+        promptLength: typeof q.prompt === 'string' ? q.prompt.length : 0
+      });
+    });
+
+    const candidates = document.querySelectorAll(
+      'input, textarea, select, [contenteditable="true"], [role="combobox"]'
+    );
+    const seenUnmatched = new Set();
+    const samples = [];
+    let unmatchedCount = 0;
+
+    for (const el of candidates) {
+      if (seenUnmatched.has(el)) continue;
+      seenUnmatched.add(el);
+      if (!isElementVisibleForDiagnostics(el)) continue;
+
+      const insideExtracted = containers.some(
+        (c) => c === el || (typeof c.contains === 'function' && c.contains(el))
+      );
+      if (insideExtracted) continue;
+
+      unmatchedCount++;
+      if (samples.length < 20) {
+        samples.push({
+          tagName: el.tagName ? el.tagName.toLowerCase() : '',
+          type: el.tagName === 'INPUT'
+            ? ((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase()
+            : '',
+          role: (el.getAttribute && el.getAttribute('role')) || '',
+          testId: (el.getAttribute && el.getAttribute('data-testid')) || ''
+        });
+      }
+    }
+
+    const urlPath =
+      typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string'
+        ? window.location.pathname
+        : '';
+
+    return {
+      urlPath,
+      detectedCount: questions.length,
+      typeBreakdown,
+      containers: containerSummaries,
+      unmatchedInputs: {
+        count: unmatchedCount,
+        samples
+      }
+    };
   }
 
   function serializeForBackground(questions) {
@@ -472,6 +604,7 @@
   window.CQS.extractors = {
     findQuestionContainers,
     extractQuestions,
-    serializeForBackground
+    serializeForBackground,
+    buildDiagnosticSnapshot
   };
 })();

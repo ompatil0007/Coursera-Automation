@@ -123,7 +123,11 @@ async function run() {
   for (const id of popupJsIds) {
     assert.ok(popupHtmlIds.has(id), `popup.js references missing id="${id}" in popup.html`);
   }
-  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html.`);
+  assert.ok(popupHtmlIds.has('copyDiagnosticsBtn'), 'popup.html must contain #copyDiagnosticsBtn');
+  assert.ok(popupHtml.includes('>v4.1<'), 'popup.html header pill must show v4.1');
+  assert.strictEqual(manifest.version, '4.1.0', 'manifest.json version must be 4.1.0');
+  assert.ok(manifest.commands && manifest.commands['solve-current-quiz'], 'manifest.json must define solve-current-quiz command');
+  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v4.1 + commands verified).`);
 
   const optionsHtmlIds = collectHtmlIds(optionsHtml);
   const optionsJsIds = collectJsGetElementByIds(optionsJs);
@@ -132,13 +136,14 @@ async function run() {
   for (const id of optionsJsIds) {
     assert.ok(optionsHtmlIds.has(id), `options.js references missing id="${id}" in options.html`);
   }
+  assert.ok(optionsHtmlIds.has('includeReasoning'), 'options.html must contain #includeReasoning');
   for (const target of optionsDataTargets) {
     assert.ok(optionsHtmlIds.has(target), `options.html data-target="${target}" missing matching id`);
   }
   console.log(`PASS: All ${optionsJsIds.length} DOM IDs and ${optionsDataTargets.length} data-target attributes exist in options.html.`);
 
-  // 2. Verify Forbidden Patterns Scan across all extension JS files
-  const jsFiles = [
+  // 2. Verify Forbidden Patterns Scan across all extension JS and HTML files
+  const scanFiles = [
     'defaults.js',
     'background.js',
     'bg/prompt_builder.js',
@@ -148,7 +153,9 @@ async function run() {
     'content/injectors.js',
     'content.js',
     'popup.js',
-    'options.js'
+    'options.js',
+    'popup.html',
+    'options.html'
   ];
   const forbidden = [
     { name: '.innerHTML', re: /\.innerHTML\b/ },
@@ -157,13 +164,13 @@ async function run() {
     { name: 'eval(', re: /\beval\s*\(/ },
     { name: 'new Function(', re: /\bnew\s+Function\s*\(/ }
   ];
-  for (const rel of jsFiles) {
+  for (const rel of scanFiles) {
     const src = readRepoFile(rel);
     for (const rule of forbidden) {
       assert.strictEqual(rule.re.test(src), false, `Forbidden pattern ${rule.name} found in ${rel}`);
     }
   }
-  console.log(`PASS: Zero forbidden patterns across all ${jsFiles.length} JS files.`);
+  console.log(`PASS: Zero forbidden patterns across all ${scanFiles.length} JS/HTML files.`);
 
   // 3. Verify popup.js executeScript array & isCourseraUrl() & draft UI behavior
   const defaults = require(path.join(ROOT, 'defaults.js'));
@@ -179,6 +186,8 @@ async function run() {
   let injectedFiles = null;
   let sentTabMessages = [];
   let solveAttempts = 0;
+  let diagAttempts = 0;
+  let copiedTexts = [];
   let popupStorage = { ...defaults.DEFAULT_SETTINGS };
 
   const popupContext = {
@@ -188,7 +197,9 @@ async function run() {
     clearTimeout,
     navigator: {
       clipboard: {
-        async writeText() {}
+        async writeText(text) {
+          copiedTexts.push(text);
+        }
       }
     },
     document: {
@@ -250,6 +261,7 @@ async function run() {
                   type: 'essay',
                   promptPreview: 'Explain bias-variance tradeoff',
                   note: 'Review draft and click Insert or Copy.',
+                  reasoning: 'Balances underfitting and overfitting.',
                   content: 'Bias-variance tradeoff balances underfitting and overfitting.',
                   canInsert: true
                 },
@@ -262,6 +274,22 @@ async function run() {
                   canInsert: false
                 }
               ]
+            };
+          }
+          if (msg.type === 'GET_DOM_DIAGNOSTICS') {
+            diagAttempts++;
+            if (diagAttempts === 1) {
+              throw new Error('Receiving end does not exist');
+            }
+            return {
+              ok: true,
+              snapshot: {
+                urlPath: '/learn/ml/exam/abc',
+                detectedCount: 2,
+                typeBreakdown: { single_choice: 2 },
+                containers: [],
+                unmatchedInputs: { count: 1, samples: [{ tagName: 'input', type: 'text', role: '', testId: 'extra' }] }
+              }
             };
           }
           if (msg.type === 'INSERT_DRAFT') {
@@ -318,6 +346,14 @@ async function run() {
 
   const essayCard = popupElements.get('draftsList').children[0];
   const labCard = popupElements.get('draftsList').children[1];
+  const reasoningEl = essayCard.children.find((c) => c.className === 'draft-reasoning');
+  assert.ok(reasoningEl, 'Draft card with reasoning must render .draft-reasoning');
+  assert.strictEqual(reasoningEl.textContent, 'Balances underfitting and overfitting.');
+  assert.strictEqual(
+    labCard.children.some((c) => c.className === 'draft-reasoning'),
+    false,
+    'Draft card without reasoning must not render .draft-reasoning'
+  );
   const essayActions = essayCard.children[essayCard.children.length - 1];
   const labActions = labCard.children[labCard.children.length - 1];
   assert.strictEqual(essayActions.children.length, 2, 'Essay with canInsert:true should have Copy and Insert');
@@ -336,7 +372,18 @@ async function run() {
     sentTabMessages.some((m) => m.tabId === 101 && m.msg.type === 'CLEAR_DRAFTS'),
     'Clicking Clear must send CLEAR_DRAFTS to activeTabId'
   );
-  console.log('PASS: popup.js multi-file fallback, draft card rendering, Insert, and Clear work.');
+
+  // Trigger Diagnostics button -> verify fallback injection, clipboard copy, and status text
+  injectedFiles = null;
+  copiedTexts = [];
+  await popupElements.get('copyDiagnosticsBtn').trigger('click');
+  assert.deepStrictEqual(Array.from(injectedFiles), manifest.content_scripts[0].js);
+  assert.strictEqual(copiedTexts.length, 1);
+  const parsedCopied = JSON.parse(copiedTexts[0]);
+  assert.strictEqual(parsedCopied.detectedCount, 2);
+  assert.strictEqual(parsedCopied.unmatchedInputs.count, 1);
+  assert.strictEqual(popupElements.get('statusBox').textContent, 'Copied DOM diagnostics (2 detected, 1 unmatched).');
+  console.log('PASS: popup.js multi-file fallback, draft card rendering, reasoning, diagnostics, Insert, and Clear work.');
 
   // 3b. Verify popup.js restores drafts on reopen without injecting scripts
   const reopenElements = new Map();
@@ -503,18 +550,21 @@ async function run() {
 
   assert.strictEqual(optionsElements.get('requestTimeoutMs').value, '30000');
   assert.strictEqual(optionsElements.get('maxCharsPerBatch').value, '14000');
+  assert.strictEqual(Boolean(optionsElements.get('includeReasoning').checked), false);
 
   // Out-of-range timeout rejected
   optionsElements.get('requestTimeoutMs').value = '100';
   await optionsElements.get('saveBtn').trigger('click');
   assert.ok(optionsElements.get('status').classList.contains('error'));
 
-  // Valid save
+  // Valid save (including includeReasoning)
   optionsElements.get('requestTimeoutMs').value = '45000';
   optionsElements.get('maxCharsPerBatch').value = '16000';
+  optionsElements.get('includeReasoning').checked = true;
   await optionsElements.get('saveBtn').trigger('click');
   assert.strictEqual(optionsStorage.requestTimeoutMs, 45000);
   assert.strictEqual(optionsStorage.maxCharsPerBatch, 16000);
+  assert.strictEqual(optionsStorage.includeReasoning, true);
 
   // Two-click inline reset: first click enters confirmation state & expires after 4000ms
   await optionsElements.get('resetBtn').trigger('click');
@@ -536,8 +586,10 @@ async function run() {
   await optionsElements.get('resetBtn').trigger('click');
   assert.strictEqual(optionsStorage.requestTimeoutMs, 30000);
   assert.strictEqual(optionsStorage.maxCharsPerBatch, 14000);
+  assert.strictEqual(optionsStorage.includeReasoning, false);
   assert.strictEqual(optionsElements.get('requestTimeoutMs').value, '30000');
   assert.strictEqual(optionsElements.get('maxCharsPerBatch').value, '14000');
+  assert.strictEqual(optionsElements.get('includeReasoning').checked, false);
   assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Reset to Defaults');
   assert.ok(optionsElements.get('status').classList.contains('success'));
   assert.strictEqual(optionsElements.get('status').textContent, 'Reset to default settings.');

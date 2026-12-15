@@ -158,6 +158,34 @@
       .grid-2 { grid-template-columns: 1fr; }
     }
 
+    .checkbox-field {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    .checkbox-label {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.82rem;
+      font-weight: 500;
+      color: var(--text);
+      text-transform: none;
+      letter-spacing: normal;
+      margin-bottom: 0;
+      cursor: pointer;
+    }
+
+    .checkbox-label input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      padding: 0;
+      accent-color: var(--accent-1);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
     .actions { display: flex; gap: 10px; margin-top: 18px; }
 
     .btn {
@@ -292,6 +320,12 @@
           <input type="number" id="maxCharsPerBatch" min="2000" max="60000" step="1000" value="14000">
           <div class="field-hint">2,000 – 60,000 chars (default: 14,000)</div>
         </div>
+      </div>
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="includeReasoning">
+          <input type="checkbox" id="includeReasoning">
+          <span>Include brief reasoning notes (uses slightly more tokens)</span>
+        </label>
       </div>
     </div>
 

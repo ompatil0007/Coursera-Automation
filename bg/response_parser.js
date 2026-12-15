@@ -163,7 +163,8 @@
         orderedIndices: normalizeIntegerArray(item.orderedIndices),
         mathAnswer: typeof item.mathAnswer === 'string' ? item.mathAnswer.trim() : '',
         draftText: typeof item.draftText === 'string' ? item.draftText.trim() : '',
-        codeText: stripAccidentalCodeFence(item.codeText)
+        codeText: stripAccidentalCodeFence(item.codeText),
+        reasoning: typeof item.reasoning === 'string' ? item.reasoning.trim().slice(0, 240) : ''
       };
 
       if (typeof item.textAnswer === 'string' && item.textAnswer.trim() && entry.fieldValues.length === 0) {

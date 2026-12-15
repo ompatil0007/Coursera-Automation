@@ -405,8 +405,8 @@
     return `${clean.slice(0, 137)}...`;
   }
 
-  function createDraftItem(q, type, content, canInsert, note) {
-    return {
+  function createDraftItem(q, type, content, canInsert, note, reasoning) {
+    const item = {
       questionIndex: q.questionIndex,
       type,
       title: normalizeText(q.prompt || 'Question'),
@@ -415,6 +415,10 @@
       canInsert: Boolean(canInsert),
       note: note || ''
     };
+    if (typeof reasoning === 'string' && reasoning.trim()) {
+      item.reasoning = reasoning.trim();
+    }
+    return item;
   }
 
   async function applyAnswers(questions, answers) {
@@ -525,7 +529,8 @@
               'dropdown',
               fallbackLines.join('\n'),
               false,
-              'Custom dropdown could not be selected automatically; choose manually.'
+              'Custom dropdown could not be selected automatically; choose manually.',
+              ans.reasoning
             )
           );
         } else {
@@ -546,7 +551,8 @@
                 'ordering',
                 res.content,
                 false,
-                'Arrange items in this exact order before submitting.'
+                'Arrange items in this exact order before submitting.',
+                ans.reasoning
               )
             );
           } else {
@@ -564,7 +570,8 @@
               'math',
               res.content,
               false,
-              'Enter this math expression into the equation editor.'
+              'Enter this math expression into the equation editor.',
+              ans.reasoning
             )
           );
         } else {
@@ -584,7 +591,8 @@
               canInsert,
               canInsert
                 ? 'Review draft and click Insert or Copy.'
-                : 'Review draft and paste manually into the editor.'
+                : 'Review draft and paste manually into the editor.',
+              ans.reasoning
             )
           );
         }
@@ -604,7 +612,8 @@
                 ? 'External lab requires manual copy/paste.'
                 : (canInsert
                     ? 'Review code and click Insert or Copy.'
-                    : 'Complex code editor requires manual copy/paste.')
+                    : 'Complex code editor requires manual copy/paste.'),
+              ans.reasoning
             )
           );
         }

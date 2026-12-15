@@ -143,15 +143,12 @@
     return lines.join('\n');
   }
 
-  function buildQuizPrompt(batch) {
+  function buildQuizPrompt(batch, options = {}) {
     const list = Array.isArray(batch) ? batch : [];
     const formatted = list.map((q, idx) => formatQuestionBlock(q, idx)).join('\n\n');
+    const includeReasoning = Boolean(options && options.includeReasoning);
 
-    return [
-      'You are an expert academic tutor solving a Coursera graded quiz or assignment.',
-      'Solve each question carefully and return ONLY strictly valid JSON matching this exact schema:',
-      '{',
-      '  "answers": [',
+    const schemaLines = [
       '    {',
       '      "questionIndex": <integer>,',
       '      "type": "<question type>",',
@@ -161,10 +158,12 @@
       '      "orderedIndices": [<integer>, ...],',
       '      "mathAnswer": "<string>",',
       '      "draftText": "<string>",',
-      '      "codeText": "<string>"',
-      '    }',
-      '  ]',
-      '}',
+      includeReasoning ? '      "codeText": "<string>",' : '      "codeText": "<string>"',
+      ...(includeReasoning ? ['      "reasoning": "<1 short sentence>"'] : []),
+      '    }'
+    ];
+
+    const rulesLines = [
       'Rules by question type (include ONLY relevant fields per item, plus "questionIndex" and "type"):',
       '- Use the exact "questionIndex" number shown in each Question header.',
       '- "single_choice": set "selectedIndices" to an array with exactly 1 correct integer option index.',
@@ -175,7 +174,19 @@
       '- "math": set "fieldValues" (for standard inputs) and "mathAnswer" with the exact simplified expression or LaTeX.',
       '- "essay" or "discussion": set "draftText" to a concise, well-structured, original response addressing all rubric points.',
       '- "code_block" or "lab": set "codeText" to clean, working source code preserving proper indentation (no markdown backtick fences inside codeText).',
-      '- Output ONLY raw valid JSON. Do NOT wrap the JSON in markdown fences or add any explanatory commentary.',
+      ...(includeReasoning ? ['- "reasoning": set to 1 short sentence briefly explaining the answer.'] : []),
+      '- Output ONLY raw valid JSON. Do NOT wrap the JSON in markdown fences or add any explanatory commentary.'
+    ];
+
+    return [
+      'You are an expert academic tutor solving a Coursera graded quiz or assignment.',
+      'Solve each question carefully and return ONLY strictly valid JSON matching this exact schema:',
+      '{',
+      '  "answers": [',
+      ...schemaLines,
+      '  ]',
+      '}',
+      ...rulesLines,
       '',
       'Questions:',
       formatted
