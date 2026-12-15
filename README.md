@@ -9,13 +9,13 @@
 <br /><br />
 
 <a href="https://github.com/ompatil0007">
-  <img src="https://readme-typing-svg.demolab.com?font=Inter&weight=600&size=20&duration=2800&pause=900&color=A5B4FC&center=true&vCenter=true&width=600&lines=Modern+Glassmorphic+Chrome+Extension+(Manifest+V3);Supports+All+8+Coursera+Quiz+%26+Assignment+Types;Draft+%26+Review+Panel+%2B+Automatic+Key+Failover;Zero-Build+Vanilla+JS+%7C+Built+by+Om+Patil" alt="Animated Typing Subtitle" />
+  <img src="https://readme-typing-svg.demolab.com?font=Inter&weight=600&size=20&duration=2800&pause=900&color=A5B4FC&center=true&vCenter=true&width=600&lines=Modern+Glassmorphic+Chrome+Extension+(Manifest+V3);Supports+All+8+Quiz+Types+%2B+0-Token+Course+Automator;Draft+%26+Review+Panel+%2B+Auto-Advance+%2B+Shareable+Link;Zero-Build+Vanilla+JS+%7C+Built+by+Om+Patil" alt="Animated Typing Subtitle" />
 </a>
 
 <br /><br />
 
 ![Manifest V3](https://img.shields.io/badge/Manifest-V3-4f46e5?style=for-the-badge&logo=googlechrome&logoColor=white)
-![Version](https://img.shields.io/badge/Version-4.1.0-0ea5e9?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-4.2.0-0ea5e9?style=for-the-badge)
 ![Gemini AI](https://img.shields.io/badge/Google-Gemini-7c3aed?style=for-the-badge&logo=googlegemini&logoColor=white)
 ![Groq](https://img.shields.io/badge/Groq-Cloud_AI-10b981?style=for-the-badge)
 ![License](https://img.shields.io/badge/License-MIT-f59e0b?style=for-the-badge)
@@ -24,10 +24,15 @@
 
 ---
 
-## ✨ Highlights (`v4.1.0`)
+## ✨ Highlights (`v4.2.0`)
 
 | Feature | Description |
 | :--- | :--- |
+| ⚡ **Course Tools Bar (0 API Tokens)** | One-click **Complete Item**, **Auto-Advance**, and **Shareable Link** directly inside the popup — requiring **zero new permissions** (`activeTab`, `storage`, `scripting`, `tabs` only). |
+| 🎬 **Smart Item Completer** | Auto-detects and completes **Video Lectures**, **Audio Supplements** (mutes, seeks near end, triggers `timeupdate` + `ended`, restores mute state), **Readings/Supplements**, and **Ungraded Plugins/Dialogues**. |
+| 🔁 **Safe Chained Auto-Advance** | Persists across Coursera SPA/page navigation with a floating on-page **Stop** pill (`#cqs-auto-pill`), configurable delay (`1000–10000 ms`), and per-item-type toggles in Settings. |
+| 🛑 **Automatic Hard-Stop & Submit Guard** | Automatically pauses Auto-Advance when reaching **Quizzes**, **Peer Assignments**, **Code Labs**, disabled item types, or End of Module — and **never** clicks `Submit`, `Honor Code`, `Start Assignment`, `Resume Assignment`, `Try Again`, or `Reattempt`. |
+| 🔗 **Peer Assignment Shareable Link** | Extracts your peer-review submission ID from the **"My Submission"** tab (URL, DOM attributes/links, or Performance Timing resource entries) and copies the direct `/review/<id>` URL to clipboard. |
 | ⌨️ **Global Keyboard Shortcut (`Ctrl+Shift+S` / `Cmd+Shift+S`)** | Trigger `solve-current-quiz` directly from any HTTPS Coursera tab without opening the popup; displays an on-page `#cqs-toast` and caches drafts for later popup review. |
 | 🩺 **1-Click DOM Diagnostic Snapshot** | Click **Diagnostics** in the popup footer to copy a privacy-safe JSON snapshot (path only, detected containers, type breakdown, and unmatched input counts — zero PII/values). |
 | 💡 **Optional Brief Reasoning Mode** | Toggle **Include brief reasoning notes** in Settings (default **OFF** for zero extra token cost) to render a concise 1-sentence rationale on draft cards. |
@@ -55,12 +60,14 @@
 
 ---
 
-## 🧠 Modular Architecture (`v4.1.0`)
+## 🧠 Modular Architecture (`v4.2.0`)
 
 ```mermaid
 flowchart LR
     A["Coursera Page"] -->|Extract 8 Types / Diagnostics| B["content/dom_utils.js + extractors.js"]
+    A -->|0-Token Course Automation| CA["content/course_automator.js"]
     B -->|Pure JSON Payload| C["content.js"]
+    CA <-->|Complete Item / Auto-Advance / Shareable Link| C
     C -->|SOLVE_QUESTIONS| D["background.js"]
     K["Ctrl+Shift+S / Cmd+Shift+S"] -->|chrome.commands| D
     D -->|Batch & Prompt| E["bg/prompt_builder.js"]
@@ -68,32 +75,35 @@ flowchart LR
     F -->|Strict JSON| G["bg/response_parser.js"]
     G -->|Normalized Answers| C
     C -->|Auto-Fill / Drafts| H["content/injectors.js"]
-    C -->|Persist & Render Drafts + Diagnostics| I["popup.js (#draftsPanel)"]
+    C -->|Course Tools + Drafts + Diagnostics| I["popup.js"]
 ```
 
 ```text
 Coursera Automation/
-├── manifest.json               # MV3 manifest (v4.1.0), commands shortcut & scripting permission
-├── defaults.js                 # Shared model lists, default settings (9 keys), API key validators
-├── background.js               # Classic service worker: batching, timeout, failover, keyboard commands
+├── manifest.json                         # MV3 manifest (v4.2.0), 5-file content script order, zero new permissions
+├── defaults.js                           # Shared model lists, 14 default settings keys, API key & delay validators
+├── background.js                         # Service worker: batching, timeout, failover, Ctrl+Shift+S 5-file fallback
 ├── bg/
-│   ├── prompt_builder.js       # Character-budget batching & typed prompt builder (optional reasoning)
-│   └── response_parser.js      # Strict JSON extractor, truncation detector, & schema normalizer
-├── content.js                  # Page orchestrator: __cqsCleanup reload hook, draft cache, diagnostics, toast
+│   ├── prompt_builder.js                 # Character-budget batching & typed prompt builder (optional reasoning)
+│   └── response_parser.js                # Strict JSON extractor, truncation detector, & schema normalizer
+├── content.js                            # Page orchestrator: __cqsCleanup hook, quiz/drafts IPC, Course Automator IPC
 ├── content/
-│   ├── dom_utils.js            # Math-aware text extraction (KaTeX/MathJax), label resolution, CSS.escape
-│   ├── extractors.js           # Multi-field container scanner, JSON serializer, & DOM diagnostic snapshot
-│   └── injectors.js            # React-compatible setters, dropdown/ordering/math handlers, Draft & Review
-├── popup.html / popup.js       # Glassmorphic popup, Draft & Review panel, Diagnostics button, strict URL check
-├── options.html / options.js   # Embedded settings: API keys, models, timeout/batching, reasoning toggle
+│   ├── dom_utils.js                      # Math-aware text extraction (KaTeX/MathJax), label resolution, CSS.escape
+│   ├── extractors.js                     # Multi-field container scanner, JSON serializer, & DOM diagnostic snapshot
+│   ├── injectors.js                      # React-compatible setters, dropdown/ordering/math handlers, Draft & Review
+│   └── course_automator.js               # 0-token Video/Audio/Reading/Plugin completer, Shareable Link & Auto-Advance
+├── popup.html / popup.js                 # Glassmorphic popup, Course Tools card, Draft & Review panel, Diagnostics
+├── options.html / options.js             # Settings: API keys, models, timeout/batching, reasoning, Course Automation
 ├── scripts/
-│   └── package_release.js      # Release validator & clean ZIP packager (dist/coursera-quiz-solver-v4.1.0.zip)
+│   └── package_release.js                # Release validator & clean ZIP packager (dist/coursera-quiz-solver-v4.2.0.zip)
 ├── tests/
-│   ├── mock_coursera_quiz.html # Offline 8-type Coursera quiz sandbox
-│   ├── mock_harness.js         # Mock Chrome runtime & sample answers for offline sandbox testing
-│   ├── verify_core.js          # Core unit & E2E mock DOM verification suite
-│   └── verify_ui.js            # UI, security pattern scan, diagnostics, & options validation suite
-└── icons/                      # Extension icons
+│   ├── mock_coursera_quiz.html           # Offline 8-type Coursera quiz sandbox
+│   ├── mock_harness.js                   # Mock Chrome runtime & sample answers for quiz sandbox
+│   ├── mock_course_items.html            # Offline 0-token Course Automation sandbox (Video/Audio/Reading/Peer/Quiz)
+│   ├── mock_course_items_harness.js      # Local chrome.* shim & event logger for Course Automation sandbox
+│   ├── verify_core.js                    # Core unit & E2E mock DOM verification suite (8 checks)
+│   └── verify_ui.js                      # UI, security pattern scan (13 files), Course Tools, & options suite
+└── icons/                                # Extension icons
 ```
 
 ---
@@ -108,12 +118,15 @@ Coursera Automation/
 
 ---
 
-## ⚙️ Advanced Settings (`options.html`)
+## ⚙️ Advanced & Course Automation Settings (`options.html`)
 
 - **Request Timeout (`requestTimeoutMs`):** `5,000` – `120,000` ms (default: `30,000` ms). Aborts hung provider requests via `AbortController`.
 - **Max Characters per Batch (`maxCharsPerBatch`):** `2,000` – `60,000` chars (default: `14,000` chars). Splits long quizzes into sequential batches while preserving `questionIndex`.
 - **Brief Reasoning Mode (`includeReasoning`):** Checkbox toggle (default: **OFF**) — when enabled, asks the AI for a 1-sentence rationale per item and displays it in Draft cards; when disabled, adds zero prompt token overhead.
-- **Reset to Defaults:** Uses a two-click inline confirmation in the embedded settings modal (click once for warning, click again within 4 seconds to reset).
+- **Course Automation (`v4.2.0`):**
+  - **Auto-Advance Delay (`autoAdvanceDelayMs`):** `1,000` – `10,000` ms (default: `2,000` ms) pacing wait before clicking Next.
+  - **Per-Item-Type Toggles:** Individually enable/disable **Videos & Audio** (`automateVideosAudio`), **Readings & Supplements** (`automateReadings`), and **Ungraded Plugins & Dialogues** (`automateUngradedPlugins`) — all default **ON**. Auto-Advance pauses automatically if it encounters a disabled item type.
+- **Reset to Defaults:** Uses a two-click inline confirmation in the embedded settings modal (click once for warning, click again within 4 seconds to reset all 14 keys).
 
 ---
 
@@ -160,13 +173,15 @@ Coursera Automation/
 4. Click **Solve This Quiz** — review auto-filled answers on the page and any items in **Drafts & Manual Review** before submitting.
 5. Need to debug Coursera DOM selectors? Click **Diagnostics** in the popup footer to copy a privacy-safe JSON diagnostic snapshot.
 
-To run the local verification suite, offline 8-type sandbox, or release packager (requires Node.js):
+To run the local verification suite, offline sandboxes, or release packager (requires Node.js):
 ```bash
 node tests/verify_core.js
 node tests/verify_ui.js
 node scripts/package_release.js
 ```
-Open `tests/mock_coursera_quiz.html` directly in Chrome to test all 8 question types offline with `tests/mock_harness.js`.
+Open both offline sandboxes directly in Chrome (0 API tokens required):
+- [`tests/mock_coursera_quiz.html`](tests/mock_coursera_quiz.html) — tests all 8 quiz & assignment types with `tests/mock_harness.js`.
+- [`tests/mock_course_items.html`](tests/mock_course_items.html) — tests Video, Audio, Reading (with Honor Code/Submit safety decoys), Ungraded Plugin, Peer Assignment Shareable Link, and Auto-Advance hard-stop at a Graded Quiz with `tests/mock_course_items_harness.js`.
 
 </details>
 

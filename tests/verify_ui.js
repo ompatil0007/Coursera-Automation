@@ -43,6 +43,7 @@ function collectJsGetElementByIds(js) {
 
 function createFakeElement(tagName = 'div') {
   const listeners = new Map();
+  const attributes = new Map();
   const children = [];
   const classSet = new Set();
   const el = {
@@ -84,7 +85,12 @@ function createFakeElement(tagName = 'div') {
     get className() {
       return Array.from(classSet).join(' ');
     },
-    setAttribute() {},
+    setAttribute(name, val) {
+      attributes.set(name, String(val));
+    },
+    getAttribute(name) {
+      return attributes.has(name) ? attributes.get(name) : null;
+    },
     select() {},
     remove() {},
     appendChild(child) {
@@ -119,30 +125,37 @@ async function run() {
 
   const popupHtmlIds = collectHtmlIds(popupHtml);
   const popupJsIds = collectJsGetElementByIds(popupJs);
-  assert.ok(popupJsIds.length > 0, 'Expected getElementById calls in popup.js');
+  assert.strictEqual(popupJsIds.length, 23, 'Expected all 23 getElementById calls in popup.js');
   for (const id of popupJsIds) {
     assert.ok(popupHtmlIds.has(id), `popup.js references missing id="${id}" in popup.html`);
   }
+  assert.ok(popupHtmlIds.has('completeItemBtn'), 'popup.html must contain #completeItemBtn');
+  assert.ok(popupHtmlIds.has('toggleAutoAdvanceBtn'), 'popup.html must contain #toggleAutoAdvanceBtn');
+  assert.ok(popupHtmlIds.has('shareableLinkBtn'), 'popup.html must contain #shareableLinkBtn');
   assert.ok(popupHtmlIds.has('copyDiagnosticsBtn'), 'popup.html must contain #copyDiagnosticsBtn');
-  assert.ok(popupHtml.includes('>v4.1.1<'), 'popup.html header pill must show v4.1.1');
-  assert.strictEqual(manifest.version, '4.1.1', 'manifest.json version must be 4.1.1');
+  assert.ok(popupHtml.includes('>v4.2<'), 'popup.html header pill must show v4.2');
+  assert.strictEqual(manifest.version, '4.2.0', 'manifest.json version must be 4.2.0');
   assert.ok(manifest.commands && manifest.commands['solve-current-quiz'], 'manifest.json must define solve-current-quiz command');
-  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v4.1.1 + commands verified).`);
+  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v4.2.0 + commands verified).`);
 
   const optionsHtmlIds = collectHtmlIds(optionsHtml);
   const optionsJsIds = collectJsGetElementByIds(optionsJs);
   const optionsDataTargets = collectDataTargets(optionsHtml);
-  assert.ok(optionsJsIds.length > 0, 'Expected getElementById calls in options.js');
+  assert.strictEqual(optionsJsIds.length, 16, 'Expected all 16 getElementById calls in options.js');
   for (const id of optionsJsIds) {
     assert.ok(optionsHtmlIds.has(id), `options.js references missing id="${id}" in options.html`);
   }
   assert.ok(optionsHtmlIds.has('includeReasoning'), 'options.html must contain #includeReasoning');
+  assert.ok(optionsHtmlIds.has('autoAdvanceDelayMs'), 'options.html must contain #autoAdvanceDelayMs');
+  assert.ok(optionsHtmlIds.has('automateVideosAudio'), 'options.html must contain #automateVideosAudio');
+  assert.ok(optionsHtmlIds.has('automateReadings'), 'options.html must contain #automateReadings');
+  assert.ok(optionsHtmlIds.has('automateUngradedPlugins'), 'options.html must contain #automateUngradedPlugins');
   for (const target of optionsDataTargets) {
     assert.ok(optionsHtmlIds.has(target), `options.html data-target="${target}" missing matching id`);
   }
   console.log(`PASS: All ${optionsJsIds.length} DOM IDs and ${optionsDataTargets.length} data-target attributes exist in options.html.`);
 
-  // 2. Verify Forbidden Patterns Scan across all extension JS and HTML files
+  // 2. Verify Forbidden Patterns Scan across all 13 extension JS and HTML files
   const scanFiles = [
     'defaults.js',
     'background.js',
@@ -151,6 +164,7 @@ async function run() {
     'content/dom_utils.js',
     'content/extractors.js',
     'content/injectors.js',
+    'content/course_automator.js',
     'content.js',
     'popup.js',
     'options.js',
@@ -187,6 +201,9 @@ async function run() {
   let sentTabMessages = [];
   let solveAttempts = 0;
   let diagAttempts = 0;
+  let completeAttempts = 0;
+  let autoAdvanceAttempts = 0;
+  let shareLinkAttempts = 0;
   let copiedTexts = [];
   let popupStorage = { ...defaults.DEFAULT_SETTINGS };
 
@@ -239,8 +256,40 @@ async function run() {
           if (msg.type === 'GET_LAST_DRAFTS') {
             return { ok: true, draftItems: [] };
           }
+          if (msg.type === 'GET_AUTO_ADVANCE_STATUS') {
+            return { ok: true, enabled: false, currentItemType: 'quiz_or_assignment' };
+          }
           if (msg.type === 'CLEAR_DRAFTS') {
             return { ok: true };
+          }
+          if (msg.type === 'COMPLETE_CURRENT_ITEM') {
+            completeAttempts++;
+            if (completeAttempts === 1) {
+              throw new Error('Receiving end does not exist');
+            }
+            return { ok: true, itemType: 'reading', status: 'completed', message: 'Marked item as completed.' };
+          }
+          if (msg.type === 'SET_AUTO_ADVANCE') {
+            autoAdvanceAttempts++;
+            if (autoAdvanceAttempts === 1) {
+              throw new Error('Receiving end does not exist');
+            }
+            return {
+              ok: true,
+              enabled: Boolean(msg.enabled),
+              message: msg.enabled ? 'Auto-Advance started.' : 'Auto-Advance stopped.'
+            };
+          }
+          if (msg.type === 'GET_SHAREABLE_LINK') {
+            shareLinkAttempts++;
+            if (shareLinkAttempts === 1) {
+              throw new Error('Receiving end does not exist');
+            }
+            return {
+              ok: true,
+              url: 'https://www.coursera.org/learn/ml/peer/abc/proj/review/SUB_999',
+              submissionId: 'SUB_999'
+            };
           }
           if (msg.type === 'SOLVE_CURRENT_QUIZ') {
             solveAttempts++;
@@ -385,6 +434,36 @@ async function run() {
   assert.strictEqual(popupElements.get('statusBox').textContent, 'Copied DOM diagnostics (2 detected, 1 unmatched).');
   console.log('PASS: popup.js multi-file fallback, draft card rendering, reasoning, diagnostics, Insert, and Clear work.');
 
+  // Trigger Course Tools buttons (#completeItemBtn, #toggleAutoAdvanceBtn, #shareableLinkBtn) with 5-file fallback injection
+  injectedFiles = null;
+  await popupElements.get('completeItemBtn').trigger('click');
+  assert.deepStrictEqual(Array.from(injectedFiles), manifest.content_scripts[0].js);
+  assert.strictEqual(popupElements.get('statusBox').textContent, 'Marked item as completed.');
+  assert.ok(popupElements.get('statusBox').classList.contains('success'));
+
+  injectedFiles = null;
+  await popupElements.get('toggleAutoAdvanceBtn').trigger('click');
+  assert.deepStrictEqual(Array.from(injectedFiles), manifest.content_scripts[0].js);
+  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').textContent, 'Auto-Advance: ON');
+  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').getAttribute('aria-pressed'), 'true');
+  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').classList.contains('btn-auto-active'), true);
+  assert.strictEqual(popupElements.get('statusBox').textContent, 'Auto-Advance started.');
+
+  await popupElements.get('toggleAutoAdvanceBtn').trigger('click');
+  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').textContent, 'Auto-Advance: OFF');
+  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').getAttribute('aria-pressed'), 'false');
+  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').classList.contains('btn-auto-active'), false);
+  assert.strictEqual(popupElements.get('statusBox').textContent, 'Auto-Advance stopped.');
+
+  injectedFiles = null;
+  copiedTexts = [];
+  await popupElements.get('shareableLinkBtn').trigger('click');
+  assert.deepStrictEqual(Array.from(injectedFiles), manifest.content_scripts[0].js);
+  assert.deepStrictEqual(copiedTexts, ['https://www.coursera.org/learn/ml/peer/abc/proj/review/SUB_999']);
+  assert.ok(popupElements.get('statusBox').textContent.includes('Copied Shareable Link'));
+  assert.ok(popupElements.get('statusBox').classList.contains('success'));
+  console.log('PASS: popup.js Course Tools (Complete Item, Auto-Advance toggle, Shareable Link) work with 5-file fallback.');
+
   // 3b. Verify popup.js restores drafts on reopen without injecting scripts
   const reopenElements = new Map();
   for (const id of popupHtmlIds) {
@@ -452,6 +531,9 @@ async function run() {
               ]
             };
           }
+          if (msg.type === 'GET_AUTO_ADVANCE_STATUS') {
+            return { ok: true, enabled: true, currentItemType: 'video' };
+          }
           if (msg.type === 'INSERT_DRAFT' || msg.type === 'CLEAR_DRAFTS') {
             return { ok: true };
           }
@@ -477,6 +559,13 @@ async function run() {
   await new Promise((r) => setTimeout(r, 20));
 
   assert.strictEqual(reopenInjected, false, 'Passive popup open must NOT inject content scripts');
+  assert.ok(
+    reopenMessages.some((m) => m.tabId === 202 && m.msg.type === 'GET_AUTO_ADVANCE_STATUS'),
+    'Passive popup init must call GET_AUTO_ADVANCE_STATUS on Coursera tabs'
+  );
+  assert.strictEqual(reopenElements.get('toggleAutoAdvanceBtn').textContent, 'Auto-Advance: ON');
+  assert.strictEqual(reopenElements.get('toggleAutoAdvanceBtn').getAttribute('aria-pressed'), 'true');
+  assert.strictEqual(reopenElements.get('toggleAutoAdvanceBtn').classList.contains('btn-auto-active'), true);
   assert.strictEqual(reopenElements.get('draftsPanel').classList.contains('show'), true);
   assert.strictEqual(reopenElements.get('draftsTitle').textContent, 'Drafts & Manual Review (1)');
   assert.strictEqual(reopenElements.get('draftsList').children.length, 1);
@@ -551,20 +640,42 @@ async function run() {
   assert.strictEqual(optionsElements.get('requestTimeoutMs').value, '30000');
   assert.strictEqual(optionsElements.get('maxCharsPerBatch').value, '14000');
   assert.strictEqual(Boolean(optionsElements.get('includeReasoning').checked), false);
+  assert.strictEqual(optionsElements.get('autoAdvanceDelayMs').value, '2000');
+  assert.strictEqual(Boolean(optionsElements.get('automateVideosAudio').checked), true);
+  assert.strictEqual(Boolean(optionsElements.get('automateReadings').checked), true);
+  assert.strictEqual(Boolean(optionsElements.get('automateUngradedPlugins').checked), true);
 
   // Out-of-range timeout rejected
   optionsElements.get('requestTimeoutMs').value = '100';
   await optionsElements.get('saveBtn').trigger('click');
   assert.ok(optionsElements.get('status').classList.contains('error'));
+  optionsElements.get('requestTimeoutMs').value = '30000';
 
-  // Valid save (including includeReasoning)
+  // Out-of-range autoAdvanceDelayMs rejected (500 and 15000)
+  for (const badDelay of ['500', '15000']) {
+    optionsElements.get('autoAdvanceDelayMs').value = badDelay;
+    await optionsElements.get('saveBtn').trigger('click');
+    assert.ok(optionsElements.get('status').classList.contains('error'), `Expected delay=${badDelay} to be rejected`);
+  }
+
+  // Valid save (including Course Automation settings, preserving existing autoAdvanceEnabled=true)
+  optionsStorage.autoAdvanceEnabled = true;
   optionsElements.get('requestTimeoutMs').value = '45000';
   optionsElements.get('maxCharsPerBatch').value = '16000';
   optionsElements.get('includeReasoning').checked = true;
+  optionsElements.get('autoAdvanceDelayMs').value = '3500';
+  optionsElements.get('automateVideosAudio').checked = false;
+  optionsElements.get('automateReadings').checked = true;
+  optionsElements.get('automateUngradedPlugins').checked = false;
   await optionsElements.get('saveBtn').trigger('click');
   assert.strictEqual(optionsStorage.requestTimeoutMs, 45000);
   assert.strictEqual(optionsStorage.maxCharsPerBatch, 16000);
   assert.strictEqual(optionsStorage.includeReasoning, true);
+  assert.strictEqual(optionsStorage.autoAdvanceDelayMs, 3500);
+  assert.strictEqual(optionsStorage.automateVideosAudio, false);
+  assert.strictEqual(optionsStorage.automateReadings, true);
+  assert.strictEqual(optionsStorage.automateUngradedPlugins, false);
+  assert.strictEqual(optionsStorage.autoAdvanceEnabled, true, 'Save must not overwrite runtime autoAdvanceEnabled');
 
   // Two-click inline reset: first click enters confirmation state & expires after 4000ms
   await optionsElements.get('resetBtn').trigger('click');
@@ -587,9 +698,18 @@ async function run() {
   assert.strictEqual(optionsStorage.requestTimeoutMs, 30000);
   assert.strictEqual(optionsStorage.maxCharsPerBatch, 14000);
   assert.strictEqual(optionsStorage.includeReasoning, false);
+  assert.strictEqual(optionsStorage.autoAdvanceEnabled, false);
+  assert.strictEqual(optionsStorage.autoAdvanceDelayMs, 2000);
+  assert.strictEqual(optionsStorage.automateVideosAudio, true);
+  assert.strictEqual(optionsStorage.automateReadings, true);
+  assert.strictEqual(optionsStorage.automateUngradedPlugins, true);
   assert.strictEqual(optionsElements.get('requestTimeoutMs').value, '30000');
   assert.strictEqual(optionsElements.get('maxCharsPerBatch').value, '14000');
   assert.strictEqual(optionsElements.get('includeReasoning').checked, false);
+  assert.strictEqual(optionsElements.get('autoAdvanceDelayMs').value, '2000');
+  assert.strictEqual(optionsElements.get('automateVideosAudio').checked, true);
+  assert.strictEqual(optionsElements.get('automateReadings').checked, true);
+  assert.strictEqual(optionsElements.get('automateUngradedPlugins').checked, true);
   assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Reset to Defaults');
   assert.ok(optionsElements.get('status').classList.contains('success'));
   assert.strictEqual(optionsElements.get('status').textContent, 'Reset to default settings.');

@@ -78,6 +78,18 @@ function createMockDomEnv() {
       this.childNodes[idx] = newChild;
       return oldChild;
     }
+    replaceChildren(...nodes) {
+      for (const ch of this.childNodes.slice()) {
+        this.removeChild(ch);
+      }
+      for (const node of nodes) {
+        if (typeof node === 'string') {
+          this.appendChild(new MockTextNode(node, this.ownerDocument));
+        } else if (node) {
+          this.appendChild(node);
+        }
+      }
+    }
     remove() {
       if (this.parentNode) this.parentNode.removeChild(this);
     }
@@ -171,6 +183,12 @@ function createMockDomEnv() {
     addEventListener(type, fn) {
       if (!this._listeners.has(type)) this._listeners.set(type, []);
       this._listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      if (!this._listeners.has(type)) return;
+      const list = this._listeners.get(type);
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
     }
     dispatchEvent(evt) {
       this.events.push(evt.type);
@@ -305,6 +323,21 @@ function createMockDomEnv() {
     }
   }
 
+  class MockHTMLMediaElement extends MockElement {
+    constructor(tagName, doc) {
+      super(tagName, doc);
+      this.readyState = 4;
+      this.duration = 120;
+      this.currentTime = 0;
+      this.muted = false;
+      this.ended = false;
+      this.playCalls = 0;
+    }
+    async play() {
+      this.playCalls++;
+    }
+  }
+
   function matchesSingleSelector(el, sel) {
     if (!sel) return false;
     // Handle descendant combinators like `[role="listbox"] [role="option"]` without splitting inside `[... i]`
@@ -371,11 +404,13 @@ function createMockDomEnv() {
 
   const document = {
     body: null,
+    documentElement: null,
     createElement(tag) {
       const lower = String(tag).toLowerCase();
       if (lower === 'input') return new MockHTMLInputElement(document);
       if (lower === 'textarea') return new MockHTMLTextAreaElement(document);
       if (lower === 'select') return new MockHTMLSelectElement(document);
+      if (lower === 'video' || lower === 'audio') return new MockHTMLMediaElement(lower, document);
       const el = new MockElement(lower, document);
       if (lower === 'option') el.value = '';
       return el;
@@ -393,18 +428,100 @@ function createMockDomEnv() {
       return document.querySelector(`#${id}`);
     }
   };
+  document.documentElement = new MockElement('html', document);
+  document.documentElement.scrollHeight = 1200;
   document.body = new MockElement('body', document);
+  document.body.scrollHeight = 1200;
 
   const listeners = [];
   let runtimeHandler = null;
+  let perfEntries = [];
+  const storageData = {};
+  const navListeners = new Map();
+  const activeObservers = new Set();
+
+  let locHref = 'https://www.coursera.org/learn/ml/exam/mock-quiz?token=secret_query_token#secret-hash';
+  let locPathname = '/learn/ml/exam/mock-quiz';
+  let locSearch = '?token=secret_query_token';
+  let locHash = '#secret-hash';
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observing = false;
+    }
+    observe() {
+      this.observing = true;
+      activeObservers.add(this);
+    }
+    disconnect() {
+      this.observing = false;
+      activeObservers.delete(this);
+    }
+  }
 
   const windowObj = {
     document,
     location: {
-      pathname: '/learn/ml/exam/mock-quiz',
-      search: '?token=secret_query_token',
-      hash: '#secret-hash'
+      get href() {
+        return locHref;
+      },
+      set href(val) {
+        locHref = String(val);
+        try {
+          const parsed = new URL(locHref);
+          locPathname = parsed.pathname;
+          locSearch = parsed.search;
+          locHash = parsed.hash;
+        } catch {
+          // Keep existing segments if URL is relative or synthetic
+        }
+      },
+      get pathname() {
+        return locPathname;
+      },
+      set pathname(val) {
+        locPathname = String(val);
+        locHref = `https://www.coursera.org${locPathname}${locSearch}${locHash}`;
+      },
+      get search() {
+        return locSearch;
+      },
+      set search(val) {
+        locSearch = String(val);
+        locHref = `https://www.coursera.org${locPathname}${locSearch}${locHash}`;
+      },
+      get hash() {
+        return locHash;
+      },
+      set hash(val) {
+        locHash = String(val);
+        locHref = `https://www.coursera.org${locPathname}${locSearch}${locHash}`;
+      }
     },
+    performance: {
+      getEntriesByType(type) {
+        return type === 'resource' ? perfEntries.slice() : [];
+      }
+    },
+    navigation: {
+      addEventListener(type, fn) {
+        if (!navListeners.has(type)) navListeners.set(type, []);
+        navListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = navListeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx !== -1) list.splice(idx, 1);
+      },
+      dispatchEvent(evt) {
+        const list = navListeners.get(evt && evt.type) || [];
+        for (const fn of list.slice()) fn(evt);
+      }
+    },
+    MutationObserver: MockMutationObserver,
+    scrollTo() {},
     Node: {
       DOCUMENT_POSITION_PRECEDING: 2,
       DOCUMENT_POSITION_FOLLOWING: 4
@@ -417,7 +534,28 @@ function createMockDomEnv() {
     CSS: { escape: (s) => String(s) },
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     chrome: {
+      storage: {
+        local: {
+          async get(keys) {
+            const keyList = Array.isArray(keys)
+              ? keys
+              : (keys && typeof keys === 'object' ? Object.keys(keys) : Object.keys(storageData));
+            const out = {};
+            for (const k of keyList) {
+              if (Object.prototype.hasOwnProperty.call(storageData, k)) {
+                out[k] = storageData[k];
+              }
+            }
+            return out;
+          },
+          async set(obj) {
+            Object.assign(storageData, obj);
+          }
+        }
+      },
       runtime: {
         onMessage: {
           addListener(fn) {
@@ -443,6 +581,12 @@ function createMockDomEnv() {
     document,
     window: windowObj,
     listeners,
+    storageData,
+    navListeners,
+    activeObservers,
+    setPerformanceEntries(entries) {
+      perfEntries = Array.isArray(entries) ? entries.slice() : [];
+    },
     setRuntimeHandler(fn) {
       runtimeHandler = fn;
     }
@@ -453,7 +597,7 @@ function createMockDomEnv() {
 // Test Suite
 // ============================================================================
 const tests = [
-  test('defaults.js preserves all 6 v3.2.0 keys + adds v4/v4.1 keys + validates API keys', () => {
+  test('defaults.js preserves all 9 v4.1.1 keys + adds 5 v4.2.0 keys + clampAutoAdvanceDelay + validates API keys', () => {
     const defaults = require(path.join(ROOT, 'defaults.js'));
     const expectedKeys = [
       'llmProvider',
@@ -464,9 +608,14 @@ const tests = [
       'geminiModel',
       'requestTimeoutMs',
       'maxCharsPerBatch',
-      'includeReasoning'
+      'includeReasoning',
+      'autoAdvanceEnabled',
+      'autoAdvanceDelayMs',
+      'automateVideosAudio',
+      'automateReadings',
+      'automateUngradedPlugins'
     ];
-    assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 9);
+    assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 14);
     for (const k of expectedKeys) {
       assert.ok(Object.prototype.hasOwnProperty.call(defaults.DEFAULT_SETTINGS, k), `Missing key: ${k}`);
     }
@@ -474,8 +623,18 @@ const tests = [
     assert.strictEqual(defaults.DEFAULT_SETTINGS.requestTimeoutMs, 30000);
     assert.strictEqual(defaults.DEFAULT_SETTINGS.maxCharsPerBatch, 14000);
     assert.strictEqual(defaults.DEFAULT_SETTINGS.includeReasoning, false);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.autoAdvanceEnabled, false);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.autoAdvanceDelayMs, 2000);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.automateVideosAudio, true);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.automateReadings, true);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.automateUngradedPlugins, true);
     assert.ok(Array.isArray(defaults.GROQ_MODELS) && defaults.GROQ_MODELS.length > 0);
     assert.ok(Array.isArray(defaults.GEMINI_MODELS) && defaults.GEMINI_MODELS.length > 0);
+
+    assert.strictEqual(defaults.clampAutoAdvanceDelay(500), 1000);
+    assert.strictEqual(defaults.clampAutoAdvanceDelay(2500), 2500);
+    assert.strictEqual(defaults.clampAutoAdvanceDelay(99999), 10000);
+    assert.strictEqual(defaults.clampAutoAdvanceDelay('bad'), 2000);
 
     assert.strictEqual(defaults.validateApiKey('gemini', 'AIzaSyTestKey123').valid, true);
     assert.strictEqual(defaults.validateApiKey('gemini', 'AQ.TestKey123').valid, true);
@@ -828,14 +987,34 @@ const tests = [
     assert.strictEqual(solved.answers[0].questionIndex, 0);
     assert.strictEqual(solved.answers[1].questionIndex, 1);
 
-    // 6. onInstalled preserves existing v3.2.0 keys
+    // 6. onInstalled preserves existing keys & explicit false booleans while seeding missing keys
     storageData.geminiApiKey = 'AIzaKeepMe';
+    storageData.automateReadings = false;
     delete storageData.requestTimeoutMs;
+    delete storageData.autoAdvanceDelayMs;
+    delete storageData.automateVideosAudio;
     await onInstalledCb();
     assert.strictEqual(storageData.geminiApiKey, 'AIzaKeepMe');
+    assert.strictEqual(storageData.automateReadings, false, 'Explicit false boolean must be preserved');
+    assert.strictEqual(storageData.includeReasoning, false);
     assert.strictEqual(storageData.requestTimeoutMs, 30000);
+    assert.strictEqual(storageData.autoAdvanceDelayMs, 2000);
+    assert.strictEqual(storageData.automateVideosAudio, true);
 
-    // 7. chrome.commands.onCommand solve-current-quiz validates HTTPS Coursera + 4-file fallback
+    // 7. manifest.json v4.2.0 contract + chrome.commands.onCommand 5-file fallback
+    const manifest = JSON.parse(readRepoFile('manifest.json'));
+    const expectedContentScripts = [
+      'content/dom_utils.js',
+      'content/extractors.js',
+      'content/injectors.js',
+      'content/course_automator.js',
+      'content.js'
+    ];
+    assert.strictEqual(manifest.version, '4.2.0');
+    assert.deepStrictEqual(manifest.content_scripts[0].js, expectedContentScripts);
+    assert.deepStrictEqual(manifest.permissions, ['activeTab', 'storage', 'scripting', 'tabs']);
+    assert.strictEqual(manifest.web_accessible_resources, undefined);
+
     assert.strictEqual(typeof onCommandCb, 'function');
     assert.strictEqual(bgContext.isCourseraUrl('https://www.coursera.org/learn/ml'), true);
     assert.strictEqual(bgContext.isCourseraUrl('http://www.coursera.org/learn/ml'), false);
@@ -867,7 +1046,7 @@ const tests = [
     assert.strictEqual(executedScripts[0].target.tabId, 77);
     assert.deepStrictEqual(
       Array.from(executedScripts[0].files),
-      ['content/dom_utils.js', 'content/extractors.js', 'content/injectors.js', 'content.js']
+      expectedContentScripts
     );
     assert.strictEqual(sentCmdMsgs.length, 2);
     assert.strictEqual(sentCmdMsgs[1].tabId, 77);
@@ -904,14 +1083,18 @@ const tests = [
     assert.strictEqual(reasoned.answers[0].reasoning, 'Because A is right.');
   }),
 
-  test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener', () => {
+  test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener and clearing Auto-Advance pill/observers without clobbering storage', async () => {
     const env = createMockDomEnv();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/reading-1';
+    // Force MutationObserver branch so we also verify observer disconnect on cleanup
+    env.window.navigation = null;
     vm.createContext(env.window);
 
     const files = [
       'content/dom_utils.js',
       'content/extractors.js',
       'content/injectors.js',
+      'content/course_automator.js',
       'content.js'
     ];
 
@@ -922,11 +1105,33 @@ const tests = [
     assert.strictEqual(env.listeners.length, 1);
     assert.strictEqual(typeof env.window.__cqsCleanup, 'function');
 
-    // Inject pass 2 (simulates extension reload + re-injection into open tab)
+    // Start Auto-Advance via IPC so #cqs-auto-pill, observer, and storage.autoAdvanceEnabled are active
+    const setRes = await new Promise((resolve) => {
+      env.listeners[0]({ type: 'SET_AUTO_ADVANCE', enabled: true }, null, resolve);
+    });
+    assert.strictEqual(setRes.ok, true);
+    assert.strictEqual(setRes.enabled, true);
+    assert.strictEqual(env.storageData.autoAdvanceEnabled, true);
+    assert.ok(env.document.getElementById('cqs-auto-pill'), 'Active Auto-Advance must render #cqs-auto-pill');
+    assert.strictEqual(env.activeObservers.size, 1, 'Active MutationObserver expected');
+
+    // Verify explicit __cqsCleanup() tears down pill, observer, and listener without clobbering storage
+    env.window.__cqsCleanup();
+    assert.strictEqual(env.listeners.length, 0);
+    assert.strictEqual(env.document.getElementById('cqs-auto-pill'), null, 'Cleanup must remove #cqs-auto-pill');
+    assert.strictEqual(env.activeObservers.size, 0, 'Cleanup must disconnect MutationObserver');
+    assert.strictEqual(env.storageData.autoAdvanceEnabled, true, 'Cleanup must NOT clobber autoAdvanceEnabled');
+
+    // Re-start and inject pass 2 (simulates extension reload + re-injection while active)
     for (const f of files) {
       vm.runInContext(readRepoFile(f), env.window, { filename: f });
     }
-    assert.strictEqual(env.listeners.length, 1, 'Re-injection must clean up previous listener');
+    assert.strictEqual(env.listeners.length, 1, 'Re-injection must leave exactly 1 listener');
+    assert.strictEqual(env.storageData.autoAdvanceEnabled, true, 'Re-injection must preserve autoAdvanceEnabled');
+
+    // Clean up timers before test ends
+    env.window.__cqsCleanup();
+    assert.strictEqual(env.document.getElementById('cqs-auto-pill'), null);
   }),
 
   test('E2E content extraction, applyAnswers, SOLVE_CURRENT_QUIZ, and INSERT_DRAFT across all 8 types', async () => {
@@ -935,7 +1140,13 @@ const tests = [
     const { document } = env;
     vm.createContext(env.window);
 
-    for (const f of ['content/dom_utils.js', 'content/extractors.js', 'content/injectors.js', 'content.js']) {
+    for (const f of [
+      'content/dom_utils.js',
+      'content/extractors.js',
+      'content/injectors.js',
+      'content/course_automator.js',
+      'content.js'
+    ]) {
       vm.runInContext(readRepoFile(f), env.window, { filename: f });
     }
 
@@ -1538,6 +1749,373 @@ const tests = [
     const rejectedRes = env.window.CQS.injectors.insertDraftContent({ elements: [stubbornCe] }, 'Should fail verification');
     assert.strictEqual(rejectedRes.ok, false);
     assert.ok(rejectedRes.error.includes('Ctrl+V'));
+  }),
+
+  test('Course Automator (content/course_automator.js) unit & E2E suite: all 8 item types, Shareable Link, Media/Reading completion, safety guards, Auto-Advance & IPC', async () => {
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+
+    const files = [
+      'content/dom_utils.js',
+      'content/extractors.js',
+      'content/injectors.js',
+      'content/course_automator.js',
+      'content.js'
+    ];
+    for (const f of files) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+
+    const automator = env.window.CQS.automator;
+    const listener = env.listeners[0];
+    assert.ok(automator, 'window.CQS.automator must be registered');
+
+    function sendIpc(msg) {
+      return new Promise((resolve) => {
+        let settled = false;
+        const isAsync = listener(msg, null, (res) => {
+          settled = true;
+          resolve(res);
+        });
+        if (!isAsync && !settled) {
+          resolve({ ok: false, error: 'Listener did not respond synchronously' });
+        }
+      });
+    }
+
+    function clearDom(preserveOverlay = false) {
+      for (const ch of document.body.childNodes.slice()) {
+        if (preserveOverlay && (ch.id === 'cqs-auto-pill' || ch.id === 'cqs-toast')) {
+          continue;
+        }
+        document.body.removeChild(ch);
+      }
+      env.setPerformanceEntries([]);
+    }
+
+    // ------------------------------------------------------------------
+    // A. detectCurrentCourseItem() across all 8 item types
+    // ------------------------------------------------------------------
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/lecture/v1/intro';
+    const videoEl = document.createElement('video');
+    document.body.appendChild(videoEl);
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'video');
+
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/item/audio-1';
+    const audioEl = document.createElement('audio');
+    document.body.appendChild(audioEl);
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'audio');
+
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r1/notes';
+    const readingBox = document.createElement('div');
+    readingBox.className = 'rc-ReadingItem';
+    document.body.appendChild(readingBox);
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'reading');
+
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/ungradedWidget/u1/practice';
+    const widgetBox = document.createElement('div');
+    widgetBox.setAttribute('data-testid', 'ungraded-widget');
+    document.body.appendChild(widgetBox);
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'ungraded_plugin');
+
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q1/midterm';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'quiz_or_assignment');
+
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/p1/project/submit';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'peer_assignment');
+
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/ungradedLab/l1/notebook';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'code_lab');
+
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/home/welcome';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'unsupported');
+
+    // ------------------------------------------------------------------
+    // B. getShareableLink() across all 3 strategies + error handling
+    // ------------------------------------------------------------------
+    // Off peer page -> error
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/lecture/v1/intro';
+    const offPeerRes = automator.getShareableLink();
+    assert.strictEqual(offPeerRes.ok, false);
+    assert.ok(offPeerRes.error.length > 0);
+
+    // Strategy A: URL /review/<id>
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/item42/capstone/review/SUB_URL_1';
+    const stratARes = automator.getShareableLink();
+    assert.strictEqual(stratARes.ok, true);
+    assert.strictEqual(stratARes.submissionId, 'SUB_URL_1');
+    assert.strictEqual(stratARes.url, 'https://www.coursera.org/learn/ml/peer/item42/capstone/review/SUB_URL_1');
+
+    // Strategy B1: DOM a[href*="/peer/"][href*="/review/"]
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/item42/capstone/submit';
+    const domLink = document.createElement('a');
+    domLink.setAttribute('href', '/learn/ml/peer/item42/capstone/review/SUB_LINK_2');
+    document.body.appendChild(domLink);
+    const stratB1Res = automator.getShareableLink();
+    assert.strictEqual(stratB1Res.ok, true);
+    assert.strictEqual(stratB1Res.submissionId, 'SUB_LINK_2');
+
+    // Strategy B2: DOM [data-submission-id]
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/item42/capstone/submit';
+    const subNode = document.createElement('div');
+    subNode.setAttribute('data-submission-id', 'user123~SUB_DOM_3');
+    document.body.appendChild(subNode);
+    const stratB2Res = automator.getShareableLink();
+    assert.strictEqual(stratB2Res.ok, true);
+    assert.strictEqual(stratB2Res.submissionId, 'SUB_DOM_3');
+
+    // Strategy C: performance.getEntriesByType('resource')
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/item42/capstone/submit';
+    env.setPerformanceEntries([
+      { name: 'https://www.coursera.org/api/onDemandPeerComments?peerSubmissionId=abc~SUB_789' }
+    ]);
+    const stratCRes = await sendIpc({ type: 'GET_SHAREABLE_LINK' });
+    assert.strictEqual(stratCRes.ok, true);
+    assert.strictEqual(stratCRes.submissionId, 'SUB_789');
+    assert.strictEqual(stratCRes.url, 'https://www.coursera.org/learn/ml/peer/item42/capstone/review/SUB_789');
+
+    // On peer page with no submission ID anywhere -> error
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/item42/capstone/submit';
+    const noIdRes = automator.getShareableLink();
+    assert.strictEqual(noIdRes.ok, false);
+    assert.ok(noIdRes.error.length > 0);
+
+    // ------------------------------------------------------------------
+    // C. completeMediaElement() for <video> and <audio>
+    // ------------------------------------------------------------------
+    clearDom();
+    const vid = document.createElement('video');
+    vid.readyState = 4;
+    vid.duration = 90;
+    vid.muted = false;
+    let observedMutedDuringPlay = null;
+    vid.play = async () => {
+      observedMutedDuringPlay = vid.muted;
+    };
+    const vidRes = await automator.completeMediaElement(vid);
+    assert.strictEqual(vidRes.ok, true);
+    assert.strictEqual(vidRes.itemType, 'video');
+    assert.strictEqual(vidRes.status, 'completed');
+    assert.strictEqual(observedMutedDuringPlay, true, 'Media must be muted before playback');
+    assert.strictEqual(vid.muted, false, 'Original muted=false must be restored');
+    assert.strictEqual(vid.currentTime, 90);
+    assert.ok(vid.events.includes('timeupdate'), 'Must dispatch timeupdate');
+    assert.ok(vid.events.includes('ended'), 'Must dispatch ended');
+
+    const aud = document.createElement('audio');
+    aud.readyState = 4;
+    aud.duration = 45;
+    aud.muted = true;
+    aud.play = async () => {
+      aud.dispatchEvent(new env.window.Event('ended', { bubbles: true }));
+    };
+    const audRes = await automator.completeMediaElement(aud);
+    assert.strictEqual(audRes.ok, true);
+    assert.strictEqual(audRes.itemType, 'audio');
+    assert.strictEqual(aud.muted, true, 'Original muted=true must be preserved');
+    assert.ok(aud.events.includes('timeupdate'));
+    assert.ok(aud.events.includes('ended'));
+
+    // ------------------------------------------------------------------
+    // D. completeReadingOrSupplement() + Safety Blocklist
+    // ------------------------------------------------------------------
+    // 1. Clicks mark-complete and completes embedded audio first
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r1/notes';
+    const embeddedAudio = document.createElement('audio');
+    embeddedAudio.readyState = 4;
+    embeddedAudio.duration = 20;
+    embeddedAudio.play = async () => {
+      embeddedAudio.dispatchEvent(new env.window.Event('ended', { bubbles: true }));
+    };
+    document.body.appendChild(embeddedAudio);
+    const markBtn = document.createElement('button');
+    markBtn.setAttribute('data-testid', 'mark-complete');
+    markBtn.textContent = 'Mark as completed';
+    document.body.appendChild(markBtn);
+
+    const readRes = await automator.completeReadingOrSupplement('reading');
+    assert.strictEqual(readRes.ok, true);
+    assert.strictEqual(readRes.status, 'completed');
+    assert.strictEqual(markBtn.clicked, 1);
+    assert.ok(embeddedAudio.events.includes('ended'), 'Embedded audio must be completed first');
+
+    // 2. Returns already_completed when badge exists
+    clearDom();
+    const doneBadge = document.createElement('span');
+    doneBadge.setAttribute('data-testid', 'completed-icon');
+    document.body.appendChild(doneBadge);
+    const extraMarkBtn = document.createElement('button');
+    extraMarkBtn.setAttribute('data-testid', 'mark-complete');
+    extraMarkBtn.textContent = 'Mark as completed';
+    document.body.appendChild(extraMarkBtn);
+    const alreadyRes = await automator.completeReadingOrSupplement('reading');
+    assert.strictEqual(alreadyRes.ok, true);
+    assert.strictEqual(alreadyRes.status, 'already_completed');
+    assert.strictEqual(extraMarkBtn.clicked || 0, 0);
+
+    // 3. Safety Blocklist: REFUSES to click Submit, Honor Code, Start/Resume Assignment, Try Again, Reattempt
+    clearDom();
+    const dangerousLabels = [
+      'Submit',
+      'Honor Code',
+      'Start Assignment',
+      'Resume Assignment',
+      'Try Again',
+      'Reattempt'
+    ];
+    const dangerousButtons = dangerousLabels.map((label) => {
+      const b = document.createElement('button');
+      b.setAttribute('data-testid', 'mark-complete');
+      b.textContent = label;
+      document.body.appendChild(b);
+      return b;
+    });
+    const safeGuardRes = await automator.completeReadingOrSupplement('reading');
+    assert.strictEqual(safeGuardRes.ok, true);
+    assert.strictEqual(safeGuardRes.status, 'scrolled');
+    for (const b of dangerousButtons) {
+      assert.strictEqual(b.clicked || 0, 0, `Safety guard must NEVER click "${b.textContent}"`);
+    }
+
+    // ------------------------------------------------------------------
+    // E. completeCurrentItem() pauses cleanly on Hard-Stop targets + IPC
+    // ------------------------------------------------------------------
+    for (const [url, expectedType] of [
+      ['https://www.coursera.org/learn/ml/exam/q1/midterm', 'quiz_or_assignment'],
+      ['https://www.coursera.org/learn/ml/peer/p1/project/submit', 'peer_assignment'],
+      ['https://www.coursera.org/learn/ml/ungradedLab/l1/notebook', 'code_lab'],
+      ['https://www.coursera.org/learn/ml/home/welcome', 'unsupported']
+    ]) {
+      clearDom();
+      env.window.location.href = url;
+      const pauseRes = await sendIpc({ type: 'COMPLETE_CURRENT_ITEM' });
+      assert.strictEqual(pauseRes.ok, false, `Expected pause for ${expectedType}`);
+      assert.strictEqual(pauseRes.itemType, expectedType);
+      assert.strictEqual(pauseRes.status, 'paused');
+      assert.ok(typeof pauseRes.message === 'string' && pauseRes.message.length > 0);
+      assert.ok(typeof pauseRes.error === 'string' && pauseRes.error.length > 0);
+    }
+
+    // ------------------------------------------------------------------
+    // F. Auto-Advance Runner, Stop Pill, Safety Stops & IPC
+    // ------------------------------------------------------------------
+    // 1. Reading -> Auto-Advance completes -> clicks Next -> navigates to Quiz -> pauses + persists false
+    clearDom();
+    Object.assign(env.storageData, {
+      autoAdvanceEnabled: false,
+      autoAdvanceDelayMs: 1000,
+      automateVideosAudio: true,
+      automateReadings: true,
+      automateUngradedPlugins: true
+    });
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r1/intro';
+    const rMarkBtn = document.createElement('button');
+    rMarkBtn.setAttribute('data-testid', 'mark-complete');
+    rMarkBtn.textContent = 'Mark as completed';
+    document.body.appendChild(rMarkBtn);
+
+    const nextBtn = document.createElement('button');
+    nextBtn.setAttribute('data-testid', 'next-item-button');
+    nextBtn.textContent = 'Next';
+    nextBtn.addEventListener('click', () => {
+      clearDom(true);
+      env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q2/final';
+      env.window.navigation.dispatchEvent(new env.window.Event('currententrychange'));
+    });
+    document.body.appendChild(nextBtn);
+
+    const startRes = await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    assert.strictEqual(startRes.ok, true);
+    assert.strictEqual(startRes.enabled, true);
+    assert.strictEqual(env.storageData.autoAdvanceEnabled, true);
+    assert.ok(document.getElementById('cqs-auto-pill'), 'Expected #cqs-auto-pill while running');
+
+    const midStatus = await sendIpc({ type: 'GET_AUTO_ADVANCE_STATUS' });
+    assert.strictEqual(midStatus.ok, true);
+    assert.strictEqual(midStatus.enabled, true);
+    assert.strictEqual(midStatus.currentItemType, 'reading');
+
+    // Wait for reading completion (400ms) + delay (1000ms) + SPA navigation & quiz pause (~500ms)
+    const waitUntil = async (pred, timeoutMs) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (pred()) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return pred();
+    };
+
+    const pausedAtQuiz = await waitUntil(
+      () => env.storageData.autoAdvanceEnabled === false && nextBtn.clicked === 1,
+      4000
+    );
+    assert.strictEqual(pausedAtQuiz, true, 'Auto-Advance must advance from reading and pause at quiz');
+    assert.strictEqual(rMarkBtn.clicked, 1);
+    assert.strictEqual(document.getElementById('cqs-auto-pill'), null, 'Pill must be removed on pause');
+    const afterQuizStatus = await sendIpc({ type: 'GET_AUTO_ADVANCE_STATUS' });
+    assert.strictEqual(afterQuizStatus.enabled, false);
+    assert.strictEqual(afterQuizStatus.currentItemType, 'quiz_or_assignment');
+
+    // 2. Auto-Advance stops when encountering disabled item type (automateReadings: false)
+    clearDom();
+    env.storageData.automateReadings = false;
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r2/disabled';
+    const disabledMark = document.createElement('button');
+    disabledMark.setAttribute('data-testid', 'mark-complete');
+    disabledMark.textContent = 'Mark as completed';
+    document.body.appendChild(disabledMark);
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    const pausedDisabled = await waitUntil(() => env.storageData.autoAdvanceEnabled === false, 2000);
+    assert.strictEqual(pausedDisabled, true, 'Auto-Advance must pause when item type is disabled');
+    assert.strictEqual(disabledMark.clicked || 0, 0);
+
+    // 3. Auto-Advance stops at End of Module when no Next button exists
+    clearDom();
+    env.storageData.automateReadings = true;
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r3/last-item';
+    const lastMark = document.createElement('button');
+    lastMark.setAttribute('data-testid', 'mark-complete');
+    lastMark.textContent = 'Mark as completed';
+    document.body.appendChild(lastMark);
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    const pausedEndOfModule = await waitUntil(
+      () => env.storageData.autoAdvanceEnabled === false && lastMark.clicked === 1,
+      3000
+    );
+    assert.strictEqual(pausedEndOfModule, true, 'Auto-Advance must stop at end of module when no Next button exists');
+
+    // 4. Clicking Stop button on #cqs-auto-pill stops Auto-Advance immediately
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r4/pill-stop';
+    const pillMark = document.createElement('button');
+    pillMark.setAttribute('data-testid', 'mark-complete');
+    pillMark.textContent = 'Mark as completed';
+    document.body.appendChild(pillMark);
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    const stopBtn = document.getElementById('cqs-auto-pill-stop');
+    assert.ok(stopBtn, 'Expected #cqs-auto-pill-stop inside #cqs-auto-pill');
+    stopBtn.click();
+    const stoppedByPill = await waitUntil(() => env.storageData.autoAdvanceEnabled === false, 1500);
+    assert.strictEqual(stoppedByPill, true, 'Clicking pill Stop button must persist autoAdvanceEnabled=false');
+    assert.strictEqual(document.getElementById('cqs-auto-pill'), null);
+
+    env.window.__cqsCleanup();
   })
 ];
 
