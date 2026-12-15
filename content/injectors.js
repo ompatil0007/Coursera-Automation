@@ -1,0 +1,635 @@
+(function () {
+  'use strict';
+
+  window.CQS = window.CQS || {};
+
+  function normalizeText(str) {
+    return typeof str === 'string' ? str.replace(/\s+/g, ' ').trim() : '';
+  }
+
+  function getWindowForElement(el) {
+    if (el && el.ownerDocument && el.ownerDocument.defaultView) {
+      return el.ownerDocument.defaultView;
+    }
+    return typeof window !== 'undefined' ? window : globalThis;
+  }
+
+  function createSafeEvent(win, name, bubbles) {
+    const EventCtor = (win && win.Event) || Event;
+    return new EventCtor(name, { bubbles: bubbles !== false });
+  }
+
+  function setNativeValue(el, value) {
+    if (!el) return false;
+    const win = getWindowForElement(el);
+    let proto = null;
+    if (el.tagName === 'TEXTAREA' && win.HTMLTextAreaElement) {
+      proto = win.HTMLTextAreaElement.prototype;
+    } else if (el.tagName === 'SELECT' && win.HTMLSelectElement) {
+      proto = win.HTMLSelectElement.prototype;
+    } else if (win.HTMLInputElement) {
+      proto = win.HTMLInputElement.prototype;
+    }
+
+    const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+    if (descriptor && typeof descriptor.set === 'function') {
+      descriptor.set.call(el, value);
+    } else {
+      el.value = value;
+    }
+
+    el.dispatchEvent(createSafeEvent(win, 'input', true));
+    el.dispatchEvent(createSafeEvent(win, 'change', true));
+    return true;
+  }
+
+  function selectInput(input, shouldCheck) {
+    if (!input) return false;
+    const win = getWindowForElement(input);
+    const targetState = Boolean(shouldCheck);
+    if (Boolean(input.checked) === targetState) return true;
+
+    if (typeof input.click === 'function') {
+      input.click();
+    }
+    if (Boolean(input.checked) !== targetState) {
+      input.checked = targetState;
+      input.dispatchEvent(createSafeEvent(win, 'input', true));
+      input.dispatchEvent(createSafeEvent(win, 'change', true));
+    }
+    return Boolean(input.checked) === targetState;
+  }
+
+  function buildSelectableOptions(selectEl) {
+    const rawOptions = Array.from(selectEl.options || []);
+    const selectable = [];
+    rawOptions.forEach((opt, domIdx) => {
+      const text = normalizeText(opt.textContent);
+      const value = opt.value !== undefined ? String(opt.value) : text;
+      if (opt.disabled && value === '' && /select|choose/i.test(text)) {
+        return;
+      }
+      selectable.push({ domIdx, opt, text, value });
+    });
+    return selectable;
+  }
+
+  function matchOptionRecord(records, optionIndex, optionText) {
+    const targetText = normalizeText(optionText).toLowerCase();
+
+    if (targetText) {
+      const exactText = records.find((r) => r.text.toLowerCase() === targetText);
+      if (exactText) return exactText;
+
+      const exactValue = records.find((r) => r.value.toLowerCase() === targetText);
+      if (exactValue) return exactValue;
+    }
+
+    if (typeof optionIndex === 'number' && Number.isInteger(optionIndex) && optionIndex >= 0 && optionIndex < records.length) {
+      return records[optionIndex];
+    }
+
+    if (targetText) {
+      const partial = records.find((r) => r.text.toLowerCase().includes(targetText));
+      if (partial) return partial;
+    }
+
+    return null;
+  }
+
+  function findAriaListbox(triggerEl) {
+    const doc = (triggerEl && triggerEl.ownerDocument) || document;
+    if (triggerEl.getAttribute && triggerEl.getAttribute('role') === 'listbox') {
+      return triggerEl;
+    }
+    const refId = triggerEl.getAttribute && (triggerEl.getAttribute('aria-controls') || triggerEl.getAttribute('aria-owns'));
+    if (refId) {
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(refId) : refId;
+      const byId = doc.querySelector(`#${escaped}`) || (doc.getElementById && doc.getElementById(refId));
+      if (byId) return byId;
+    }
+    return doc.querySelector('[role="listbox"]');
+  }
+
+  async function selectDropdown(el, optionIndex, optionText) {
+    if (!el) return { ok: false, fallbackToDraft: true };
+
+    if (el.tagName === 'SELECT') {
+      const selectable = buildSelectableOptions(el);
+      const match = matchOptionRecord(selectable, optionIndex, optionText);
+      if (!match) {
+        return { ok: false, fallbackToDraft: true };
+      }
+      el.selectedIndex = match.domIdx;
+      setNativeValue(el, match.opt.value);
+      return { ok: true };
+    }
+
+    // Custom ARIA dropdown ([role="combobox"], [aria-haspopup="listbox"], [role="listbox"])
+    let listbox = findAriaListbox(el);
+    let optionNodes = listbox
+      ? Array.from(listbox.querySelectorAll('[role="option"], li[role="menuitem"]'))
+      : [];
+
+    if (optionNodes.length === 0 && typeof el.click === 'function') {
+      el.click();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      listbox = findAriaListbox(el);
+      if (listbox) {
+        optionNodes = Array.from(listbox.querySelectorAll('[role="option"], li[role="menuitem"]'));
+      }
+      if (optionNodes.length === 0) {
+        const doc = el.ownerDocument || document;
+        optionNodes = Array.from(doc.querySelectorAll('[role="listbox"] [role="option"], [role="option"]'));
+      }
+    }
+
+    if (optionNodes.length === 0) {
+      return { ok: false, fallbackToDraft: true };
+    }
+
+    const records = optionNodes.map((node, idx) => ({
+      domIdx: idx,
+      node,
+      text: normalizeText(node.textContent),
+      value: normalizeText(node.getAttribute ? node.getAttribute('data-value') || '' : '')
+    }));
+
+    const match = matchOptionRecord(records, optionIndex, optionText);
+    if (!match || !match.node || typeof match.node.click !== 'function') {
+      return { ok: false, fallbackToDraft: true };
+    }
+
+    match.node.click();
+    return { ok: true };
+  }
+
+  function formatOrderedList(question, orderedIndices) {
+    const items = Array.isArray(question.items) ? question.items : [];
+    const seen = new Set();
+    const lines = [];
+
+    for (const idx of orderedIndices) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= items.length || seen.has(idx)) continue;
+      seen.add(idx);
+      const label = items[idx] && items[idx].text ? items[idx].text : `Item ${idx + 1}`;
+      lines.push(`${lines.length + 1}. ${label}`);
+    }
+
+    return lines.join('\n');
+  }
+
+  async function applyOrdering(question, orderedIndices) {
+    const items = Array.isArray(question.items) ? question.items : [];
+    const elements = Array.isArray(question.elements) ? question.elements : [];
+    const validOrder = Array.isArray(orderedIndices)
+      ? orderedIndices.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < items.length)
+      : [];
+    const formatted = formatOrderedList(question, validOrder);
+
+    if (validOrder.length === 0 || elements.length !== items.length) {
+      return { status: 'draft', content: formatted };
+    }
+
+    // 1. Deterministic <select> rank pickers (one <select> per item row)
+    const rowSelects = elements.map((row) =>
+      row && row.tagName === 'SELECT' ? row : (row && row.querySelector ? row.querySelector('select') : null)
+    );
+    if (rowSelects.every(Boolean)) {
+      let allApplied = true;
+      for (let rankPos = 0; rankPos < validOrder.length; rankPos++) {
+        const itemIdx = validOrder[rankPos];
+        const selectEl = rowSelects[itemIdx];
+        const rankStr = String(rankPos + 1);
+        const res = await selectDropdown(selectEl, rankPos, rankStr);
+        if (!res.ok) {
+          allApplied = false;
+          break;
+        }
+      }
+      if (allApplied) {
+        return { status: 'applied' };
+      }
+    }
+
+    // 2. Deterministic synchronous up/down buttons when items share a direct parent and do not use drag-only libs
+    const parent = elements[0] && elements[0].parentElement;
+    const isDraggable = elements.some(
+      (el) => el && el.getAttribute && (el.getAttribute('draggable') === 'true' || el.getAttribute('aria-roledescription') === 'sortable')
+    );
+
+    if (parent && !isDraggable && elements.every((el) => el && el.parentElement === parent)) {
+      const hasUpButtons = elements.every(
+        (el) => el.querySelector && el.querySelector('button[aria-label*="up" i]')
+      );
+      if (hasUpButtons) {
+        const desiredElements = validOrder.map((idx) => elements[idx]);
+        let movedSynchronously = true;
+        const maxSteps = elements.length * elements.length;
+        let steps = 0;
+
+        for (let targetPos = 0; targetPos < desiredElements.length; targetPos++) {
+          const targetEl = desiredElements[targetPos];
+          while (steps < maxSteps) {
+            const currentChildren = Array.from(parent.children).filter((ch) => elements.includes(ch));
+            const currentPos = currentChildren.indexOf(targetEl);
+            if (currentPos === -1) {
+              movedSynchronously = false;
+              break;
+            }
+            if (currentPos <= targetPos) break;
+            const upBtn = targetEl.querySelector('button[aria-label*="up" i]');
+            if (!upBtn || upBtn.disabled || typeof upBtn.click !== 'function') {
+              movedSynchronously = false;
+              break;
+            }
+            upBtn.click();
+            steps++;
+            const afterChildren = Array.from(parent.children).filter((ch) => elements.includes(ch));
+            if (afterChildren.indexOf(targetEl) >= currentPos) {
+              movedSynchronously = false;
+              break;
+            }
+          }
+          if (!movedSynchronously) break;
+        }
+
+        if (movedSynchronously) {
+          return { status: 'applied' };
+        }
+      }
+    }
+
+    return { status: 'draft', content: formatted };
+  }
+
+  function applyMath(question, answer) {
+    const fields = Array.isArray(question.fields) ? question.fields : [];
+    const elements = Array.isArray(question.elements) ? question.elements : [];
+    const hasCustomWidget =
+      elements.length === 0 ||
+      fields.some((f) => f && f.isCustomMathWidget) ||
+      elements.some((el) => el && el.classList && el.classList.contains('mq-editable-field'));
+
+    const fieldValues = Array.isArray(answer.fieldValues) ? answer.fieldValues : [];
+    const mathText = normalizeText(
+      answer.mathAnswer ||
+        (fieldValues[0] && fieldValues[0].value) ||
+        answer.draftText ||
+        ''
+    );
+
+    if (hasCustomWidget) {
+      return { status: 'draft', content: mathText };
+    }
+
+    let filled = 0;
+    if (fieldValues.length > 0) {
+      for (const fv of fieldValues) {
+        const el = elements[fv.fieldIndex];
+        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof fv.value === 'string' && fv.value.trim()) {
+          setNativeValue(el, fv.value.trim());
+          filled++;
+        }
+      }
+    } else if (mathText && elements[0] && (elements[0].tagName === 'INPUT' || elements[0].tagName === 'TEXTAREA')) {
+      setNativeValue(elements[0], mathText);
+      filled++;
+    }
+
+    if (filled > 0) {
+      return { status: 'applied' };
+    }
+
+    return { status: 'draft', content: mathText };
+  }
+
+  function canInsertDraft(question) {
+    if (!question || !Array.isArray(question.elements) || question.elements.length === 0) {
+      return false;
+    }
+    if (question.type === 'lab') return false;
+    const el = question.elements[0];
+    if (!el || el.isConnected === false) return false;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return true;
+    if (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')) return true;
+    if (el.classList && (el.classList.contains('ProseMirror') || el.classList.contains('ql-editor'))) return true;
+    return false;
+  }
+
+  function insertDraftContent(question, text) {
+    if (!question || !Array.isArray(question.elements) || question.elements.length === 0) {
+      return { ok: false, error: 'Target editor no longer found on page.' };
+    }
+
+    const el = question.elements[0];
+    if (!el || el.isConnected === false) {
+      return { ok: false, error: 'Target editor no longer found on page.' };
+    }
+
+    const isComplexEditor =
+      question.type === 'lab' ||
+      el.tagName === 'IFRAME' ||
+      (el.classList && (el.classList.contains('monaco-editor') || el.classList.contains('CodeMirror')));
+
+    if (isComplexEditor) {
+      return { ok: false, error: 'Editor requires manual paste. Use Copy instead.' };
+    }
+
+    const content = typeof text === 'string' ? text : String(text || '');
+
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      setNativeValue(el, content);
+      return { ok: true };
+    }
+
+    const isEditable =
+      el.isContentEditable ||
+      (el.getAttribute && el.getAttribute('contenteditable') === 'true') ||
+      (el.classList && (el.classList.contains('ProseMirror') || el.classList.contains('ql-editor')));
+
+    if (!isEditable) {
+      return { ok: false, error: 'Editor requires manual paste. Use Copy instead.' };
+    }
+
+    const doc = el.ownerDocument || document;
+    const win = getWindowForElement(el);
+
+    if (typeof el.focus === 'function') {
+      el.focus();
+    }
+
+    while (el.firstChild) {
+      el.removeChild(el.firstChild);
+    }
+
+    const lines = content.split(/\r?\n/);
+    for (const line of lines) {
+      const p = doc.createElement('p');
+      if (line.length > 0) {
+        p.appendChild(doc.createTextNode(line));
+      } else {
+        p.appendChild(doc.createElement('br'));
+      }
+      el.appendChild(p);
+    }
+
+    if (typeof win.getSelection === 'function' && typeof doc.createRange === 'function') {
+      try {
+        const selection = win.getSelection();
+        const range = doc.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      } catch {
+        // Ignore selection errors in restricted or synthetic DOM environments
+      }
+    }
+
+    const InputEventCtor = win.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : null);
+    if (InputEventCtor) {
+      el.dispatchEvent(new InputEventCtor('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: content }));
+    } else {
+      el.dispatchEvent(createSafeEvent(win, 'beforeinput', true));
+    }
+    el.dispatchEvent(createSafeEvent(win, 'input', true));
+    el.dispatchEvent(createSafeEvent(win, 'change', true));
+
+    return { ok: true };
+  }
+
+  function makePromptPreview(prompt) {
+    const clean = normalizeText(prompt || 'Question');
+    if (clean.length <= 140) return clean;
+    return `${clean.slice(0, 137)}...`;
+  }
+
+  function createDraftItem(q, type, content, canInsert, note) {
+    return {
+      questionIndex: q.questionIndex,
+      type,
+      title: normalizeText(q.prompt || 'Question'),
+      promptPreview: makePromptPreview(q.prompt),
+      content,
+      canInsert: Boolean(canInsert),
+      note: note || ''
+    };
+  }
+
+  async function applyAnswers(questions, answers) {
+    const qList = Array.isArray(questions) ? questions : [];
+    const aList = Array.isArray(answers) ? answers : [];
+
+    const questionByIndex = new Map();
+    qList.forEach((q, idx) => {
+      const qIdx = typeof q.questionIndex === 'number' ? q.questionIndex : idx;
+      questionByIndex.set(qIdx, { ...q, questionIndex: qIdx });
+    });
+
+    let applied = 0;
+    let skipped = 0;
+    const draftItems = [];
+    const handledIndices = new Set();
+
+    for (const ans of aList) {
+      if (!ans || typeof ans.questionIndex !== 'number') continue;
+      if (handledIndices.has(ans.questionIndex)) continue;
+
+      const q = questionByIndex.get(ans.questionIndex);
+      if (!q) continue;
+      handledIndices.add(ans.questionIndex);
+
+      if (q.type === 'single_choice') {
+        const idx = Array.isArray(ans.selectedIndices) && ans.selectedIndices.length > 0
+          ? ans.selectedIndices[0]
+          : null;
+        const target = typeof idx === 'number' && q.elements ? q.elements[idx] : null;
+        if (target && selectInput(target, true)) {
+          applied++;
+        } else {
+          skipped++;
+        }
+      } else if (q.type === 'multi_choice') {
+        const elements = Array.isArray(q.elements) ? q.elements : [];
+        if (Array.isArray(ans.selectedIndices) && elements.length > 0) {
+          const wanted = new Set(
+            ans.selectedIndices.filter((i) => Number.isInteger(i) && i >= 0 && i < elements.length)
+          );
+          elements.forEach((el, idx) => {
+            selectInput(el, wanted.has(idx));
+          });
+          if (wanted.size > 0) {
+            applied++;
+          } else {
+            skipped++;
+          }
+        } else {
+          skipped++;
+        }
+      } else if (q.type === 'short_answer' || q.type === 'text') {
+        const elements = Array.isArray(q.elements) ? q.elements : [];
+        let filledAny = 0;
+
+        if (Array.isArray(ans.fieldValues) && ans.fieldValues.length > 0) {
+          for (const fv of ans.fieldValues) {
+            if (!fv || typeof fv.fieldIndex !== 'number') continue;
+            const target = elements[fv.fieldIndex];
+            if (target && typeof fv.value === 'string' && fv.value.trim() !== '') {
+              setNativeValue(target, fv.value.trim());
+              filledAny++;
+            }
+          }
+        } else if (typeof ans.textAnswer === 'string' && ans.textAnswer.trim() !== '' && elements[0]) {
+          setNativeValue(elements[0], ans.textAnswer.trim());
+          filledAny++;
+        }
+
+        if (filledAny > 0) {
+          applied++;
+        } else {
+          skipped++;
+        }
+      } else if (q.type === 'dropdown') {
+        const elements = Array.isArray(q.elements) ? q.elements : [];
+        const selections = Array.isArray(ans.dropdownSelections) ? ans.dropdownSelections : [];
+        let filledCount = 0;
+        const fallbackLines = [];
+
+        for (const sel of selections) {
+          if (!sel || typeof sel.fieldIndex !== 'number') continue;
+          const targetEl = elements[sel.fieldIndex];
+          if (!targetEl) continue;
+
+          const res = await selectDropdown(targetEl, sel.optionIndex, sel.optionText);
+          if (res.ok) {
+            filledCount++;
+          } else if (res.fallbackToDraft) {
+            const label =
+              q.fields && q.fields[sel.fieldIndex] && q.fields[sel.fieldIndex].label
+                ? `${q.fields[sel.fieldIndex].label}: `
+                : '';
+            const textChoice = normalizeText(sel.optionText || '');
+            if (textChoice) {
+              fallbackLines.push(`${label}${textChoice}`);
+            }
+          }
+        }
+
+        if (filledCount > 0 && fallbackLines.length === 0) {
+          applied++;
+        } else if (fallbackLines.length > 0) {
+          draftItems.push(
+            createDraftItem(
+              q,
+              'dropdown',
+              fallbackLines.join('\n'),
+              false,
+              'Custom dropdown could not be selected automatically; choose manually.'
+            )
+          );
+        } else {
+          skipped++;
+        }
+      } else if (q.type === 'ordering') {
+        const ordered = Array.isArray(ans.orderedIndices) ? ans.orderedIndices : [];
+        if (ordered.length === 0) {
+          skipped++;
+        } else {
+          const res = await applyOrdering(q, ordered);
+          if (res.status === 'applied') {
+            applied++;
+          } else if (res.content) {
+            draftItems.push(
+              createDraftItem(
+                q,
+                'ordering',
+                res.content,
+                false,
+                'Arrange items in this exact order before submitting.'
+              )
+            );
+          } else {
+            skipped++;
+          }
+        }
+      } else if (q.type === 'math') {
+        const res = applyMath(q, ans);
+        if (res.status === 'applied') {
+          applied++;
+        } else if (res.status === 'draft' && res.content) {
+          draftItems.push(
+            createDraftItem(
+              q,
+              'math',
+              res.content,
+              false,
+              'Enter this math expression into the equation editor.'
+            )
+          );
+        } else {
+          skipped++;
+        }
+      } else if (q.type === 'essay' || q.type === 'discussion') {
+        const content = (ans.draftText || ans.textAnswer || '').trim();
+        if (!content) {
+          skipped++;
+        } else {
+          const canInsert = canInsertDraft(q);
+          draftItems.push(
+            createDraftItem(
+              q,
+              q.type,
+              content,
+              canInsert,
+              canInsert
+                ? 'Review draft and click Insert or Copy.'
+                : 'Review draft and paste manually into the editor.'
+            )
+          );
+        }
+      } else if (q.type === 'code_block' || q.type === 'lab') {
+        const content = (ans.codeText || ans.draftText || '').trimEnd();
+        if (!content.trim()) {
+          skipped++;
+        } else {
+          const canInsert = canInsertDraft(q);
+          draftItems.push(
+            createDraftItem(
+              q,
+              q.type,
+              content,
+              canInsert,
+              q.type === 'lab'
+                ? 'External lab requires manual copy/paste.'
+                : (canInsert
+                    ? 'Review code and click Insert or Copy.'
+                    : 'Complex code editor requires manual copy/paste.')
+            )
+          );
+        }
+      } else {
+        skipped++;
+      }
+    }
+
+    // Count any questions omitted from LLM response as skipped
+    for (const qIdx of questionByIndex.keys()) {
+      if (!handledIndices.has(qIdx)) {
+        skipped++;
+      }
+    }
+
+    return { applied, skipped, draftItems };
+  }
+
+  window.CQS.injectors = {
+    setNativeValue,
+    selectInput,
+    selectDropdown,
+    applyOrdering,
+    applyMath,
+    insertDraftContent,
+    applyAnswers
+  };
+})();

@@ -63,13 +63,15 @@
     );
 
     // Sort in document order so questionIndex is deterministic top-to-bottom
-    topLevel.sort((a, b) => {
-      if (a === b) return 0;
-      const pos = a.compareDocumentPosition(b);
-      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-      if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-      return 0;
-    });
+    if (typeof Node !== 'undefined') {
+      topLevel.sort((a, b) => {
+        if (a === b || typeof a.compareDocumentPosition !== 'function') return 0;
+        const pos = a.compareDocumentPosition(b);
+        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+        if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+        return 0;
+      });
+    }
 
     return topLevel;
   }
@@ -178,10 +180,13 @@
       listRoot.querySelectorAll('[aria-roledescription="sortable"], [draggable="true"], li')
     );
 
-    if (candidates.length === 0 && reorderButtons.length >= 2) {
+    if (candidates.length === 0 && (reorderButtons.length >= 2 || sortableZone)) {
+      const controlSource = reorderButtons.length >= 2
+        ? reorderButtons
+        : Array.from(listRoot.querySelectorAll('select'));
       const parents = [];
-      for (const btn of reorderButtons) {
-        const row = btn.closest('li, [role="listitem"], div');
+      for (const ctrl of controlSource) {
+        const row = ctrl.closest('li, [role="listitem"], div');
         if (row && !parents.includes(row)) parents.push(row);
       }
       candidates = parents;
@@ -191,7 +196,7 @@
 
     const items = candidates.map((itemEl, idx) => {
       const clone = itemEl.cloneNode(true);
-      clone.querySelectorAll('button').forEach((b) => b.remove());
+      clone.querySelectorAll('button, select').forEach((b) => b.remove());
       return {
         index: idx,
         text: dom.extractMathAwareText(clone)
@@ -208,12 +213,18 @@
     const labIframe = container.querySelector(
       'iframe[src*="labs.coursera.org"], iframe[src*="jupyter"]'
     );
+    const isCodeContainer =
+      (container.matches && container.matches('.rc-CodeBlock, [data-testid="code-block-container"]')) ||
+      Boolean(container.querySelector('.rc-CodeBlock, [data-testid="code-block-container"]'));
+    const codeTextarea = isCodeContainer ? container.querySelector('textarea') : null;
 
-    if (!monaco && !codeMirror && !labIframe) return null;
+    if (!monaco && !codeMirror && !labIframe && !codeTextarea) return null;
 
     const isLab = Boolean(labIframe);
     const codeEl = container.querySelector('pre code, pre, .CodeMirror-code, .view-lines');
-    const starterCode = codeEl ? (codeEl.innerText || codeEl.textContent || '').trim() : '';
+    const starterCode = codeEl
+      ? (codeEl.innerText || codeEl.textContent || '').trim()
+      : (codeTextarea ? (codeTextarea.value || '').trim() : '');
 
     let languageHint = '';
     const langNode = container.querySelector('[data-language], [class*="language-"]');
@@ -225,7 +236,7 @@
       }
     }
 
-    const elements = [monaco, codeMirror, labIframe].filter(Boolean);
+    const elements = [codeTextarea, monaco, codeMirror, labIframe].filter(Boolean);
     return {
       type: isLab ? 'lab' : 'code_block',
       prompt: extractPrompt(container, elements),
@@ -314,7 +325,18 @@
       };
     }
 
-    // 3. Dropdown (<select> or ARIA combobox/listbox)
+    // 3. Ordering / Ranking (checked before dropdown because ordering widgets may use rank <select>s)
+    const ordering = detectOrderingItems(container);
+    if (ordering) {
+      return {
+        type: 'ordering',
+        prompt: extractPrompt(container, ordering.elements),
+        items: ordering.items,
+        elements: ordering.elements
+      };
+    }
+
+    // 4. Dropdown (<select> or ARIA combobox/listbox)
     const selects = Array.from(container.querySelectorAll('select'));
     const ariaDropdowns = Array.from(
       container.querySelectorAll('[role="combobox"], [role="listbox"]')
@@ -334,17 +356,6 @@
         prompt: extractPrompt(container, dropdownEls),
         fields,
         elements: dropdownEls
-      };
-    }
-
-    // 4. Ordering / Ranking
-    const ordering = detectOrderingItems(container);
-    if (ordering) {
-      return {
-        type: 'ordering',
-        prompt: extractPrompt(container, ordering.elements),
-        items: ordering.items,
-        elements: ordering.elements
       };
     }
 
