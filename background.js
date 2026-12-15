@@ -222,9 +222,12 @@ async function callGeminiWithRetry(apiKey, model, payload, timeoutMs, options = 
   const maxAttempts = Number.isInteger(options.maxAttempts) && options.maxAttempts > 0
     ? options.maxAttempts
     : 3;
+  const testDelays = typeof globalThis !== 'undefined' && Array.isArray(globalThis.__CQS_TEST_RETRY_DELAYS_MS__)
+    ? globalThis.__CQS_TEST_RETRY_DELAYS_MS__
+    : null;
   const baseDelays = Array.isArray(options.retryDelaysMs) && options.retryDelaysMs.length > 0
     ? options.retryDelaysMs
-    : [1500, 3000, 6000];
+    : (testDelays && testDelays.length > 0 ? testDelays : [1500, 3000, 6000]);
   const sleepFn = typeof options.sleepFn === 'function'
     ? options.sleepFn
     : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -243,7 +246,7 @@ async function callGeminiWithRetry(apiKey, model, payload, timeoutMs, options = 
         : (baseDelays[baseDelays.length - 1] || 1500);
       const jitter = typeof options.retryJitterMs === 'number'
         ? options.retryJitterMs
-        : (Array.isArray(options.retryDelaysMs) ? 0 : Math.floor(Math.random() * 350));
+        : (Array.isArray(options.retryDelaysMs) || testDelays ? 0 : Math.floor(Math.random() * 350));
       await sleepFn(Math.max(0, baseDelay + jitter));
     }
   }

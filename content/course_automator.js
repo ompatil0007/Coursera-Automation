@@ -446,9 +446,9 @@
         visibleText = normalizeText(workspace.textContent);
       }
       const hasInteractive = Boolean(
-        workspace.querySelector('video, audio, button, input, textarea, [contenteditable="true"], iframe')
+        workspace.querySelector('video, audio, button, input, textarea, [contenteditable="true"], iframe, [data-testid="completed-icon"], [data-testid="item-completed-badge"], [data-testid="mark-complete-completed"]')
       );
-      if (visibleText.length < 20 && !hasInteractive) {
+      if (visibleText.length < 20 && !hasInteractive && !isItemCompleted()) {
         return true;
       }
     }
@@ -1690,12 +1690,25 @@
     }
 
     const statusNodes = Array.from(
-      document.querySelectorAll('main [role="status"], main [role="alert"], main h1, main h2, main p, [role="dialog"], [role="status"], [role="alert"]')
+      document.querySelectorAll('[role="status"], [role="alert"], [role="dialog"], [data-testid*="submitting" i], [data-testid*="grading" i]')
     );
     for (const el of statusNodes) {
       if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
+      if (typeof el.closest === 'function' && el.closest('[data-testid^="part-Submission_"], .rc-FormPartsQuestion')) continue;
       const txt = normalizeText(el.textContent);
       if (/\b(?:submitting|grading|evaluating|please\s+wait|processing|in\s+progress)\b/i.test(txt) && txt.length < 220) {
+        return true;
+      }
+    }
+
+    const headingStatusNodes = Array.from(
+      document.querySelectorAll('main h1, main h2, main p')
+    );
+    for (const el of headingStatusNodes) {
+      if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
+      if (typeof el.closest === 'function' && el.closest('[data-testid^="part-Submission_"], .rc-FormPartsQuestion')) continue;
+      const txt = normalizeText(el.textContent);
+      if (/^(?:submitting|grading|evaluating|please\s+wait|processing|submission\s+in\s+progress)(?:\s+(?:your\s+)?(?:quiz|assignment|submission|answer|work))?\.{0,3}$/i.test(txt)) {
         return true;
       }
     }

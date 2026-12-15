@@ -642,6 +642,27 @@ async function run() {
   );
   assert.strictEqual(badgeTextEl.textContent, 'Co-Pilot');
 
+  // Click #autopilotModeBadge -> toggles Co-Pilot <-> Full Autopilot, updates storage + sends UPDATE_AUTOPILOT_MODE
+  await popupElements.get('autopilotModeBadge').trigger('click');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(popupStorage.autopilotMode, 'full_autopilot');
+  assert.strictEqual(badgeTextEl.textContent, 'Full Autopilot');
+  assert.strictEqual(popupElements.get('autopilotModeBadge').classList.contains('is-autopilot'), true);
+  assert.ok(
+    sentRuntimeMessages.some((m) => m.type === 'UPDATE_AUTOPILOT_MODE' && m.tabId === 101 && m.mode === 'full_autopilot'),
+    'Clicking #autopilotModeBadge must send UPDATE_AUTOPILOT_MODE with full_autopilot'
+  );
+
+  await popupElements.get('autopilotModeBadge').trigger('click');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(popupStorage.autopilotMode, 'copilot');
+  assert.strictEqual(badgeTextEl.textContent, 'Co-Pilot');
+  assert.strictEqual(popupElements.get('autopilotModeBadge').classList.contains('is-autopilot'), false);
+  assert.ok(
+    sentRuntimeMessages.some((m) => m.type === 'UPDATE_AUTOPILOT_MODE' && m.tabId === 101 && m.mode === 'copilot'),
+    'Clicking #autopilotModeBadge again must toggle back to copilot'
+  );
+
   injectedFiles = null;
   copiedTexts = [];
   await popupElements.get('shareableLinkBtn').trigger('click');
@@ -884,6 +905,8 @@ async function run() {
     optionsElements.set(id, createFakeElement(id.includes('Model') || id.includes('Provider') || id === 'autopilotMode' ? 'select' : 'input'));
   }
   optionsElements.get('resetBtn').textContent = 'Reset to Defaults';
+  const pauseFieldWrap = createFakeElement('div');
+  optionsElements.get('pauseOnAssignments').parentElement = pauseFieldWrap;
   let optionsStorage = { ...defaults.DEFAULT_SETTINGS };
   let scheduledTimers = new Map();
   let nextTimerId = 1;
@@ -956,6 +979,8 @@ async function run() {
   assert.strictEqual(Boolean(optionsElements.get('automateReadings').checked), true);
   assert.strictEqual(Boolean(optionsElements.get('automateUngradedPlugins').checked), true);
   assert.strictEqual(Boolean(optionsElements.get('pauseOnAssignments').checked), false);
+  assert.strictEqual(optionsElements.get('pauseOnAssignments').disabled, false, '#pauseOnAssignments must be enabled in copilot mode');
+  assert.strictEqual(pauseFieldWrap.classList.contains('is-disabled'), false);
   assert.strictEqual(optionsElements.get('autopilotMode').value, 'copilot');
   assert.strictEqual(optionsElements.get('autoSubmitQuizzes').disabled, true, '#autoSubmitQuizzes must be disabled in copilot mode');
   assert.strictEqual(optionsElements.get('autoSubmitQuizzes').checked, false);
@@ -973,10 +998,24 @@ async function run() {
   assert.strictEqual(optionsElements.get('maxApiCallsPerRun').value, '60');
   assert.strictEqual(optionsElements.get('labPermissionStatus').textContent, 'Not Granted');
 
-  // Switching autopilotMode -> full_autopilot enables #autoSubmitQuizzes
+  // Switching autopilotMode -> full_autopilot enables #autoSubmitQuizzes and mutes/disables #pauseOnAssignments
   optionsElements.get('autopilotMode').value = 'full_autopilot';
   await optionsElements.get('autopilotMode').trigger('change');
   assert.strictEqual(optionsElements.get('autoSubmitQuizzes').disabled, false, '#autoSubmitQuizzes must be enabled in full_autopilot mode');
+  assert.strictEqual(optionsElements.get('pauseOnAssignments').disabled, true, '#pauseOnAssignments must be disabled in full_autopilot mode');
+  assert.strictEqual(
+    optionsElements.get('pauseOnAssignments').title,
+    'Ignored in Full Autopilot so quizzes, dialogues & labs run continuously'
+  );
+  assert.strictEqual(pauseFieldWrap.classList.contains('is-disabled'), true);
+
+  // Switching back to copilot re-enables #pauseOnAssignments cleanly
+  optionsElements.get('autopilotMode').value = 'copilot';
+  await optionsElements.get('autopilotMode').trigger('change');
+  assert.strictEqual(optionsElements.get('pauseOnAssignments').disabled, false, '#pauseOnAssignments must re-enable in copilot mode');
+  assert.strictEqual(optionsElements.get('pauseOnAssignments').title, '');
+  assert.strictEqual(pauseFieldWrap.classList.contains('is-disabled'), false);
+  assert.strictEqual(optionsElements.get('autoSubmitQuizzes').disabled, true);
 
   // Request optional lab host permission
   await optionsElements.get('requestLabPermissionBtn').trigger('click');
@@ -1095,6 +1134,9 @@ async function run() {
   assert.strictEqual(optionsElements.get('automateReadings').checked, true);
   assert.strictEqual(optionsElements.get('automateUngradedPlugins').checked, true);
   assert.strictEqual(optionsElements.get('pauseOnAssignments').checked, false);
+  assert.strictEqual(optionsElements.get('pauseOnAssignments').disabled, false, 'Reset must re-enable #pauseOnAssignments');
+  assert.strictEqual(optionsElements.get('pauseOnAssignments').title, '');
+  assert.strictEqual(pauseFieldWrap.classList.contains('is-disabled'), false);
   assert.strictEqual(optionsElements.get('autopilotMode').value, 'copilot');
   assert.strictEqual(optionsElements.get('autoSubmitQuizzes').disabled, true, 'Reset must re-disable #autoSubmitQuizzes');
   assert.strictEqual(optionsElements.get('autoSubmitQuizzes').checked, false);

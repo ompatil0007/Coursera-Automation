@@ -1240,6 +1240,7 @@ const tests = [
       }
     };
     bgContext.globalThis = bgContext;
+    bgContext.__CQS_TEST_RETRY_DELAYS_MS__ = [1, 1];
     vm.createContext(bgContext);
     vm.runInContext(readRepoFile('background.js'), bgContext, { filename: 'background.js' });
 
@@ -1300,7 +1301,8 @@ const tests = [
       'prompt',
       500
     );
-    assert.strictEqual(calledUrls.length, 2, 'HTTP 429 should fail over to backup key');
+    assert.strictEqual(calledUrls.filter((u) => u.includes('AIzaPrimaryKey123')).length, 3, 'Primary key should retry 3 times on HTTP 429');
+    assert.strictEqual(calledUrls.filter((u) => u.includes('AIzaBackupKey456')).length, 1, 'HTTP 429 should fail over to backup key');
     assert.deepStrictEqual(Array.from(failoverRes.answers[0].selectedIndices), [1]);
 
     // 4. fetchWithTimeout aborts hung request
@@ -1486,8 +1488,30 @@ const tests = [
       2,
       { minConfidenceToSubmit: 0.85 }
     );
-    assert.strictEqual(gateMissing.pass, false);
-    assert.ok(gateMissing.reason.includes('omitted confidence'));
+    assert.strictEqual(gateMissing.pass, true, 'Omitted optional confidence on 100%-answered quiz must pass');
+    assert.strictEqual(gateMissing.answeredCount, 2);
+
+    const gateAllOmitted = fsm.evaluateConfidenceGate(
+      [
+        { questionIndex: 0, selectedIndices: [0] },
+        { questionIndex: 1, selectedIndices: [1] }
+      ],
+      2,
+      { minConfidenceToSubmit: 0.85 }
+    );
+    assert.strictEqual(gateAllOmitted.pass, true);
+    assert.strictEqual(gateAllOmitted.answeredCount, 2);
+
+    const gateOneLow = fsm.evaluateConfidenceGate(
+      [
+        { questionIndex: 0, selectedIndices: [0], confidence: 0.99 },
+        { questionIndex: 1, selectedIndices: [1], confidence: 0.7 }
+      ],
+      2,
+      { minConfidenceToSubmit: 0.85 }
+    );
+    assert.strictEqual(gateOneLow.pass, false, 'Any explicit confidence below threshold must still fail strictly');
+    assert.ok(gateOneLow.reason.includes('below threshold'));
 
     const gateSkipped = fsm.evaluateConfidenceGate(
       [
@@ -1760,7 +1784,8 @@ const tests = [
       userPrompt: 'Return structured JSON.',
       expectJson: true
     });
-    assert.strictEqual(agentFailoverUrls.length, 2, 'GENERATE_AGENT_COMPLETION must fail over on HTTP 429');
+    assert.strictEqual(agentFailoverUrls.filter((u) => u.includes('AIzaPrimaryKey123')).length, 3, 'Primary key should retry 3 times on HTTP 429');
+    assert.strictEqual(agentFailoverUrls.filter((u) => u.includes('AIzaBackupKey456')).length, 1, 'GENERATE_AGENT_COMPLETION must fail over to backup key on HTTP 429');
     assert.strictEqual(capturedAgentBody.generationConfig.responseMimeType, 'application/json');
     assert.strictEqual(agentJsonRes.ok, true);
     assert.deepStrictEqual(JSON.parse(JSON.stringify(agentJsonRes.parsed)), { status: 'ready', score: 5 });
@@ -3306,10 +3331,10 @@ const tests = [
     assert.strictEqual(midStatus.enabled, true);
     assert.strictEqual(midStatus.currentItemType, 'reading');
 
-    // Wait for reading completion (400ms) + delay (1000ms) + SPA navigation & quiz pause (~500ms)
+    // Wait for reading completion + confirmation poll (up to 4500ms) + delay (1000ms) + SPA navigation & quiz pause
     const pausedAtQuiz = await waitUntil(
       () => env.storageData.autoAdvanceEnabled === false && nextBtn.clicked === 1,
-      4000
+      8000
     );
     assert.strictEqual(pausedAtQuiz, true, 'Auto-Advance must advance from reading and pause at quiz');
     assert.strictEqual(rMarkBtn.clicked, 1);
@@ -3342,7 +3367,7 @@ const tests = [
     await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
     const pausedEndOfModule = await waitUntil(
       () => env.storageData.autoAdvanceEnabled === false && lastMark.clicked === 1,
-      3000
+      7500
     );
     assert.strictEqual(pausedEndOfModule, true, 'Auto-Advance must stop at end of module when no Next button exists');
 
@@ -3664,7 +3689,7 @@ const tests = [
       () =>
         env.storageData.autoAdvanceEnabled === false &&
         Boolean(skipFinalMarkBtn && skipFinalMarkBtn.clicked === 1),
-      10000
+      15000
     );
     assert.strictEqual(
       skippedAndCompleted,
@@ -3757,7 +3782,7 @@ const tests = [
     await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
     const ltiSkippedCleanly = await waitUntil(
       () => env.storageData.autoAdvanceEnabled === false && Boolean(ltiFollowupMark && ltiFollowupMark.clicked === 1),
-      5000
+      8500
     );
     assert.strictEqual(ltiSkippedCleanly, true, 'Auto-Advance must skip /gradedLti/ when automateLabsAndLti:false');
     assert.strictEqual(ltiNextBtn.clicked, 1);
@@ -3920,6 +3945,9 @@ const tests = [
       }
       env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q-full-pass/quiz/attempt';
       fullPassControls = buildQuizAttemptDom(fullPassMain);
+      fullPassControls.submitBtn.addEventListener('click', () => {
+        env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q-full-pass/quiz/submitted';
+      });
     });
     fullPassMain.appendChild(fullStartBtn);
     document.body.appendChild(fullPassMain);
@@ -5660,7 +5688,7 @@ const tests = [
     await automator.startAutoAdvance();
     const skippedCleanly = await waitUntil(
       () => skippedToReading && readingMarkedDone && !automator.getAutoAdvanceStatus().enabled,
-      7000
+      9000
     );
     assert.strictEqual(skippedCleanly, true, 'Auto-Advance must skip external code_lab cleanly when disabled/Co-Pilot');
     assert.strictEqual(solverDispatches.length, 0);
@@ -6385,6 +6413,657 @@ const tests = [
     assert.strictEqual(directCuLabRes.itemType, 'code_lab');
     assert.strictEqual(directCuLabRes.status, 'paused');
     assert.strictEqual(directCuLabRes.pauseImmediately, true);
+
+    automator.cleanup();
+  }),
+
+  test('Section N: Full Autopilot End-to-End Stabilization Regressions (Fixes 1-7)', async () => {
+    const defaults = require(path.join(ROOT, 'defaults.js'));
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+    for (const f of CONTENT_SCRIPT_FILES) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+    const { extractors, injectors, dialogueAgent, automator } = env.window.CQS;
+
+    function resetDom() {
+      for (const ch of document.body.childNodes.slice()) {
+        if (ch.id === 'cqs-auto-pill' || ch.id === 'cqs-toast-root') continue;
+        document.body.removeChild(ch);
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // N1. Fix 1: pauseOnAssignments ignored in full_autopilot for enabled items, active in copilot
+    // ------------------------------------------------------------------
+    resetDom();
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      pauseOnAssignments: true,
+      autoSubmitQuizzes: true,
+      automateCoachDialogues: true,
+      automateDiscussions: true,
+      automateLabsAndLti: true,
+      minQuizDwellSec: 0,
+      minConfidenceToSubmit: 0.85,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000
+    });
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/coach/FXzNg/evaluate-tasks-for-agentic-automation';
+    const n1Main = document.createElement('main');
+    const n1H1 = document.createElement('h1');
+    n1H1.textContent = 'Coach Dialogue: Evaluate Tasks';
+    n1Main.appendChild(n1H1);
+    const n1Ta = document.createElement('textarea');
+    n1Main.appendChild(n1Ta);
+    const n1Send = document.createElement('button');
+    n1Send.textContent = 'Send';
+    n1Send.addEventListener('click', () => {
+      const doneBanner = document.createElement('div');
+      doneBanner.setAttribute('role', 'status');
+      doneBanner.textContent = 'All milestones completed';
+      n1Main.appendChild(doneBanner);
+      const finBtn = document.createElement('button');
+      finBtn.textContent = 'Complete Dialogue';
+      n1Main.appendChild(finBtn);
+      for (const obs of Array.from(env.activeObservers)) obs.cb([]);
+    });
+    n1Main.appendChild(n1Send);
+    let n1AdvancedToNext = false;
+    const n1Next = document.createElement('button');
+    n1Next.setAttribute('data-testid', 'next-item-button');
+    n1Next.textContent = 'Next';
+    n1Next.addEventListener('click', () => {
+      n1AdvancedToNext = true;
+      resetDom();
+      env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/done';
+      const dMain = document.createElement('main');
+      const dH1 = document.createElement('h1');
+      dH1.textContent = 'Done';
+      const dBadge = document.createElement('span');
+      dBadge.setAttribute('data-testid', 'item-completed-badge');
+      dBadge.textContent = 'Completed';
+      dMain.appendChild(dH1);
+      dMain.appendChild(dBadge);
+      document.body.appendChild(dMain);
+    });
+    n1Main.appendChild(n1Next);
+    document.body.appendChild(n1Main);
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, text: 'Thoughtful coach response on agentic evaluation.' };
+      }
+      if (msg.type === 'FSM_STEP_REPORT') {
+        return { ok: true, nextAction: 'ADVANCE_NEXT', session: {} };
+      }
+      return { ok: true, session: null };
+    });
+
+    await automator.startAutoAdvance();
+    const n1Done = await waitUntil(() => n1AdvancedToNext && !automator.getAutoAdvanceStatus().enabled, 10000);
+    assert.strictEqual(n1Done, true, 'Full Autopilot with pauseOnAssignments:true must NOT pause on enabled coach_dialogue');
+    assert.strictEqual(n1Send.clicked, 1);
+
+    // Co-Pilot mode with pauseOnAssignments:true MUST still pause on quiz_or_assignment
+    resetDom();
+    Object.assign(env.storageData, { autopilotMode: 'copilot', pauseOnAssignments: true });
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/exam/q1/test';
+    const n1CopilotMain = document.createElement('main');
+    const n1CopilotPart = document.createElement('div');
+    n1CopilotPart.setAttribute('data-testid', 'part-Submission_0');
+    const n1CopilotRadio = document.createElement('input');
+    n1CopilotRadio.type = 'radio';
+    n1CopilotPart.appendChild(n1CopilotRadio);
+    n1CopilotMain.appendChild(n1CopilotPart);
+    const n1CopilotNext = document.createElement('button');
+    n1CopilotNext.setAttribute('data-testid', 'next-item-button');
+    n1CopilotNext.textContent = 'Next';
+    n1CopilotMain.appendChild(n1CopilotNext);
+    document.body.appendChild(n1CopilotMain);
+    await automator.startAutoAdvance();
+    const n1CopilotPaused = await waitUntil(() => !automator.getAutoAdvanceStatus().enabled, 3000);
+    assert.strictEqual(n1CopilotPaused, true, 'Co-Pilot must pause when pauseOnAssignments:true');
+    assert.strictEqual(n1CopilotNext.clicked || 0, 0);
+
+    // ------------------------------------------------------------------
+    // N2. Fix 2: Loading-spinner gate, single-flight lock & sidebar Next fallback (with collapsed module expand)
+    // ------------------------------------------------------------------
+    resetDom();
+    const loadingMain = document.createElement('main');
+    const loadingText = document.createElement('div');
+    loadingText.textContent = 'Loading...';
+    loadingMain.appendChild(loadingText);
+    document.body.appendChild(loadingMain);
+    assert.strictEqual(automator.isPageCurrentlyLoading(), true, 'Must detect Loading... text');
+
+    loadingText.textContent = 'Some heading';
+    const spinnerEl = document.createElement('div');
+    spinnerEl.setAttribute('role', 'progressbar');
+    loadingMain.appendChild(spinnerEl);
+    assert.strictEqual(automator.isPageCurrentlyLoading(), true, 'Must detect visible progressbar');
+
+    resetDom();
+    const blankMain = document.createElement('main');
+    const tinyTxt = document.createElement('span');
+    tinyTxt.textContent = 'Hi';
+    blankMain.appendChild(tinyTxt);
+    document.body.appendChild(blankMain);
+    assert.strictEqual(automator.isPageCurrentlyLoading(), true, 'Must detect blank <main> with <20 chars and 0 interactive widgets');
+
+    // waitForPageNotLoading waits until spinner disappears and reading mounts, and single-flight lock prevents duplicate runs
+    resetDom();
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateReadings: true,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000
+    });
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/read-load/item';
+    const gateMain = document.createElement('main');
+    const gateSpin = document.createElement('div');
+    gateSpin.className = 'rc-Loading';
+    gateMain.appendChild(gateSpin);
+    document.body.appendChild(gateMain);
+
+    let gateMarkClicks = 0;
+    setTimeout(() => {
+      gateMain.removeChild(gateSpin);
+      const rBox = document.createElement('div');
+      rBox.className = 'rc-ReadingItem';
+      const rBtn = document.createElement('button');
+      rBtn.setAttribute('data-testid', 'mark-complete');
+      rBtn.textContent = 'Mark as completed';
+      rBtn.addEventListener('click', () => {
+        gateMarkClicks++;
+        rBtn.textContent = 'Completed';
+        rBtn.disabled = true;
+      });
+      rBox.appendChild(rBtn);
+      gateMain.appendChild(rBox);
+    }, 120);
+
+    await automator.startAutoAdvance();
+    // Overlapping manual step triggers while inFlightStep is busy must not double-click
+    void automator.runAutoAdvanceStep();
+    void automator.runAutoAdvanceStep();
+    const gateDone = await waitUntil(() => gateMarkClicks === 1 && !automator.getAutoAdvanceStatus().enabled, 5000);
+    assert.strictEqual(gateDone, true, 'waitForPageNotLoading + single-flight lock must run item once after loading finishes');
+    assert.strictEqual(gateMarkClicks, 1);
+
+    // Sidebar fallback + collapsed module accordion expansion when no Next button exists
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/m1-last/item-2';
+    const sbNav = document.createElement('aside');
+    const m1Link = document.createElement('a');
+    m1Link.setAttribute('href', '/learn/agentic/supplement/m1-last/item-2');
+    m1Link.setAttribute('aria-current', 'page');
+    m1Link.textContent = 'Module 1 Last Item';
+    sbNav.appendChild(m1Link);
+
+    let m2FirstLink = null;
+    let m2LinkClicked = false;
+    const m2Toggle = document.createElement('button');
+    m2Toggle.setAttribute('aria-expanded', 'false');
+    m2Toggle.textContent = 'Module 2';
+    m2Toggle.addEventListener('click', () => {
+      m2Toggle.setAttribute('aria-expanded', 'true');
+      m2FirstLink = document.createElement('a');
+      m2FirstLink.setAttribute('href', '/learn/agentic/lecture/m2-first/item-3');
+      m2FirstLink.textContent = 'Module 2 First Item';
+      m2FirstLink.addEventListener('click', () => {
+        m2LinkClicked = true;
+      });
+      sbNav.appendChild(m2FirstLink);
+    });
+    sbNav.appendChild(m2Toggle);
+    document.body.appendChild(sbNav);
+
+    const sbMain = document.createElement('main');
+    const sbDone = document.createElement('span');
+    sbDone.setAttribute('data-testid', 'item-completed-badge');
+    sbDone.textContent = 'Completed';
+    sbMain.appendChild(sbDone);
+    document.body.appendChild(sbMain);
+
+    const sbNavRes = await automator.findAndClickNextItem();
+    assert.strictEqual(sbNavRes.ok, true);
+    assert.strictEqual(sbNavRes.method, 'sidebar_module_expand');
+    assert.strictEqual(m2Toggle.clicked, 1, 'Collapsed module accordion must be expanded');
+    assert.strictEqual(m2LinkClicked, true, 'First item in expanded Module 2 must be clicked');
+
+    // ------------------------------------------------------------------
+    // N3. Fix 3: Sidebar green checkmark detection + reading confirmation + fresh media src
+    // ------------------------------------------------------------------
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/exam/already-done/quiz';
+    const tickNav = document.createElement('aside');
+    const tickRow = document.createElement('li');
+    const tickLink = document.createElement('a');
+    tickLink.setAttribute('href', '/learn/agentic/exam/already-done/quiz');
+    tickLink.setAttribute('aria-current', 'page');
+    tickLink.textContent = 'Quiz 1';
+    const tickBadge = document.createElement('span');
+    tickBadge.setAttribute('aria-label', 'Completed');
+    tickRow.appendChild(tickLink);
+    tickRow.appendChild(tickBadge);
+    tickNav.appendChild(tickRow);
+    document.body.appendChild(tickNav);
+    const tickMain = document.createElement('main');
+    const tickStart = document.createElement('button');
+    tickStart.setAttribute('data-testid', 'start-assignment-button');
+    tickStart.textContent = 'Start assignment';
+    tickMain.appendChild(tickStart);
+    document.body.appendChild(tickMain);
+
+    assert.strictEqual(automator.isCurrentSidebarItemCompleted(), true);
+    Object.assign(env.storageData, { autopilotMode: 'full_autopilot' });
+    const skippedAlreadyPassedQuiz = await automator.completeCurrentItem();
+    assert.strictEqual(skippedAlreadyPassedQuiz.ok, true);
+    assert.strictEqual(skippedAlreadyPassedQuiz.status, 'already_completed');
+    assert.strictEqual(tickStart.clicked || 0, 0, 'Already-completed quiz landing must NOT be re-entered');
+
+    // Reading confirmation exits early when button flips to Completed
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/read-confirm/item';
+    const rcMain = document.createElement('main');
+    const rcBtn = document.createElement('button');
+    rcBtn.setAttribute('data-testid', 'mark-complete');
+    rcBtn.textContent = 'Mark as completed';
+    rcBtn.addEventListener('click', () => {
+      setTimeout(() => {
+        rcBtn.textContent = 'Completed';
+        rcBtn.disabled = true;
+      }, 60);
+    });
+    rcMain.appendChild(rcBtn);
+    document.body.appendChild(rcMain);
+    const rcStart = Date.now();
+    const rcRes = await automator.completeReadingOrSupplement('reading', { confirmTimeoutMs: 4500 });
+    assert.strictEqual(rcRes.ok, true);
+    assert.strictEqual(rcRes.status, 'completed');
+    assert.ok(Date.now() - rcStart < 1500, 'Reading confirmation must exit early once button flips to Completed');
+
+    // Video tracks lastCompletedMediaSrc & waits for changed src
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/lecture/v1/vid';
+    const v1 = document.createElement('video');
+    v1.readyState = 4;
+    v1.duration = 10;
+    v1.src = 'https://cdn.example.com/v1.mp4';
+    v1.muted = false;
+    v1.playbackRate = 1;
+    v1.play = async () => {
+      v1.dispatchEvent(new env.window.Event('ended', { bubbles: true }));
+    };
+    const v1Res = await automator.completeMediaElement(v1, 'video', { postSyncTimeoutMs: 0 });
+    assert.strictEqual(v1Res.ok, true);
+    assert.strictEqual(v1.playbackRate, 1);
+    assert.strictEqual(v1.muted, false);
+
+    // ------------------------------------------------------------------
+    // N4. Fix 4: /coach/ URL classification + Start Dialogue + Finish button
+    // ------------------------------------------------------------------
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/coach/FXzNg/evaluate-tasks-for-agentic-automation';
+    const coachMain = document.createElement('main');
+    const coachTitle = document.createElement('h1');
+    coachTitle.textContent = 'Evaluate Tasks for Agentic Automation';
+    coachMain.appendChild(coachTitle);
+    const startDlgBtn = document.createElement('button');
+    startDlgBtn.textContent = 'Start Dialogue';
+    let coachSendBtn = null;
+    startDlgBtn.addEventListener('click', () => {
+      coachMain.removeChild(startDlgBtn);
+      const chatTa = document.createElement('textarea');
+      coachSendBtn = document.createElement('button');
+      coachSendBtn.textContent = 'Send';
+      coachSendBtn.addEventListener('click', () => {
+        const doneStatus = document.createElement('div');
+        doneStatus.setAttribute('role', 'status');
+        doneStatus.textContent = 'All scenarios complete';
+        coachMain.appendChild(doneStatus);
+        const finishDlgBtn = document.createElement('button');
+        finishDlgBtn.textContent = 'Finish';
+        coachMain.appendChild(finishDlgBtn);
+        for (const obs of Array.from(env.activeObservers)) obs.cb([]);
+      });
+      coachMain.appendChild(chatTa);
+      coachMain.appendChild(coachSendBtn);
+    });
+    coachMain.appendChild(startDlgBtn);
+    document.body.appendChild(coachMain);
+
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'coach_dialogue');
+    assert.strictEqual(dialogueAgent.isCoachDialoguePage(), true);
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, text: 'I will evaluate the workflow tasks systematically.' };
+      }
+      return { ok: true };
+    });
+    const coachRunRes = await dialogueAgent.runCoachDialogue({ autoSend: true, paceDelayMs: 0, maxTurns: 3, replyTimeoutMs: 500 });
+    assert.strictEqual(coachRunRes.ok, true);
+    assert.strictEqual(coachRunRes.status, 'completed');
+    assert.strictEqual(startDlgBtn.clicked, 1, 'Start Dialogue button must be clicked before chat loop');
+    assert.strictEqual(coachSendBtn && coachSendBtn.clicked, 1);
+
+    // ------------------------------------------------------------------
+    // N5. Fix 5: /assignment-submission/ Start assignment, [Assignment Context], autoInsertDrafts, Confirm Modal & Grading Wait
+    // ------------------------------------------------------------------
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/assignment-submission/handson-1/activity';
+    const outsideStartBtn = document.createElement('button');
+    outsideStartBtn.textContent = 'Start assignment';
+    document.body.appendChild(outsideStartBtn);
+    const landingPhase = automator.detectQuizPhase();
+    assert.strictEqual(landingPhase.phase, 'landing');
+    assert.strictEqual(landingPhase.entryBtn, outsideStartBtn);
+
+    // Scenario context + autoInsertDrafts on rich-text essay + confirm modal + grading wait + transient retry
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/assignment-submission/handson-1/activity/attempt';
+    const hoMain = document.createElement('main');
+    const overviewSec = document.createElement('section');
+    const ovH2 = document.createElement('h2');
+    ovH2.textContent = 'Scenario';
+    const ovP = document.createElement('p');
+    ovP.textContent = 'You are an automation architect reviewing invoice processing tasks for Acme Corp.';
+    overviewSec.appendChild(ovH2);
+    overviewSec.appendChild(ovP);
+    hoMain.appendChild(overviewSec);
+
+    const essayPart = document.createElement('div');
+    essayPart.setAttribute('data-testid', 'part-Submission_RichTextQuestion_0');
+    const essayPrompt = document.createElement('p');
+    essayPrompt.textContent = 'Recommend which tasks to automate and explain why.';
+    const richEditor = document.createElement('div');
+    richEditor.setAttribute('contenteditable', 'true');
+    richEditor.className = 'ProseMirror';
+    essayPart.appendChild(essayPrompt);
+    essayPart.appendChild(richEditor);
+    hoMain.appendChild(essayPart);
+    document.body.appendChild(hoMain);
+
+    const extractedHo = extractors.extractQuestions();
+    assert.strictEqual(extractedHo.length, 1);
+    assert.strictEqual(extractedHo[0].type, 'essay');
+    assert.ok(extractedHo[0].prompt.includes('[Assignment Context]'), 'Top-level Scenario must prepend [Assignment Context]');
+    assert.ok(extractedHo[0].prompt.includes('Acme Corp'));
+
+    const autoDraftApply = await injectors.applyAnswers(
+      extractedHo,
+      [{ questionIndex: 0, draftText: 'Automate invoice OCR extraction while keeping exception approval human-in-the-loop.' }],
+      { autoInsertDrafts: true }
+    );
+    assert.strictEqual(autoDraftApply.applied, 1, 'autoInsertDrafts must auto-insert rich-text essay and count as applied');
+    assert.strictEqual(autoDraftApply.draftItems.length, 0);
+
+    // Confirm modal + Grading wait + transient error retry inside completeQuizInFullAutopilot
+    const hoHonor = document.createElement('div');
+    hoHonor.setAttribute('role', 'checkbox');
+    hoHonor.setAttribute('aria-label', 'I agree to the Honor Code');
+    hoHonor.setAttribute('aria-checked', 'false');
+    hoHonor.addEventListener('click', () => {
+      hoHonor.setAttribute('aria-checked', 'true');
+    });
+    hoMain.appendChild(hoHonor);
+
+    let confirmModalBtn = null;
+    const hoSubmit = document.createElement('button');
+    hoSubmit.setAttribute('data-testid', 'submit-button');
+    hoSubmit.textContent = 'Submit';
+    hoSubmit.addEventListener('click', () => {
+      const dlg = document.createElement('div');
+      dlg.setAttribute('role', 'dialog');
+      confirmModalBtn = document.createElement('button');
+      confirmModalBtn.textContent = 'Confirm Submit';
+      confirmModalBtn.addEventListener('click', () => {
+        document.body.removeChild(dlg);
+        const gradingEl = document.createElement('div');
+        gradingEl.setAttribute('role', 'status');
+        gradingEl.textContent = 'Grading... Please wait';
+        hoMain.appendChild(gradingEl);
+        setTimeout(() => {
+          hoMain.removeChild(gradingEl);
+          env.window.location.href = 'https://www.coursera.org/learn/agentic/assignment-submission/handson-1/activity/view-feedback';
+          const gradeBanner = document.createElement('div');
+          gradeBanner.setAttribute('data-testid', 'quiz-result');
+          gradeBanner.textContent = 'Your grade: 100% Congratulations! You passed';
+          hoMain.appendChild(gradeBanner);
+        }, 120);
+      });
+      dlg.appendChild(confirmModalBtn);
+      document.body.appendChild(dlg);
+    });
+    hoMain.appendChild(hoSubmit);
+
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      autoSubmitQuizzes: true,
+      minQuizDwellSec: 0,
+      minConfidenceToSubmit: 0.85
+    });
+    const hoFsmEvents = [];
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'SOLVE_QUESTIONS') {
+        // Intentionally omit optional confidence to confirm Sane Confidence Gate passes when 100% applied
+        return {
+          ok: true,
+          answers: [{ questionIndex: 0, draftText: 'Automate invoice OCR extraction and human-review exceptions.' }]
+        };
+      }
+      if (msg.type === 'FSM_STEP_REPORT') {
+        hoFsmEvents.push(msg.report && msg.report.event);
+        const map = { QUIZ_ATTEMPT: 'SOLVE_QUIZ', QUIZ_SOLVED: 'WAIT_DWELL_AND_SUBMIT', QUIZ_SUBMITTED: 'CHECK_RESULT_OR_RETRY', QUIZ_RESULT: 'ADVANCE_NEXT' };
+        return { ok: true, nextAction: map[msg.report.event] || 'ADVANCE_NEXT', session: {} };
+      }
+      return { ok: true };
+    });
+
+    const hoRes = await automator.completeCurrentItem();
+    assert.strictEqual(hoRes.ok, true, `Hands-on assignment should succeed: ${hoRes.error || ''}`);
+    assert.strictEqual(hoRes.status, 'completed');
+    assert.strictEqual(hoHonor.getAttribute('aria-checked'), 'true');
+    assert.strictEqual(confirmModalBtn && confirmModalBtn.clicked, 1, 'Confirm Submit modal must be clicked');
+    assert.ok(hoFsmEvents.includes('QUIZ_RESULT'), 'waitForSubmissionEvaluation must wait until grading finishes and report QUIZ_RESULT');
+
+    // Transient submission error banner triggers one automatic Submit retry before succeeding
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/exam/retry-err/quiz/attempt';
+    const errMain = document.createElement('main');
+    const errPart = document.createElement('div');
+    errPart.setAttribute('data-testid', 'part-Submission_0');
+    const errR = document.createElement('input');
+    errR.type = 'radio';
+    errPart.appendChild(errR);
+    errMain.appendChild(errPart);
+    const errAlert = document.createElement('div');
+    errAlert.setAttribute('role', 'alert');
+    errAlert.textContent = 'Something went wrong while submitting';
+    let errSubmitClicks = 0;
+    const errSubmitBtn = document.createElement('button');
+    errSubmitBtn.setAttribute('data-testid', 'submit-button');
+    errSubmitBtn.textContent = 'Submit';
+    errSubmitBtn.addEventListener('click', () => {
+      errSubmitClicks++;
+      if (errSubmitClicks === 1) {
+        errMain.appendChild(errAlert);
+      } else {
+        if (errAlert.parentNode) errMain.removeChild(errAlert);
+        env.window.location.href = 'https://www.coursera.org/learn/agentic/exam/retry-err/quiz/view-feedback';
+        const passBanner = document.createElement('div');
+        passBanner.setAttribute('data-testid', 'quiz-result');
+        passBanner.textContent = 'Your grade: 100% You passed';
+        errMain.appendChild(passBanner);
+      }
+    });
+    errMain.appendChild(errSubmitBtn);
+    document.body.appendChild(errMain);
+    errSubmitBtn.click();
+    const retryEvalRes = await automator.waitForSubmissionEvaluation(8000, { pollMs: 50 });
+    assert.strictEqual(retryEvalRes.evaluated, true, 'waitForSubmissionEvaluation must retry once on transient submit error');
+    assert.strictEqual(errSubmitClicks, 2);
+
+    // ------------------------------------------------------------------
+    // N6 & N7. Fix 6 (503 Retry + Backup + 2.5-flash + Groq Failover) & Fix 7 (UPDATE_AUTOPILOT_MODE & Smart Lab Dispatcher)
+    // ------------------------------------------------------------------
+    let bgStorage = {
+      ...defaults.DEFAULT_SETTINGS,
+      llmProvider: 'gemini',
+      geminiApiKey: 'AIzaPrimaryTestKey123',
+      geminiBackupApiKey: 'AIzaBackupTestKey456',
+      geminiModel: 'gemini-3.5-flash-lite',
+      groqApiKey: 'gsk_FallbackGroqKey789',
+      groqModel: 'openai/gpt-oss-20b'
+    };
+    let bgMsgCb = null;
+    let bgFetchImpl = null;
+    let bgTabs = {
+      77: { id: 77, url: 'https://www.coursera.org/learn/agentic/gradedLti/1/tool', status: 'complete' },
+      88: { id: 88, url: 'https://abc.labs.coursera.org/notebooks/work/lab.ipynb', status: 'complete' },
+      89: { id: 89, url: 'https://external-app.example.org/workspace', status: 'complete' }
+    };
+    let jupyterCalls = [];
+    let cuCalls = [];
+
+    const bgCtx = {
+      URL, AbortController, Set, Map, Promise, Error, Date, Math, JSON, console, setTimeout, clearTimeout,
+      CourseraSolverDefaults: defaults,
+      CQS_BG: {
+        promptBuilder: require(path.join(ROOT, 'bg/prompt_builder.js')),
+        responseParser: require(path.join(ROOT, 'bg/response_parser.js')),
+        autopilotFsm: require(path.join(ROOT, 'bg/autopilot_fsm.js')),
+        jupyterSolver: {
+          parseJupyterLabUrl(u) {
+            return { isJupyter: /labs\.coursera\.org|\/notebooks\/|\/lab\//i.test(u || '') };
+          },
+          async solveNotebook(opts) {
+            jupyterCalls.push(opts.labUrl);
+            return { ok: true, status: 'submitted', passed: true, solvedCells: 1, attemptsUsed: 1 };
+          }
+        },
+        cdpController: {
+          async attach() {},
+          async detach() {},
+          handleExternalDetach() {}
+        },
+        computerUseAgent: {
+          async runTask(opts) {
+            cuCalls.push(opts.tabId);
+            return { ok: true, status: 'completed', completed: true, turnsUsed: 1, summary: 'Done' };
+          },
+          abortTask() {}
+        }
+      },
+      importScripts() {},
+      fetch: (...args) => bgFetchImpl(...args),
+      chrome: {
+        storage: {
+          local: {
+            async get(keys) {
+              const out = {};
+              const arr = Array.isArray(keys) ? keys : [keys];
+              for (const k of arr) if (k in bgStorage) out[k] = bgStorage[k];
+              return out;
+            },
+            async set(obj) {
+              Object.assign(bgStorage, obj);
+            }
+          }
+        },
+        tabs: {
+          async get(id) { return bgTabs[id]; },
+          async query() { return [bgTabs[77]]; },
+          async sendMessage() { return { ok: true }; },
+          onCreated: { addListener() {} },
+          onUpdated: { addListener() {} },
+          onRemoved: { addListener() {} }
+        },
+        permissions: {
+          async contains() { return true; }
+        },
+        alarms: {
+          async create() {},
+          async clear() {},
+          onAlarm: { addListener() {} }
+        },
+        debugger: { onDetach: { addListener() {} } },
+        commands: { onCommand: { addListener() {} } },
+        runtime: {
+          onInstalled: { addListener() {} },
+          onMessage: { addListener(cb) { bgMsgCb = cb; } }
+        }
+      }
+    };
+    bgCtx.globalThis = bgCtx;
+    bgCtx.__CQS_TEST_RETRY_DELAYS_MS__ = [1, 1];
+    vm.createContext(bgCtx);
+    vm.runInContext(readRepoFile('background.js'), bgCtx, { filename: 'background.js' });
+
+    const callBg = (msg, senderTabId = 77) => new Promise((resolve) => {
+      bgMsgCb(msg, { tab: { id: senderTabId, url: bgTabs[senderTabId].url } }, resolve);
+    });
+
+    // Start autopilot session & verify UPDATE_AUTOPILOT_MODE
+    const started = await callBg({ type: 'START_AUTOPILOT', mode: 'copilot', tabId: 77 });
+    assert.strictEqual(started.session.mode, 'copilot');
+    const updatedMode = await callBg({ type: 'UPDATE_AUTOPILOT_MODE', tabId: 77, mode: 'full_autopilot' });
+    assert.strictEqual(updatedMode.ok, true);
+    assert.strictEqual(updatedMode.session.mode, 'full_autopilot');
+
+    // 503 on all Gemini attempts -> retries with backoff, tries gemini-2.5-flash, then fails over to Groq & logs
+    const hitUrls = [];
+    bgFetchImpl = async (url) => {
+      hitUrls.push(url);
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return { ok: false, status: 503, async text() { return 'UNAVAILABLE'; } };
+      }
+      if (url.includes('api.groq.com')) {
+        return { ok: true, status: 200, async json() { return { choices: [{ message: { content: 'Groq fallback answer.' } }] }; } };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+    const groqFallbackRes = await callBg({ type: 'GENERATE_AGENT_COMPLETION', userPrompt: 'Explain AI agents.', tabId: 77 });
+    assert.strictEqual(groqFallbackRes.ok, true);
+    assert.strictEqual(groqFallbackRes.provider, 'groq');
+    assert.strictEqual(groqFallbackRes.model, 'openai/gpt-oss-20b');
+    assert.ok(hitUrls.some((u) => u.includes('gemini-3.5-flash-lite')));
+    assert.ok(hitUrls.some((u) => u.includes('gemini-2.5-flash')));
+    assert.ok(hitUrls.some((u) => u.includes('api.groq.com')));
+    const logsAfterFailover = await callBg({ type: 'GET_EXECUTION_LOGS', tabId: 77 });
+    assert.ok(logsAfterFailover.logs.some((l) => /failed over to Groq/i.test(l.message)), 'Groq failover must be logged into FSM');
+
+    // HTTP 400 still fast-fails with 1 call (zero retries/failover)
+    hitUrls.length = 0;
+    bgFetchImpl = async (url) => {
+      hitUrls.push(url);
+      return { ok: false, status: 400, async text() { return 'Bad Request'; } };
+    };
+    const badReqRes = await callBg({ type: 'GENERATE_AGENT_COMPLETION', userPrompt: 'Bad input', tabId: 77 });
+    assert.strictEqual(badReqRes.ok, false);
+    assert.strictEqual(hitUrls.length, 1, 'HTTP 400 must fail fast without retry or Groq failover');
+
+    // Smart lab dispatcher: Jupyter childTabId -> jupyterSolver; non-Jupyter childTabId -> computerUseAgent
+    jupyterCalls = [];
+    cuCalls = [];
+    const sessForLab = await bgCtx.CQS_BG.autopilotFsm.getSession(77);
+    sessForLab.childTabId = 88;
+    await bgCtx.CQS_BG.autopilotFsm.saveSession(sessForLab);
+    const dispatchJupyter = await callBg({ type: 'RUN_COMPUTER_USE_TASK', goal: 'Solve notebook', autoRouteJupyter: true }, 77);
+    assert.strictEqual(dispatchJupyter.ok, true);
+    assert.strictEqual(jupyterCalls.length, 1, 'JupyterLab childTabId must route to jupyterSolver');
+    assert.strictEqual(cuCalls.length, 0);
+
+    sessForLab.childTabId = 89;
+    await bgCtx.CQS_BG.autopilotFsm.saveSession(sessForLab);
+    const dispatchExternal = await callBg({ type: 'RUN_LAB_OR_APP_TASK', goal: 'Solve external app' }, 77);
+    assert.strictEqual(dispatchExternal.ok, true);
+    assert.strictEqual(cuCalls.length, 1, 'Non-Jupyter childTabId must route to computerUseAgent');
+    assert.strictEqual(cuCalls[0], 89);
 
     automator.cleanup();
   })

@@ -130,18 +130,17 @@
 
   function isCoachDialoguePage() {
     if (typeof document === 'undefined' || typeof location === 'undefined') return false;
+    const main = getMainRoot();
+    if (!main || !isElementVisible(main)) return false;
     const url = location.href || '';
     if (/\/(?:dialogue|coach)(?:\/|$|\?)/i.test(url)) return true;
-    const main = getMainRoot();
-    const searchRoot = main && isElementVisible(main) ? main : (document.body || null);
-    if (!searchRoot || !isElementVisible(searchRoot)) return false;
     const hasDialogueMarkers = Boolean(
-      searchRoot.querySelector(
+      main.querySelector(
         '[data-testid*="dialogue" i], [data-testid*="roleplay" i], [data-testid*="coach" i], [class*="dialogue" i]'
       )
     );
     if (hasDialogueMarkers) return true;
-    const buttons = Array.from(searchRoot.querySelectorAll('button, a, [role="button"]'));
+    const buttons = Array.from(main.querySelectorAll('button, a, [role="button"]'));
     return buttons.some((btn) =>
       !isInsideNavOrSidebar(btn) &&
       isElementVisible(btn) &&
