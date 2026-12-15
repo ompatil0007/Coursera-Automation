@@ -180,14 +180,29 @@
   }
 
   async function applyOrdering(question, orderedIndices) {
-    const items = Array.isArray(question.items) ? question.items : [];
+    const items = Array.isArray(question && question.items) ? question.items : [];
+    if (items.length < 2) {
+      return { status: 'skipped' };
+    }
+
     const elements = Array.isArray(question.elements) ? question.elements : [];
-    const validOrder = Array.isArray(orderedIndices)
-      ? orderedIndices.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < items.length)
-      : [];
+    const seen = new Set();
+    const validOrder = [];
+    if (Array.isArray(orderedIndices)) {
+      for (const idx of orderedIndices) {
+        if (Number.isInteger(idx) && idx >= 0 && idx < items.length && !seen.has(idx)) {
+          seen.add(idx);
+          validOrder.push(idx);
+        }
+      }
+    }
+    if (validOrder.length === 0) {
+      return { status: 'skipped' };
+    }
+
     const formatted = formatOrderedList(question, validOrder);
 
-    if (validOrder.length === 0 || elements.length !== items.length) {
+    if (elements.length !== items.length) {
       return { status: 'draft', content: formatted };
     }
 
@@ -197,17 +212,27 @@
     );
     if (rowSelects.every(Boolean)) {
       let allApplied = true;
+      let mutatedCount = 0;
       for (let rankPos = 0; rankPos < validOrder.length; rankPos++) {
         const itemIdx = validOrder[rankPos];
         const selectEl = rowSelects[itemIdx];
+        if (!selectEl || selectEl.disabled) {
+          allApplied = false;
+          break;
+        }
+        const prevValue = selectEl.value;
+        const prevIdx = selectEl.selectedIndex;
         const rankStr = String(rankPos + 1);
         const res = await selectDropdown(selectEl, rankPos, rankStr);
         if (!res.ok) {
           allApplied = false;
           break;
         }
+        if (selectEl.value !== prevValue || selectEl.selectedIndex !== prevIdx) {
+          mutatedCount++;
+        }
       }
-      if (allApplied) {
+      if (allApplied && mutatedCount >= 1) {
         return { status: 'applied' };
       }
     }
@@ -254,7 +279,7 @@
           if (!movedSynchronously) break;
         }
 
-        if (movedSynchronously) {
+        if (movedSynchronously && steps >= 1) {
           return { status: 'applied' };
         }
       }
@@ -304,6 +329,47 @@
     return { status: 'draft', content: mathText };
   }
 
+  function cleanElText(el) {
+    if (!el) return '';
+    return normalizeText(el.innerText || el.textContent || '');
+  }
+
+  function hasExpectedInsertedText(el, content) {
+    const expectedNorm = normalizeText(content);
+    if (!expectedNorm) return true;
+    const currentNorm = cleanElText(el);
+    const prefix = expectedNorm.slice(0, 32);
+    if (currentNorm.includes(prefix)) return true;
+    // Block elements (<p>) concatenate without spaces when innerText is unavailable (e.g. synthetic DOM)
+    const compactCurrent = currentNorm.replace(/\s+/g, '');
+    const compactPrefix = expectedNorm.replace(/\s+/g, '').slice(0, 32);
+    return Boolean(compactPrefix) && compactCurrent.includes(compactPrefix);
+  }
+
+  function isEditableElement(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (ce !== null && ce !== undefined && ce !== 'false') return true;
+    if (
+      el.classList &&
+      (el.classList.contains('ProseMirror') ||
+        el.classList.contains('ql-editor') ||
+        el.classList.contains('public-DraftEditor-content') ||
+        el.classList.contains('cke_editable'))
+    ) {
+      return true;
+    }
+    if (
+      el.getAttribute &&
+      (el.getAttribute('data-lexical-editor') === 'true' ||
+        el.getAttribute('data-slate-editor') === 'true')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function canInsertDraft(question) {
     if (!question || !Array.isArray(question.elements) || question.elements.length === 0) {
       return false;
@@ -312,9 +378,7 @@
     const el = question.elements[0];
     if (!el || el.isConnected === false) return false;
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return true;
-    if (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')) return true;
-    if (el.classList && (el.classList.contains('ProseMirror') || el.classList.contains('ql-editor'))) return true;
-    return false;
+    return isEditableElement(el);
   }
 
   function insertDraftContent(question, text) {
@@ -343,12 +407,7 @@
       return { ok: true };
     }
 
-    const isEditable =
-      el.isContentEditable ||
-      (el.getAttribute && el.getAttribute('contenteditable') === 'true') ||
-      (el.classList && (el.classList.contains('ProseMirror') || el.classList.contains('ql-editor')));
-
-    if (!isEditable) {
+    if (!isEditableElement(el)) {
       return { ok: false, error: 'Editor requires manual paste. Use Copy instead.' };
     }
 
@@ -359,27 +418,11 @@
       el.focus();
     }
 
-    while (el.firstChild) {
-      el.removeChild(el.firstChild);
-    }
-
-    const lines = content.split(/\r?\n/);
-    for (const line of lines) {
-      const p = doc.createElement('p');
-      if (line.length > 0) {
-        p.appendChild(doc.createTextNode(line));
-      } else {
-        p.appendChild(doc.createElement('br'));
-      }
-      el.appendChild(p);
-    }
-
     if (typeof win.getSelection === 'function' && typeof doc.createRange === 'function') {
       try {
         const selection = win.getSelection();
         const range = doc.createRange();
         range.selectNodeContents(el);
-        range.collapse(false);
         selection.removeAllRanges();
         selection.addRange(range);
       } catch {
@@ -387,14 +430,93 @@
       }
     }
 
-    const InputEventCtor = win.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : null);
-    if (InputEventCtor) {
-      el.dispatchEvent(new InputEventCtor('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: content }));
-    } else {
-      el.dispatchEvent(createSafeEvent(win, 'beforeinput', true));
+    let inserted = false;
+
+    // Method A: Synthetic ClipboardEvent('paste') supported by Lexical, Slate, ProseMirror, Draft.js
+    const ClipboardEventCtor = win.ClipboardEvent || (typeof ClipboardEvent !== 'undefined' ? ClipboardEvent : null);
+    const DataTransferCtor = win.DataTransfer || (typeof DataTransfer !== 'undefined' ? DataTransfer : null);
+    if (ClipboardEventCtor && DataTransferCtor) {
+      try {
+        const dt = new DataTransferCtor();
+        dt.setData('text/plain', content);
+        const pasteEvt = new ClipboardEventCtor('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt
+        });
+        if (!pasteEvt.clipboardData) {
+          Object.defineProperty(pasteEvt, 'clipboardData', { value: dt });
+        }
+        el.dispatchEvent(pasteEvt);
+        if (hasExpectedInsertedText(el, content)) {
+          inserted = true;
+        }
+      } catch {
+        inserted = false;
+      }
     }
-    el.dispatchEvent(createSafeEvent(win, 'input', true));
+
+    // Method B: document.execCommand('insertText') fallback
+    if (!inserted && typeof doc.execCommand === 'function') {
+      try {
+        doc.execCommand('selectAll', false, null);
+        const ok = doc.execCommand('insertText', false, content);
+        if (ok && hasExpectedInsertedText(el, content)) {
+          inserted = true;
+        }
+      } catch {
+        inserted = false;
+      }
+    }
+
+    // Method C: Safe <p> text nodes + bubbling beforeinput/input events (never innerHTML)
+    if (!inserted) {
+      while (el.firstChild) {
+        el.removeChild(el.firstChild);
+      }
+
+      const lines = content.split(/\r?\n/);
+      for (const line of lines) {
+        const p = doc.createElement('p');
+        if (line.length > 0) {
+          p.appendChild(doc.createTextNode(line));
+        } else {
+          p.appendChild(doc.createElement('br'));
+        }
+        el.appendChild(p);
+      }
+
+      if (typeof win.getSelection === 'function' && typeof doc.createRange === 'function') {
+        try {
+          const selection = win.getSelection();
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        } catch {
+          // Ignore selection errors in restricted or synthetic DOM environments
+        }
+      }
+
+      const InputEventCtor = win.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : null);
+      if (InputEventCtor) {
+        el.dispatchEvent(new InputEventCtor('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: content }));
+      } else {
+        el.dispatchEvent(createSafeEvent(win, 'beforeinput', true));
+      }
+      el.dispatchEvent(createSafeEvent(win, 'input', true));
+    }
+
     el.dispatchEvent(createSafeEvent(win, 'change', true));
+
+    // Verify post-insert so rejected writes never report false success
+    if (!hasExpectedInsertedText(el, content)) {
+      return {
+        ok: false,
+        error: 'Rich-text editor requires manual paste. Click Copy and press Ctrl+V.'
+      };
+    }
 
     return { ok: true };
   }
@@ -578,7 +700,11 @@
           skipped++;
         }
       } else if (q.type === 'essay' || q.type === 'discussion') {
-        const content = (ans.draftText || ans.textAnswer || '').trim();
+        const fallbackFieldText =
+          Array.isArray(ans.fieldValues) && ans.fieldValues[0] && typeof ans.fieldValues[0].value === 'string'
+            ? ans.fieldValues[0].value
+            : '';
+        const content = (ans.draftText || ans.textAnswer || fallbackFieldText || '').trim();
         if (!content) {
           skipped++;
         } else {

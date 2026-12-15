@@ -307,8 +307,8 @@ function createMockDomEnv() {
 
   function matchesSingleSelector(el, sel) {
     if (!sel) return false;
-    // Handle descendant combinators like `[role="listbox"] [role="option"]` or `[data-testid*="math"] input`
-    const parts = sel.trim().split(/\s+/);
+    // Handle descendant combinators like `[role="listbox"] [role="option"]` without splitting inside `[... i]`
+    const parts = sel.trim().split(/\s+(?![^\[]*\])/);
     if (parts.length > 1) {
       const last = parts[parts.length - 1];
       if (!matchesCompound(el, last)) return false;
@@ -1282,6 +1282,262 @@ const tests = [
     assert.ok(!diagJson.includes('SECRET_USER_PII_VALUE'), 'Diagnostics must never leak input values');
     assert.ok(!diagJson.includes('Sensitive Placeholder'), 'Diagnostics must never leak placeholders/text');
     assert.ok(!diagJson.includes('secret_query_token'), 'Diagnostics must strip query params and hashes');
+  }),
+
+  test('Regression: rich-text AI-graded essays with prompt lists, toolbar buttons/selects, and hidden inputs are never misclassified', async () => {
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+
+    for (const f of ['content/dom_utils.js', 'content/extractors.js', 'content/injectors.js', 'content.js']) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+
+    // Q0: Rich-text essay with bullet list in prompt, toolbar buttons ("Superscript", "Remove", "Dropdown"),
+    // a toolbar <select>, a hidden backing <textarea>, and contenteditable="" editor
+    const q0 = document.createElement('div');
+    q0.setAttribute('data-testid', 'part-Submission_RichTextQuestion_0');
+    const q0Prompt = document.createElement('p');
+    q0Prompt.textContent = 'Explain the rationale for versioning these files:';
+    q0.appendChild(q0Prompt);
+    const q0Ul = document.createElement('ul');
+    ['train.py (Code)', 'conda.yml (Dependencies)', 'train_admissions_dataset.csv (Data)'].forEach((txt) => {
+      const li = document.createElement('li');
+      li.textContent = txt;
+      q0Ul.appendChild(li);
+    });
+    q0.appendChild(q0Ul);
+
+    const editorWrap = document.createElement('div');
+    const ceDiv = document.createElement('div');
+    ceDiv.setAttribute('contenteditable', '');
+    editorWrap.appendChild(ceDiv);
+
+    const hiddenTa = document.createElement('textarea');
+    hiddenTa.style.display = 'none';
+    editorWrap.appendChild(hiddenTa);
+
+    const hiddenInput = document.createElement('input');
+    hiddenInput.type = 'text';
+    hiddenInput.setAttribute('aria-hidden', 'true');
+    editorWrap.appendChild(hiddenInput);
+
+    const toolbar = document.createElement('div');
+    toolbar.setAttribute('role', 'toolbar');
+    ['Superscript', 'Subscript', 'Upload image', 'Remove formatting', 'Dropdown'].forEach((label) => {
+      const btn = document.createElement('button');
+      btn.setAttribute('aria-label', label);
+      btn.textContent = label;
+      toolbar.appendChild(btn);
+    });
+    const styleSelect = document.createElement('select');
+    styleSelect.setAttribute('aria-label', 'Heading style');
+    const optNormal = document.createElement('option');
+    optNormal.value = 'p';
+    optNormal.textContent = 'Normal';
+    styleSelect.appendChild(optNormal);
+    toolbar.appendChild(styleSelect);
+    editorWrap.appendChild(toolbar);
+    q0.appendChild(editorWrap);
+    document.body.appendChild(q0);
+
+    // Q0b: Exact live-bug mirror — part-Submission_RichTextQuestion, role="group", prompt <ol>+<ul>,
+    // [role="toolbar"] with "Ordered list" & "Math" buttons, placeholder "Enter text here", and [contenteditable="true"]
+    const q0b = document.createElement('div');
+    q0b.setAttribute('data-testid', 'part-Submission_RichTextQuestion');
+    q0b.setAttribute('role', 'group');
+    const q0bPrompt = document.createElement('div');
+    q0bPrompt.setAttribute('data-testid', 'cml-viewer');
+    const q0bP = document.createElement('p');
+    q0bP.textContent = 'Justify separating CI and CD stages.';
+    q0bPrompt.appendChild(q0bP);
+    const q0bOl = document.createElement('ol');
+    ['Run tests in CI', 'Gate deployment in CD'].forEach((itemTxt) => {
+      const li = document.createElement('li');
+      li.textContent = itemTxt;
+      q0bOl.appendChild(li);
+    });
+    q0bPrompt.appendChild(q0bOl);
+    q0b.appendChild(q0bPrompt);
+
+    const q0bBar = document.createElement('div');
+    q0bBar.setAttribute('role', 'toolbar');
+    const olBtn = document.createElement('button');
+    olBtn.setAttribute('data-testid', 'ordered-list');
+    olBtn.setAttribute('aria-label', 'Ordered list');
+    olBtn.textContent = 'Ordered list';
+    const mathBtn = document.createElement('button');
+    mathBtn.setAttribute('data-testid', 'math-toolbar-btn');
+    mathBtn.setAttribute('aria-label', 'Math');
+    mathBtn.textContent = 'Σ Math';
+    const ulBtn = document.createElement('button');
+    ulBtn.setAttribute('data-testid', 'unordered-list');
+    ulBtn.setAttribute('aria-label', 'Unordered list');
+    q0bBar.appendChild(olBtn);
+    q0bBar.appendChild(mathBtn);
+    q0bBar.appendChild(ulBtn);
+    q0b.appendChild(q0bBar);
+
+    const q0bClassBar = document.createElement('div');
+    q0bClassBar.className = 'RichText-Toolbar';
+    const tbInput = document.createElement('input');
+    tbInput.type = 'text';
+    q0bClassBar.appendChild(tbInput);
+    q0b.appendChild(q0bClassBar);
+
+    const q0bEditorWrap = document.createElement('div');
+    q0bEditorWrap.setAttribute('data-testid', 'rich-text-editor');
+    const q0bPlaceholder = document.createElement('div');
+    q0bPlaceholder.className = 'editor-placeholder';
+    q0bPlaceholder.textContent = 'Enter text here';
+    const q0bCe = document.createElement('div');
+    q0bCe.setAttribute('contenteditable', 'true');
+    q0bCe.setAttribute('role', 'textbox');
+    const q0bFile = document.createElement('input');
+    q0bFile.type = 'file';
+    const q0bDisabled = document.createElement('input');
+    q0bDisabled.type = 'text';
+    q0bDisabled.disabled = true;
+    const q0bReadOnly = document.createElement('input');
+    q0bReadOnly.type = 'text';
+    q0bReadOnly.readOnly = true;
+    q0bEditorWrap.appendChild(q0bPlaceholder);
+    q0bEditorWrap.appendChild(q0bCe);
+    q0bEditorWrap.appendChild(q0bFile);
+    q0bEditorWrap.appendChild(q0bDisabled);
+    q0bEditorWrap.appendChild(q0bReadOnly);
+    q0b.appendChild(q0bEditorWrap);
+    document.body.appendChild(q0b);
+
+    // Unmatched Honor Code checkbox outside question containers MUST remain excluded
+    const honorCodeCb = document.createElement('input');
+    honorCodeCb.type = 'checkbox';
+    honorCodeCb.setAttribute('data-testid', 'honor-code-checkbox');
+    document.body.appendChild(honorCodeCb);
+
+    // Q1: Genuine ordering question with explicit "Move up" / "Move down" buttons outside toolbar
+    const q1 = document.createElement('div');
+    q1.setAttribute('data-testid', 'part-Submission_OrderButtons');
+    const q1Prompt = document.createElement('p');
+    q1Prompt.textContent = 'Order the steps chronologically:';
+    q1.appendChild(q1Prompt);
+    const orderUl = document.createElement('ul');
+    orderUl.setAttribute('data-testid', 'order-buttons');
+    ['Step B', 'Step A'].forEach((stepText) => {
+      const li = document.createElement('li');
+      li.appendChild(document.createTextNode(stepText));
+      const upBtn = document.createElement('button');
+      upBtn.setAttribute('aria-label', `Move up ${stepText}`);
+      li.appendChild(upBtn);
+      orderUl.appendChild(li);
+    });
+    q1.appendChild(orderUl);
+    document.body.appendChild(q1);
+
+    const extracted = env.window.CQS.extractors.extractQuestions();
+    assert.strictEqual(extracted.length, 3);
+    assert.strictEqual(extracted[0].type, 'essay', 'Rich-text question with prompt <ul> and toolbar must be essay');
+    assert.ok(extracted[0].prompt.includes('train.py (Code)'), 'Essay prompt must preserve prompt list items');
+    assert.ok(!extracted[0].prompt.includes('Superscript'), 'Essay prompt must strip toolbar text');
+    assert.strictEqual(extracted[1].type, 'essay', 'part-Submission_RichTextQuestion with ordered-list/math toolbar must be essay');
+    assert.ok(extracted[1].prompt.includes('Run tests in CI'), 'Prompt <ol> items must be preserved');
+    assert.ok(!extracted[1].prompt.includes('Enter text here'), 'Placeholder text must not pollute prompt');
+    assert.ok(!extracted[1].prompt.includes('Ordered list'), 'Toolbar button text must not pollute prompt');
+    assert.strictEqual(extracted[2].type, 'ordering', 'Genuine Move up button list must still detect as ordering');
+
+    const diag = env.window.CQS.extractors.buildDiagnosticSnapshot();
+    assert.strictEqual(diag.typeBreakdown.essay, 2);
+    assert.strictEqual(diag.typeBreakdown.ordering, 1);
+    assert.strictEqual(diag.unmatchedInputs.count, 1, 'Honor code checkbox must remain unmatched & excluded');
+    assert.strictEqual(diag.unmatchedInputs.samples[0].type, 'checkbox');
+
+    env.setRuntimeHandler(async (msg) => ({
+      ok: true,
+      provider: 'gemini',
+      model: 'gemini-3.5-flash-lite',
+      batchCount: 1,
+      answers: [
+        { questionIndex: 0, type: 'essay', draftText: 'Versioning code, conda.yml, and data ensures full reproducibility.' },
+        { questionIndex: 1, type: 'essay', draftText: 'Separating CI and CD ensures Responsible AI gates run before deployment.' },
+        { questionIndex: 2, type: 'ordering', orderedIndices: [1, 0] }
+      ]
+    }));
+
+    const listener = env.listeners[0];
+    const solveRes = await new Promise((resolve) => {
+      listener({ type: 'SOLVE_CURRENT_QUIZ' }, null, resolve);
+    });
+
+    assert.strictEqual(solveRes.ok, true);
+    assert.strictEqual(solveRes.applied, 0, 'Rich-text essays and non-mutated ordering must produce applied: 0');
+    assert.strictEqual(solveRes.skipped, 0);
+    assert.strictEqual(solveRes.draftItems.length, 3);
+    const essayDraft = solveRes.draftItems.find((d) => d.questionIndex === 0);
+    assert.strictEqual(essayDraft.type, 'essay');
+    assert.strictEqual(essayDraft.canInsert, true);
+    const q0bDraft = solveRes.draftItems.find((d) => d.questionIndex === 1);
+    assert.strictEqual(q0bDraft.type, 'essay');
+    assert.strictEqual(q0bDraft.canInsert, true);
+
+    let insertRes = null;
+    listener({ type: 'INSERT_DRAFT', questionIndex: 0, content: essayDraft.content }, null, (r) => {
+      insertRes = r;
+    });
+    assert.strictEqual(insertRes.ok, true);
+    assert.strictEqual(ceDiv.textContent, 'Versioning code, conda.yml, and data ensures full reproducibility.');
+
+    // Verify applyOrdering() with empty / single / non-movable items NEVER returns applied
+    const emptyOrderRes = await env.window.CQS.injectors.applyOrdering({ items: [], elements: [] }, [0]);
+    assert.strictEqual(emptyOrderRes.status, 'skipped');
+    const singleOrderRes = await env.window.CQS.injectors.applyOrdering(
+      { items: [{ index: 0, text: 'Only one' }], elements: [document.createElement('select')] },
+      [0]
+    );
+    assert.strictEqual(singleOrderRes.status, 'skipped');
+    const nonMovableRes = await env.window.CQS.injectors.applyOrdering(
+      {
+        items: [{ index: 0, text: 'A' }, { index: 1, text: 'B' }],
+        elements: [document.createElement('li'), document.createElement('li')]
+      },
+      [1, 0]
+    );
+    assert.strictEqual(nonMovableRes.status, 'draft');
+
+    // Verify insertDraftContent() Method A (ClipboardEvent paste) and rejection verification
+    env.window.DataTransfer = class MockDataTransfer {
+      constructor() { this.data = new Map(); }
+      setData(t, v) { this.data.set(t, v); }
+      getData(t) { return this.data.get(t) || ''; }
+    };
+    env.window.ClipboardEvent = class MockClipboardEvent {
+      constructor(type, opts = {}) {
+        this.type = type;
+        this.bubbles = Boolean(opts.bubbles);
+        this.cancelable = Boolean(opts.cancelable);
+        this.clipboardData = opts.clipboardData || null;
+      }
+    };
+    const pasteCe = document.createElement('div');
+    pasteCe.setAttribute('contenteditable', 'true');
+    pasteCe.setAttribute('data-lexical-editor', 'true');
+    document.body.appendChild(pasteCe);
+    pasteCe.addEventListener('paste', (evt) => {
+      pasteCe.textContent = evt.clipboardData.getData('text/plain');
+    });
+    const pasteRes = env.window.CQS.injectors.insertDraftContent({ elements: [pasteCe] }, 'Pasted via Lexical mock');
+    assert.strictEqual(pasteRes.ok, true);
+    assert.strictEqual(pasteCe.textContent, 'Pasted via Lexical mock');
+
+    // Editor that rejects/clears writes must return ok: false
+    const stubbornCe = document.createElement('div');
+    stubbornCe.setAttribute('contenteditable', 'true');
+    document.body.appendChild(stubbornCe);
+    stubbornCe.addEventListener('input', () => {
+      stubbornCe.childNodes = [];
+    });
+    const rejectedRes = env.window.CQS.injectors.insertDraftContent({ elements: [stubbornCe] }, 'Should fail verification');
+    assert.strictEqual(rejectedRes.ok, false);
+    assert.ok(rejectedRes.error.includes('Ctrl+V'));
   })
 ];
 

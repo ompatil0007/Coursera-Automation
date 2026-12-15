@@ -27,13 +27,45 @@
     '[data-testid="code-block-container"]'
   ];
 
+  const RICH_EDITOR_SELECTOR = [
+    '[contenteditable="true"]',
+    '[contenteditable=""]',
+    '[contenteditable="plaintext-only"]',
+    '[role="textbox"][contenteditable="true"]',
+    '[data-lexical-editor="true"]',
+    '[data-slate-editor="true"]',
+    '.ProseMirror',
+    '.ql-editor',
+    '.public-DraftEditor-content',
+    '.cke_editable'
+  ].join(', ');
+
+  const TOOLBAR_SELECTOR = [
+    '[role="toolbar"]',
+    '.ql-toolbar',
+    '.ProseMirror-menubar',
+    '[class*="toolbar" i]',
+    '[data-testid*="toolbar" i]'
+  ].join(', ');
+
+  const PROMPT_CONTENT_SELECTOR = '[data-testid="cml-viewer"], .rc-CML';
+
+  const REORDER_ARIA_RE = /^(?:move\s+(?:item\s+)?(?:up|down)|shift\s+(?:up|down)|reorder(?:\s+item)?|up|down)$|\b(?:move\s+(?:item\s+)?(?:up|down)|shift\s+(?:up|down)|reorder\s+(?:item|up|down))\b/i;
+
   const WIDGET_SELECTOR = [
     'input:not([type="hidden"])',
     'textarea',
     'select',
     '[role="combobox"]',
     '[role="listbox"]',
-    '[contenteditable="true"]',
+    '[contenteditable]:not([contenteditable="false"])',
+    '[role="textbox"]',
+    '.ProseMirror',
+    '.ql-editor',
+    '.public-DraftEditor-content',
+    '.cke_editable',
+    '[data-lexical-editor="true"]',
+    '[data-slate-editor="true"]',
     '.monaco-editor',
     '.CodeMirror',
     '.mq-editable-field',
@@ -42,6 +74,56 @@
     'iframe[src*="labs.coursera.org"]',
     'iframe[src*="jupyter"]'
   ].join(', ');
+
+  function isInsideToolbar(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(el.closest(TOOLBAR_SELECTOR));
+  }
+
+  function isInsidePromptContent(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(el.closest(PROMPT_CONTENT_SELECTOR));
+  }
+
+  function isVisibleInteractiveControl(el) {
+    if (!el) return false;
+    if (el.tagName === 'INPUT') {
+      const type = ((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+      if (type === 'hidden' || type === 'file') return false;
+    }
+    if (el.disabled === true || (el.hasAttribute && el.hasAttribute('disabled'))) return false;
+    if (el.readOnly === true || (el.hasAttribute && el.hasAttribute('readonly'))) return false;
+    if (el.getAttribute) {
+      if (el.getAttribute('aria-disabled') === 'true') return false;
+      if (el.getAttribute('aria-readonly') === 'true') return false;
+      if (el.getAttribute('aria-hidden') === 'true') return false;
+    }
+    if (el.hasAttribute && el.hasAttribute('hidden')) return false;
+    if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"]')) return false;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
+    if (win && typeof win.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch {
+        // Ignore computed style failures in synthetic DOMs
+      }
+    }
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+      return false;
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.width === 0 && rect.height === 0) return false;
+      } catch {
+        // Ignore layout failures in synthetic DOMs
+      }
+    }
+    return true;
+  }
 
   function findQuestionContainers() {
     const matched = [];
@@ -80,15 +162,42 @@
     const dom = getDom();
     const clone = container.cloneNode(true);
 
+    // Strip editor wrapper / placeholder nodes that do not wrap prompt text
+    clone
+      .querySelectorAll(
+        '[data-testid*="editor" i], [class*="editor" i], [class*="placeholder" i], .ql-container, .DraftEditor-root, .DraftEditor-editorContainer, .public-DraftEditorPlaceholder-root, [data-slate-placeholder="true"]'
+      )
+      .forEach((node) => {
+        if (node === clone) return;
+        const tid = ((node.getAttribute && node.getAttribute('data-testid')) || '').toLowerCase();
+        if (tid.startsWith('part-submission_')) return;
+        if (node.querySelector && node.querySelector('[data-testid="cml-viewer"], .rc-CML, .q-prompt, h1, h2, h3, h4, legend')) {
+          return;
+        }
+        node.remove();
+      });
+
     const stripSelectors = [
       '[role="radiogroup"]',
       'select',
       'textarea',
       '.monaco-editor',
       '.CodeMirror',
-      '[contenteditable="true"]',
+      '[contenteditable]:not([contenteditable="false"])',
       '.ProseMirror',
       '.ql-editor',
+      '.ql-container',
+      '.ql-toolbar',
+      '.public-DraftEditor-content',
+      '.public-DraftEditorPlaceholder-root',
+      '.DraftEditor-root',
+      '.DraftEditor-editorContainer',
+      '.cke_editable',
+      '[data-lexical-editor="true"]',
+      '[data-slate-editor="true"]',
+      '[data-slate-placeholder="true"]',
+      '[role="textbox"]',
+      TOOLBAR_SELECTOR,
       '.mq-editable-field',
       '[role="listbox"]',
       '[role="combobox"]'
@@ -104,10 +213,12 @@
     const text = dom.extractMathAwareText(clone);
     if (text) return text;
 
-    const heading = container.querySelector(
-      '[data-testid="cml-viewer"], .rc-CML, h3, h4, p, legend'
+    const headings = Array.from(
+      container.querySelectorAll('[data-testid="cml-viewer"], .rc-CML, h3, h4, p, legend')
     );
-    if (heading) {
+    for (const heading of headings) {
+      if (isInsideToolbar(heading)) continue;
+      if (typeof heading.closest === 'function' && heading.closest(RICH_EDITOR_SELECTOR)) continue;
       const headingText = dom.extractMathAwareText(heading);
       if (headingText) return headingText;
     }
@@ -162,34 +273,145 @@
     }));
   }
 
+  const ORDER_TESTID_RE = /(?:^|[-_])(order|ordering|reorder|rank|ranking|sort|sortable)(?:$|[-_])/i;
+
+  function isExcludedOrderingNode(el) {
+    if (!el) return true;
+    if (isInsideToolbar(el) || isInsidePromptContent(el)) return true;
+    if (typeof el.closest === 'function' && el.closest(RICH_EDITOR_SELECTOR)) return true;
+    return false;
+  }
+
+  function filterLeafElements(nodes) {
+    return nodes.filter(
+      (el) => !nodes.some((other) => other !== el && typeof el.contains === 'function' && el.contains(other))
+    );
+  }
+
+  function isRankSelectControl(selectEl) {
+    if (!selectEl || selectEl.tagName !== 'SELECT') return false;
+    const dom = getDom();
+    const aria = dom.normalizeWhitespace(
+      (selectEl.getAttribute && (selectEl.getAttribute('aria-label') || selectEl.getAttribute('name'))) || ''
+    ).toLowerCase();
+    const opts = extractNativeSelectOptions(selectEl);
+    if (opts.length < 2) return false;
+    const allNumeric = opts.every((o) => /^(?:rank\s*)?\d+$/i.test(dom.normalizeWhitespace(o.text || o.value)));
+    if (allNumeric) return true;
+    return /\b(rank|order|position|step)\b/i.test(aria) && opts.length <= 20;
+  }
+
+  function findSortableZone(container) {
+    const containerTestId = ((container.getAttribute && container.getAttribute('data-testid')) || '').toLowerCase();
+    if (containerTestId.includes('richtext')) return null;
+
+    const byAria = Array.from(container.querySelectorAll('[aria-roledescription="sortable"]')).find(
+      (node) => !isExcludedOrderingNode(node)
+    );
+    if (byAria) return byAria;
+
+    const testIdNodes = Array.from(container.querySelectorAll('[data-testid]'));
+    for (const node of testIdNodes) {
+      if (isExcludedOrderingNode(node)) continue;
+      if (node.tagName === 'BUTTON') continue;
+      const tid = (node.getAttribute ? node.getAttribute('data-testid') || '' : '').toLowerCase();
+      if (tid.includes('richtext') || tid.includes('ordered-list') || tid.includes('unordered-list')) continue;
+      if (ORDER_TESTID_RE.test(tid)) {
+        return node;
+      }
+    }
+
+    if (ORDER_TESTID_RE.test(containerTestId)) {
+      return container;
+    }
+    return null;
+  }
+
   function detectOrderingItems(container) {
     const dom = getDom();
-    const sortableZone = container.querySelector(
-      '[data-testid*="order"], [aria-roledescription="sortable"]'
-    );
-    const reorderButtons = Array.from(
-      container.querySelectorAll(
-        'button[aria-label*="up" i], button[aria-label*="down" i], button[aria-label*="move" i]'
-      )
-    );
+    const containerTestId = ((container.getAttribute && container.getAttribute('data-testid')) || '').toLowerCase();
+    if (containerTestId.includes('richtext')) return null;
 
-    if (!sortableZone && reorderButtons.length < 2) return null;
+    // 1. Explicit sortable / draggable items outside toolbars & static prompt content
+    const rawSortableItems = Array.from(
+      container.querySelectorAll('[aria-roledescription="sortable"], [draggable="true"]')
+    ).filter((el) => isVisibleInteractiveControl(el) && !isExcludedOrderingNode(el));
+    const sortableItems = filterLeafElements(rawSortableItems);
 
-    const listRoot = sortableZone || container;
-    let candidates = Array.from(
-      listRoot.querySelectorAll('[aria-roledescription="sortable"], [draggable="true"], li')
-    );
-
-    if (candidates.length === 0 && (reorderButtons.length >= 2 || sortableZone)) {
-      const controlSource = reorderButtons.length >= 2
-        ? reorderButtons
-        : Array.from(listRoot.querySelectorAll('select'));
-      const parents = [];
-      for (const ctrl of controlSource) {
-        const row = ctrl.closest('li, [role="listitem"], div');
-        if (row && !parents.includes(row)) parents.push(row);
+    // 2. Explicit reorder buttons outside toolbars & static prompt content
+    const reorderButtons = Array.from(container.querySelectorAll('button[aria-label]')).filter(
+      (btn) => {
+        if (!isVisibleInteractiveControl(btn) || isExcludedOrderingNode(btn)) return false;
+        const label = dom.normalizeWhitespace(btn.getAttribute('aria-label') || '');
+        return REORDER_ARIA_RE.test(label);
       }
-      candidates = parents;
+    );
+    const reorderRows = [];
+    for (const btn of reorderButtons) {
+      const row = btn.closest('li, [role="listitem"], [draggable="true"], [aria-roledescription="sortable"], div');
+      if (
+        row &&
+        row !== container &&
+        !isExcludedOrderingNode(row) &&
+        !row.querySelector(RICH_EDITOR_SELECTOR) &&
+        !reorderRows.includes(row)
+      ) {
+        reorderRows.push(row);
+      }
+    }
+
+    // 3. Explicit rank <select> controls outside toolbars & static prompt content
+    const allSelects = Array.from(container.querySelectorAll('select')).filter(
+      (sel) => isVisibleInteractiveControl(sel) && !isExcludedOrderingNode(sel)
+    );
+    const rankSelects = allSelects.filter(isRankSelectControl);
+    const rankRows = [];
+    if (rankSelects.length >= 2) {
+      for (const sel of rankSelects) {
+        const row = sel.closest('li, [role="listitem"], [draggable="true"], [aria-roledescription="sortable"], div') || sel;
+        if (
+          row !== container &&
+          !isExcludedOrderingNode(row) &&
+          !row.querySelector(RICH_EDITOR_SELECTOR) &&
+          !rankRows.includes(row)
+        ) {
+          rankRows.push(row);
+        }
+      }
+    }
+
+    // 4. Explicit ordering testId zone (never matching static prompt lists inside cml-viewer / .rc-CML)
+    const sortableZone = findSortableZone(container);
+    let zoneCandidates = [];
+    if (sortableZone) {
+      const rawZoneItems = Array.from(
+        sortableZone.querySelectorAll('[aria-roledescription="sortable"], [draggable="true"], li, [role="listitem"]')
+      ).filter((el) => isVisibleInteractiveControl(el) && !isExcludedOrderingNode(el) && !el.querySelector(RICH_EDITOR_SELECTOR));
+      zoneCandidates = filterLeafElements(rawZoneItems);
+      if (zoneCandidates.length < 2) {
+        const zoneSelects = Array.from(sortableZone.querySelectorAll('select')).filter(
+          (sel) => isVisibleInteractiveControl(sel) && !isExcludedOrderingNode(sel)
+        );
+        const parents = [];
+        for (const ctrl of zoneSelects) {
+          const row = ctrl.closest('li, [role="listitem"], div') || ctrl;
+          if (row !== container && !isExcludedOrderingNode(row) && !parents.includes(row)) {
+            parents.push(row);
+          }
+        }
+        zoneCandidates = parents;
+      }
+    }
+
+    let candidates = [];
+    if (sortableItems.length >= 2) {
+      candidates = sortableItems;
+    } else if (reorderRows.length >= 2) {
+      candidates = reorderRows;
+    } else if (rankRows.length >= 2) {
+      candidates = rankRows;
+    } else if (zoneCandidates.length >= 2) {
+      candidates = zoneCandidates;
     }
 
     if (candidates.length < 2) return null;
@@ -208,27 +430,37 @@
 
   function detectCodeOrLab(container) {
     const dom = getDom();
-    const monaco = container.querySelector('.monaco-editor');
-    const codeMirror = container.querySelector('.CodeMirror');
-    const labIframe = container.querySelector(
-      'iframe[src*="labs.coursera.org"], iframe[src*="jupyter"]'
-    );
+    const monaco = Array.from(container.querySelectorAll('.monaco-editor')).find(
+      (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
+    ) || null;
+    const codeMirror = Array.from(container.querySelectorAll('.CodeMirror')).find(
+      (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
+    ) || null;
+    const labIframe = Array.from(
+      container.querySelectorAll('iframe[src*="labs.coursera.org"], iframe[src*="jupyter"]')
+    ).find((el) => !isInsideToolbar(el)) || null;
     const isCodeContainer =
       (container.matches && container.matches('.rc-CodeBlock, [data-testid="code-block-container"]')) ||
       Boolean(container.querySelector('.rc-CodeBlock, [data-testid="code-block-container"]'));
-    const codeTextarea = isCodeContainer ? container.querySelector('textarea') : null;
+    const codeTextarea = isCodeContainer
+      ? Array.from(container.querySelectorAll('textarea')).find(
+          (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
+        ) || null
+      : null;
 
     if (!monaco && !codeMirror && !labIframe && !codeTextarea) return null;
 
     const isLab = Boolean(labIframe);
-    const codeEl = container.querySelector('pre code, pre, .CodeMirror-code, .view-lines');
+    const codeEl = Array.from(container.querySelectorAll('pre code, pre, .CodeMirror-code, .view-lines')).find(
+      (el) => !isInsideToolbar(el)
+    );
     const starterCode = codeEl
       ? (codeEl.innerText || codeEl.textContent || '').trim()
       : (codeTextarea ? (codeTextarea.value || '').trim() : '');
 
     let languageHint = '';
     const langNode = container.querySelector('[data-language], [class*="language-"]');
-    if (langNode) {
+    if (langNode && !isInsideToolbar(langNode)) {
       languageHint = langNode.getAttribute('data-language') || '';
       if (!languageHint) {
         const match = (langNode.className || '').match(/language-([a-z0-9_+-]+)/i);
@@ -246,24 +478,38 @@
     };
   }
 
-  function detectEssayOrDiscussion(container) {
-    const dom = getDom();
-    const richEditor = container.querySelector(
-      '[contenteditable="true"], .ProseMirror, .ql-editor'
-    );
-    const largeTextarea = Array.from(container.querySelectorAll('textarea')).find((ta) => {
-      const rows = parseInt(ta.getAttribute('rows') || '0', 10);
-      return rows >= 4 || (ta.clientHeight && ta.clientHeight >= 100);
+  function findRichEditors(container) {
+    const raw = Array.from(container.querySelectorAll(RICH_EDITOR_SELECTOR));
+    const valid = raw.filter((el) => {
+      if (!isVisibleInteractiveControl(el) || isInsideToolbar(el)) return false;
+      const role = el.getAttribute ? el.getAttribute('role') : '';
+      if (role === 'combobox' || role === 'listbox') return false;
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return false;
+      if (typeof el.closest === 'function' && el.closest('.mq-editable-field')) return false;
+      if (el.getAttribute && el.getAttribute('contenteditable') === 'false') return false;
+      return true;
     });
+    // Keep outermost editable node when nested editable spans exist inside a rich editor
+    return valid.filter(
+      (el) => !valid.some((other) => other !== el && typeof other.contains === 'function' && other.contains(el))
+    );
+  }
 
-    const isDiscussion = Boolean(
-      container.matches('[data-testid="discussion-prompt"], .rc-DiscussionPrompt') ||
+  function detectRichTextEditor(container) {
+    const editors = findRichEditors(container);
+    return editors[0] || null;
+  }
+
+  function isDiscussionContainer(container) {
+    return Boolean(
+      (container.matches && container.matches('[data-testid="discussion-prompt"], .rc-DiscussionPrompt')) ||
       container.querySelector('[data-testid="discussion-prompt"], .rc-DiscussionPrompt')
     );
+  }
 
-    if (!richEditor && !largeTextarea && !isDiscussion) return null;
-
-    const elements = [richEditor, largeTextarea].filter(Boolean);
+  function buildEssayOrDiscussion(container, elements) {
+    const dom = getDom();
+    const isDiscussion = isDiscussionContainer(container);
     const rubricEl = container.querySelector('[data-testid*="rubric"], .rc-Rubric');
     const wordLimitEl = container.querySelector('[data-testid*="word-limit"], [class*="wordCount"]');
 
@@ -276,12 +522,32 @@
     };
   }
 
-  function detectMathQuestion(container) {
+  function detectEssayOrDiscussion(container) {
+    const richEditor = detectRichTextEditor(container);
+    const largeTextarea = Array.from(container.querySelectorAll('textarea')).find((ta) => {
+      if (!isVisibleInteractiveControl(ta) || isInsideToolbar(ta)) return false;
+      const rows = parseInt(ta.getAttribute('rows') || '0', 10);
+      return rows >= 3 || (ta.clientHeight && ta.clientHeight >= 60);
+    });
+
+    const isDiscussion = isDiscussionContainer(container);
+
+    if (!richEditor && !largeTextarea && !isDiscussion) return null;
+
+    const elements = [richEditor, largeTextarea].filter(Boolean);
+    return buildEssayOrDiscussion(container, elements);
+  }
+
+  function detectMathQuestion(container, options = {}) {
     const dom = getDom();
-    const mathQuill = Array.from(container.querySelectorAll('.mq-editable-field'));
-    const mathTestIdInputs = Array.from(
-      container.querySelectorAll('[data-testid*="math"] input, [data-testid*="math"] textarea')
+    const mathQuill = Array.from(container.querySelectorAll('.mq-editable-field')).filter(
+      (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
     );
+    const mathTestIdInputs = options.mathQuillOnly
+      ? []
+      : Array.from(
+          container.querySelectorAll('[data-testid*="math"] input, [data-testid*="math"] textarea')
+        ).filter((el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el));
 
     if (mathQuill.length === 0 && mathTestIdInputs.length === 0) return null;
 
@@ -302,9 +568,12 @@
 
   function extractContainerQuestion(container) {
     const dom = getDom();
+    const testId = ((container.getAttribute && container.getAttribute('data-testid')) || '').toLowerCase();
 
     // 1. Single-choice (radio)
-    const radios = Array.from(container.querySelectorAll('input[type="radio"]'));
+    const radios = Array.from(container.querySelectorAll('input[type="radio"]')).filter(
+      (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
+    );
     if (radios.length > 0) {
       return {
         type: 'single_choice',
@@ -315,7 +584,9 @@
     }
 
     // 2. Multi-choice (checkbox)
-    const checkboxes = Array.from(container.querySelectorAll('input[type="checkbox"]'));
+    const checkboxes = Array.from(container.querySelectorAll('input[type="checkbox"]')).filter(
+      (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
+    );
     if (checkboxes.length > 0) {
       return {
         type: 'multi_choice',
@@ -325,7 +596,39 @@
       };
     }
 
-    // 3. Ordering / Ranking (checked before dropdown because ordering widgets may use rank <select>s)
+    // 3. Explicit Coursera RichTextQuestion routing (e.g. part-Submission_RichTextQuestion)
+    const richEditor = detectRichTextEditor(container);
+    if (testId.includes('richtextquestion')) {
+      const elements = richEditor
+        ? [richEditor]
+        : Array.from(container.querySelectorAll('textarea')).filter(
+            (ta) => isVisibleInteractiveControl(ta) && !isInsideToolbar(ta)
+          );
+      return buildEssayOrDiscussion(container, elements);
+    }
+
+    // 4. Code block / Lab
+    const codeOrLab = detectCodeOrLab(container);
+    if (codeOrLab) return codeOrLab;
+
+    // 5. MathQuill custom math widget (checked before generic rich-text detection because MathQuill uses editable elements)
+    const mathQuillQ = detectMathQuestion(container, { mathQuillOnly: true });
+    if (mathQuillQ) return mathQuillQ;
+
+    // 6. Visible rich-text editor -> essay / discussion BEFORE checking ordering, dropdown, math, or short_answer
+    if (richEditor) {
+      return buildEssayOrDiscussion(container, [richEditor]);
+    }
+
+    // 7. Standard math input ([data-testid*="math"] input/textarea)
+    const mathQ = detectMathQuestion(container);
+    if (mathQ) return mathQ;
+
+    // 8. Essay / Discussion via large textarea or discussion prompt
+    const essayOrDisc = detectEssayOrDiscussion(container);
+    if (essayOrDisc) return essayOrDisc;
+
+    // 9. Ordering / Ranking (checked before dropdown because ordering widgets may use rank <select>s)
     const ordering = detectOrderingItems(container);
     if (ordering) {
       return {
@@ -336,11 +639,17 @@
       };
     }
 
-    // 4. Dropdown (<select> or ARIA combobox/listbox)
-    const selects = Array.from(container.querySelectorAll('select'));
+    // 10. Dropdown (<select> or ARIA combobox/listbox), excluding editor toolbar/hidden controls
+    const isGenuineDropdownControl = (el) =>
+      isVisibleInteractiveControl(el) &&
+      !isInsideToolbar(el) &&
+      !(typeof el.closest === 'function' && el.closest(RICH_EDITOR_SELECTOR));
+
+    const selects = Array.from(container.querySelectorAll('select')).filter(isGenuineDropdownControl);
     const ariaDropdowns = Array.from(
       container.querySelectorAll('[role="combobox"], [role="listbox"]')
-    );
+    ).filter(isGenuineDropdownControl);
+
     const dropdownEls = selects.length > 0 ? selects : ariaDropdowns;
     if (dropdownEls.length > 0) {
       const fields = dropdownEls.map((el, idx) => ({
@@ -359,22 +668,10 @@
       };
     }
 
-    // 5. Code block / Lab
-    const codeOrLab = detectCodeOrLab(container);
-    if (codeOrLab) return codeOrLab;
-
-    // 6. Math widget
-    const mathQ = detectMathQuestion(container);
-    if (mathQ) return mathQ;
-
-    // 7. Essay / Discussion
-    const essayOrDisc = detectEssayOrDiscussion(container);
-    if (essayOrDisc) return essayOrDisc;
-
-    // 8. Short answer (single or multi-blank text/number/short textarea)
+    // 11. Short answer (single or multi-blank text/number/short textarea)
     const textInputs = Array.from(
       container.querySelectorAll('input[type="text"], input[type="number"], input:not([type]), textarea')
-    );
+    ).filter((el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el));
     if (textInputs.length > 0) {
       const fields = textInputs.map((el, idx) => ({
         fieldIndex: idx,
@@ -442,7 +739,7 @@
 
     counts.select = container.querySelectorAll('select').length;
     counts.combobox = container.querySelectorAll('[role="combobox"]').length;
-    counts.contenteditable = container.querySelectorAll('[contenteditable="true"]').length;
+    counts.contenteditable = container.querySelectorAll('[contenteditable]:not([contenteditable="false"])').length;
     counts.iframe = container.querySelectorAll('iframe').length;
     return counts;
   }
@@ -493,7 +790,7 @@
     });
 
     const candidates = document.querySelectorAll(
-      'input, textarea, select, [contenteditable="true"], [role="combobox"]'
+      'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="combobox"]'
     );
     const seenUnmatched = new Set();
     const samples = [];
