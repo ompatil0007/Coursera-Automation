@@ -316,3 +316,109 @@ sequenceDiagram
 | **Low** | [content.js:112-133](file:///p:/Coursera%20Automation/content.js#L112-L133) | **Mutually Exclusive Container Types & Unsupported Widgets:** Mixed containers (e.g., radio + text input) drop the secondary input type. `<select>` dropdowns, drag-and-drop, and code/file-upload questions are not supported. |
 | **Low** | [options.js:90-94](file:///p:/Coursera%20Automation/options.js#L90-L94) | **Reset Clears API Keys:** Clicking **Reset to Defaults** overwrites `geminiApiKey`, `geminiBackupApiKey`, and `groqApiKey` with `''` in `chrome.storage.local`. |
 | **Info** | [popup.html](file:///p:/Coursera%20Automation/popup.html) & [options.html](file:///p:/Coursera%20Automation/options.html) | **No Backup Key Test Button:** Both UIs provide a **Test** button in the popup only for the primary key, not for `geminiBackupApiKey`. |
+
+
+---
+
+## 6. Deep-Dive Tech Stack & Technologies Used (Learning Guide)
+
+This project is a masterclass in **zero-dependency browser engineering**. Below is every technology, web standard, Chrome API, and JavaScript pattern used, along with *why* it was chosen and *how* it works.
+
+### 6.1 Chrome Extensions Manifest V3 (MV3)
+- **Service Worker (`background.js`) vs. Persistent Background Page (MV2):** MV3 replaces always-on background pages with an event-driven service worker. Chrome spins up `background.js` when a message (`SOLVE_QUESTIONS`, `TEST_API_KEY`) or lifecycle event (`onInstalled`) arrives, and terminates it when idle. Because there is no `window` or DOM in a service worker, `background.js` uses `importScripts('defaults.js')` (classic worker script loading) and `globalThis` instead of `window`.
+- **Isolated Worlds (`content.js`):** Content scripts run in an *Isolated World*—they share the exact same **DOM** as Coursera's page, so `document.querySelectorAll()` and `.click()` affect the real page, **but** they have a separate JavaScript `window` scope. Coursera's page scripts cannot read `window.__courseraQuizSolverLoaded` or `chrome.runtime`, and `content.js` cannot directly read Coursera's React state variables—which is why `setNativeValue()` and synthetic DOM events are required.
+- **Extension Origin Pages (`popup.html`, `options.html`):** Served from `chrome-extension://<extension-id>/`. They have full access to `chrome.storage`, `chrome.tabs`, `chrome.scripting`, and `chrome.runtime` APIs, but cannot directly touch a web page's DOM without messaging `content.js` or injecting a script.
+- **Cross-Context Messaging (`chrome.runtime.sendMessage` / `chrome.tabs.sendMessage`):** Messages are structured-cloned (JSON-like) across process/context boundaries. DOM elements (`HTMLInputElement`) **cannot** be sent over `sendMessage`, which is why `content.js` strips `elements` before sending `payload` to `background.js`. Returning `true` from `onMessage.addListener` tells Chrome to keep the async `sendResponse` callback alive until the `Promise` settles.
+- **Programmatic Injection (`chrome.scripting.executeScript`):** Declarative `content_scripts` in `manifest.json` only inject on *new* page loads after the extension is installed. `popup.js` catches `tabs.sendMessage` failures on pre-existing tabs and uses `chrome.scripting.executeScript` to inject `content.js` on demand.
+
+### 6.2 JavaScript Patterns & Web Platform APIs
+- **UMD (Universal Module Definition) IIFE (`defaults.js`):**
+  ```js
+  (function (root) { ... })(typeof globalThis !== 'undefined' ? globalThis : this);
+  ```
+  Allows one file (`defaults.js`) to work seamlessly in four environments: Service Worker (`globalThis`), Popup (`window`), Options (`window`), and Node.js (`module.exports`).
+- **Native Property Descriptor Trick (`setNativeValue` in `content.js`):**
+  React wraps `<input>` and `<textarea>` elements with an internal `_valueTracker` and overrides the instance's `value` setter to ignore programmatic `el.value = "x"` assignments. By calling `Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value)` and then dispatching bubbling `input` and `change` `Event`s, React sees the native DOM value change and syncs its component state.
+- **`CSS.escape()` (`getOptionLabel` in `content.js`):**
+  Coursera generates dynamic/complex `id` attributes (often containing colons, dots, or brackets like `:r1:` or `q[0]`). Passing an unescaped ID into `label[for="..."]` would throw a `DOMException` (`SyntaxError`). `CSS.escape(input.id)` safely escapes special selector characters.
+- **`Fetch API` + `encodeURIComponent` (`background.js`):**
+  Standard Promise-based HTTP client available in Service Workers (replacing legacy `XMLHttpRequest`). `encodeURIComponent()` ensures model names and API keys cannot break URL query/path parsing.
+- **Defensive JSON Extraction (`extractJsonFromText` in `background.js`):**
+  LLMs occasionally wrap JSON in `` ```json ... ``` `` fences or add conversational text even when instructed not to. Combining regex fence-stripping with `{ ... }` boundary slicing makes parsing resilient.
+
+### 6.3 Modern HTML5 & CSS3 UI Engineering (`popup.html`, `options.html`, `#cqs-toast`)
+- **CSS Custom Properties (`:root` variables):** Centralizes the dark theme palette (`--bg`, `--surface`, `--border`, `--border-focus`, `--accent-1..3`, `--success`, `--error`).
+- **Glassmorphism:** Combines semi-transparent `rgba(...)` backgrounds, `backdrop-filter: blur(14px)` / `blur(16px)`, and subtle `1px solid rgba(148, 163, 184, 0.14)` borders over radial-gradient ambient glows.
+- **CSS Animations (`@keyframes`):**
+  - `fadeSlideUp`: Staggered entrance (`animation-delay: 0.05s`, `0.1s`, `0.15s`) for header, CTA button, card, and footer.
+  - `pulseDot`: Breathing green indicator on the `Ready` chip.
+  - `shimmer`: Pseudo-element (`::after`) skewed light sweep across `.btn-solve` on hover.
+  - `spin`: Pure-CSS border spinner toggled by adding `.loading` to `#solveQuizBtn`.
+- **Accessible Segmented Control:** Uses `role="tablist"` with `data-provider` buttons in a 2-column CSS Grid (`grid-template-columns: 1fr 1fr`).
+- **Inline SVG Icons:** Zero external icon fonts or network requests—eye icons, Gemini sparkle, Groq bolt, and solve icon are embedded as lightweight inline `<svg>` elements.
+
+---
+
+## 7. Function-by-Function Implementation Reference
+
+### 7.1 `defaults.js`
+| Symbol | How It Is Implemented |
+| :--- | :--- |
+| `GROQ_MODELS` / `GEMINI_MODELS` | Arrays of `{ id, label }` objects consumed by `populateModels()` (`popup.js`) and `populateSelect()` (`options.js`). |
+| `DEFAULT_SETTINGS` | Plain object defining the 6 `chrome.storage.local` keys and their initial values. |
+| `validateApiKey(provider, key)` | Trims input, checks non-empty, enforces `gsk_` prefix for `groq` and `AIza` or `AQ.` prefix for `gemini`, returning `{ valid: boolean, error?: string }`. |
+
+### 7.2 `background.js`
+| Function / Listener | How It Is Implemented |
+| :--- | :--- |
+| `getSettings()` | Calls `chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS))` and merges with `{ ...DEFAULT_SETTINGS, ...stored }` so missing keys always have safe defaults. |
+| `onInstalled` listener | Reads current storage; writes default values only for keys that are `undefined` or `''`, preserving existing user configuration on extension updates. |
+| `buildQuizPrompt(questions)` | Maps each question into a numbered block (`Question 0 (type: ...)`), formats choice options with `[0]`, `[1]` indices, and appends strict JSON schema instructions. |
+| `extractJsonFromText(raw)` | Strips optional markdown code fences, attempts `JSON.parse()`, and on failure slices between the first `{` and last `}` before retrying `JSON.parse()`. |
+| `callGroq(apiKey, model, prompt)` | `POST`s OpenAI-compatible chat completions payload (`temperature: 0.1`, system + user messages) with `Bearer` auth; extracts `data.choices[0].message.content` and parses JSON. |
+| `callGemini(apiKey, model, prompt)` | `POST`s to Gemini `generateContent` endpoint with `generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }`; extracts `data.candidates[0].content.parts[0].text` and parses JSON. |
+| `callGeminiWithFailover(keys, model, prompt)` | Loops through valid Gemini keys sequentially; catches any error from `callGemini()`, logs a `console.warn`, and tries the next key; throws `lastError` if all fail. |
+| `solveQuestions(questions)` | Loads settings, builds prompt, validates key(s) via `validateApiKey()`, routes to `callGroq` or `callGeminiWithFailover`, asserts `Array.isArray(parsed.answers)`, and returns `{ answers, provider, model }`. |
+| `testApiKey(provider, apiKey)` | Validates key format locally, then sends an authenticated `GET` to `/v1/models` (Groq) or `/v1beta/models` (Gemini) to verify live key acceptance. |
+| `onMessage` listener | Dispatches `SOLVE_QUESTIONS` and `TEST_API_KEY`, returning `true` to support async `Promise` resolution via `sendResponse`. |
+
+### 7.3 `content.js`
+| Function / Listener | How It Is Implemented |
+| :--- | :--- |
+| `showToast(text, type)` | Lazily creates `#cqs-toast` on `document.body` with inline glassmorphic CSS and `z-index: 2147483647`, sets gradient by `type`, sets `textContent`, and schedules fade-out after 5s via `window.__cqsToastTimer`. |
+| `cleanText(el)` | Reads `el?.innerText \|\| el?.textContent \|\| ''`, collapses whitespace (`/\s+/g`) to single spaces, and trims. |
+| `findQuestionContainers()` | Iterates 4 CSS selectors in priority order, filters to elements containing form inputs, stops at the first matching selector, and strips nested containers (`!found.some(other => other !== el && other.contains(el))`). |
+| `extractPrompt(container, inputs)` | Clones container, deletes nested `input`/`label`/`radiogroup`/`group` elements containing inputs, reads `cleanText(clone)`, and falls back to CML/heading selectors, `aria-label`, or `'Question'`. |
+| `getOptionLabel(input)` | Resolves option text from `input.closest('label')`, `label[for="${CSS.escape(input.id)}"]`, or `input.parentElement`. |
+| `extractQuestions()` | Maps each container into `{ type, prompt, options, elements }` classified by `radios` (`single_choice`), `checkboxes` (`multi_choice`), or `textInputs` (`text`). |
+| `setNativeValue(el, value)` | Calls native `HTMLInputElement`/`HTMLTextAreaElement` `value` setter via `Object.getOwnPropertyDescriptor` and dispatches bubbling `input` and `change` events. |
+| `selectInput(input, shouldCheck)` | Skips if `input.checked === shouldCheck`; clicks `input`; if state didn't change, forces `input.checked = shouldCheck` and dispatches bubbling `input` and `change` events. |
+| `applyAnswers(questions, answers)` | Iterates returned answers, applies single radio click, syncs all checkboxes in `multi_choice` against `new Set(selectedIndices)`, or fills `q.elements[0]` for `text`. |
+| `solveCurrentQuiz()` | Orchestrates extraction -> info toast -> `SOLVE_QUESTIONS` message -> `applyAnswers` -> success/error toast -> returns summary object to `popup.js`. |
+| `onMessage` listener | Listens for `SOLVE_CURRENT_QUIZ`, runs `solveCurrentQuiz()`, and returns `true` for async `sendResponse`. |
+
+### 7.4 `popup.js` & `options.js`
+| Function / Handler | How It Is Implemented |
+| :--- | :--- |
+| `wirePasswordToggle(btn, input)` (`popup.js`) | Flips `input.type` between `'password'` and `'text'` and highlights the eye icon (`#a5b4fc`). (`options.js` does the same via `.eye-btn[data-target]`). |
+| `populateModels()` / `populateSelect()` | Clears `<select>`, creates `<option>` elements safely via `document.createElement('option')`, and selects the saved model (or falls back to index `0`). |
+| `syncUiFromSettings()` (`popup.js`) | Updates segmented button `.active` state, key label/placeholder/value, `#backupKeyField` visibility, and model dropdown for the active provider. |
+| `solveQuizBtn` click (`popup.js`) | Locks UI, validates active Coursera tab, sends `SOLVE_CURRENT_QUIZ` with `chrome.scripting.executeScript` fallback, displays result in `#statusBox`, and unlocks UI in `finally`. |
+| `saveBtn` / `resetBtn` (`options.js`) | `saveBtn` validates any non-empty keys and writes all 6 settings; `resetBtn` writes `{ ...DEFAULT_SETTINGS }` and reloads the form. |
+
+---
+
+## 8. Feature Extension & Roadmap Playbook (How to Add New Features)
+
+Because the codebase has clean separation of concerns, new features map predictably to specific files:
+
+| Feature You Want to Add | Files to Modify | Exact Implementation Blueprint |
+| :--- | :--- | :--- |
+| **1. Fix Reload Injection Bug** | `content.js`, `popup.js` | Instead of an early `return` on `window.__courseraQuizSolverLoaded`, store the message listener reference or use a `chrome.runtime.connect` / ping check; or remove the guard around `onMessage` by storing a cleanup function `window.__cqsCleanup?.()` before re-registering the listener. |
+| **2. Floating In-Page "Solve" Button** | `content.js` | Create a floating button (`#cqs-fab`) inside `content.js` (e.g., bottom-left or bottom-right above `#cqs-toast`) that calls `solveCurrentQuiz()` directly on click, so users don't have to open the toolbar popup. |
+| **3. `<select>` Dropdown & Multi-Blank Text Support** | `content.js`, `background.js` | In `extractQuestions()`, detect `container.querySelectorAll('select')` (extract `option` text as `options` and set `el.value` + `change` event in `applyAnswers()`). For multi-blank `text` containers, treat each text input as a separate sub-question or return `textAnswers: [...]`. |
+| **4. Request Timeout (`AbortController`)** | `background.js` | Wrap `fetch()` calls in `callGroq()` and `callGemini()` with `const ctrl = new AbortController(); setTimeout(() => ctrl.abort(), 30000);` and pass `signal: ctrl.signal` so stalled API calls fail cleanly instead of hanging the popup. |
+| **5. Show AI Explanations / Confidence** | `background.js`, `content.js` | Extend the JSON schema in `buildQuizPrompt()` with `"explanation": "<short reason>"`. In `applyAnswers()`, inject a small collapsible badge/tooltip inside each `container` showing the AI's reasoning right next to the question. |
+| **6. Keyboard Shortcut (`Ctrl+Shift+S`)** | `manifest.json`, `background.js` | Add `"commands": { "solve-quiz": { "suggested_key": { "default": "Ctrl+Shift+S" }, "description": "Solve current Coursera quiz" } }` to `manifest.json`, and listen to `chrome.commands.onCommand` in `background.js` to send `SOLVE_CURRENT_QUIZ` to the active tab. |
+| **7. Smart Failover (Quota/429 Only)** | `background.js` | Attach HTTP `status` to thrown errors in `callGemini()` (e.g., `err.status = response.status`), and only fail over in `callGeminiWithFailover()` for `429`, `401`, `403`, or `5xx` errors—surfacing `400` bad-request errors immediately. |
+| **8. Custom System Prompt / Temperature** | `defaults.js`, `options.html`, `options.js`, `background.js` | Add `temperature: 0.1` and `customInstructions: ''` to `DEFAULT_SETTINGS`, add form inputs in `options.html`/`options.js`, and read them in `buildQuizPrompt()` / `callGroq()` / `callGemini()`. |
