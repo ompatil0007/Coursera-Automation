@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Coursera Quiz Solver",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "AI-powered Coursera quiz assistant using Groq and Gemini",
   "author": "Om Patil (ompatil0007)",
   "icons": {
@@ -52,5 +52,14 @@
   "options_ui": {
     "page": "options.html",
     "open_in_tab": false
+  },
+  "commands": {
+    "solve-current-quiz": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+S",
+        "mac": "Command+Shift+S"
+      },
+      "description": "Solve the active Coursera quiz page"
+    }
   }
 }

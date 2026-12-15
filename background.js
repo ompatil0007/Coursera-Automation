@@ -4,6 +4,25 @@ const { DEFAULT_SETTINGS, validateApiKey } = CourseraSolverDefaults;
 const { promptBuilder, responseParser } = CQS_BG;
 
 const FAILOVER_ELIGIBLE_STATUSES = new Set([429, 401, 403, 500, 502, 503, 504]);
+const CONTENT_SCRIPT_FILES = [
+  'content/dom_utils.js',
+  'content/extractors.js',
+  'content/injectors.js',
+  'content.js'
+];
+
+function isCourseraUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'coursera.org' || parsed.hostname.endsWith('.coursera.org'))
+    );
+  } catch {
+    return false;
+  }
+}
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
@@ -174,8 +193,10 @@ async function solveQuestions(questions) {
 
   const mergedByIndex = new Map();
 
+  const includeReasoning = Boolean(settings.includeReasoning);
+
   for (const batch of batches) {
-    const prompt = promptBuilder.buildQuizPrompt(batch);
+    const prompt = promptBuilder.buildQuizPrompt(batch, { includeReasoning });
     const parsed = provider === 'groq'
       ? await callGroq(settings.groqApiKey.trim(), model, prompt, timeoutMs)
       : await callGeminiWithFailover(candidateGeminiKeys, model, prompt, timeoutMs);
@@ -249,3 +270,31 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   return false;
 });
+
+async function handleSolveCommand() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || typeof tab.id !== 'number' || !isCourseraUrl(tab.url)) {
+    return;
+  }
+
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
+  } catch {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: CONTENT_SCRIPT_FILES
+    });
+    await chrome.tabs.sendMessage(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
+  }
+}
+
+if (chrome.commands && chrome.commands.onCommand) {
+  chrome.commands.onCommand.addListener(async (command) => {
+    if (command !== 'solve-current-quiz') return;
+    try {
+      await handleSolveCommand();
+    } catch (err) {
+      console.warn('Keyboard shortcut solve failed:', err && err.message ? err.message : err);
+    }
+  });
+}

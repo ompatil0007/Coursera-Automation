@@ -177,6 +177,20 @@
       return false;
     }
 
+    if (message.type === 'GET_DOM_DIAGNOSTICS') {
+      const extractors = window.CQS && window.CQS.extractors;
+      if (!extractors || typeof extractors.buildDiagnosticSnapshot !== 'function') {
+        sendResponse({ ok: false, error: 'Extension modules not loaded.' });
+        return false;
+      }
+      try {
+        sendResponse({ ok: true, snapshot: extractors.buildDiagnosticSnapshot() });
+      } catch (err) {
+        sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to build diagnostics.' });
+      }
+      return false;
+    }
+
     return false;
   }
 

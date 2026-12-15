@@ -400,6 +400,11 @@ function createMockDomEnv() {
 
   const windowObj = {
     document,
+    location: {
+      pathname: '/learn/ml/exam/mock-quiz',
+      search: '?token=secret_query_token',
+      hash: '#secret-hash'
+    },
     Node: {
       DOCUMENT_POSITION_PRECEDING: 2,
       DOCUMENT_POSITION_FOLLOWING: 4
@@ -448,7 +453,7 @@ function createMockDomEnv() {
 // Test Suite
 // ============================================================================
 const tests = [
-  test('defaults.js preserves all 6 v3.2.0 keys + adds v4 keys + validates API keys', () => {
+  test('defaults.js preserves all 6 v3.2.0 keys + adds v4/v4.1 keys + validates API keys', () => {
     const defaults = require(path.join(ROOT, 'defaults.js'));
     const expectedKeys = [
       'llmProvider',
@@ -458,14 +463,17 @@ const tests = [
       'geminiBackupApiKey',
       'geminiModel',
       'requestTimeoutMs',
-      'maxCharsPerBatch'
+      'maxCharsPerBatch',
+      'includeReasoning'
     ];
+    assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 9);
     for (const k of expectedKeys) {
       assert.ok(Object.prototype.hasOwnProperty.call(defaults.DEFAULT_SETTINGS, k), `Missing key: ${k}`);
     }
     assert.strictEqual(defaults.DEFAULT_SETTINGS.llmProvider, 'gemini');
     assert.strictEqual(defaults.DEFAULT_SETTINGS.requestTimeoutMs, 30000);
     assert.strictEqual(defaults.DEFAULT_SETTINGS.maxCharsPerBatch, 14000);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.includeReasoning, false);
     assert.ok(Array.isArray(defaults.GROQ_MODELS) && defaults.GROQ_MODELS.length > 0);
     assert.ok(Array.isArray(defaults.GEMINI_MODELS) && defaults.GEMINI_MODELS.length > 0);
 
@@ -544,6 +552,9 @@ const tests = [
     ];
 
     const prompt = pb.buildQuizPrompt(questions);
+    assert.ok(!prompt.includes('"reasoning"'), 'Default prompt must omit reasoning field');
+    const promptWithReasoning = pb.buildQuizPrompt(questions, { includeReasoning: true });
+    assert.ok(promptWithReasoning.includes('"reasoning": "<1 short sentence>"'), 'Reasoning prompt must include reasoning schema field');
     for (let i = 0; i < questions.length; i++) {
       assert.ok(prompt.includes(`Question ${i} (type: ${questions[i].type}):`), `Missing header for Q${i}`);
     }
@@ -617,7 +628,8 @@ const tests = [
           orderedIndices: [2, 0, 1, 'bad'],
           mathAnswer: '  2x + 5  ',
           draftText: '  Essay draft  ',
-          codeText: '```python\n    def f():\n        return 1\n```'
+          codeText: '```python\n    def f():\n        return 1\n```',
+          reasoning: '  ' + 'R'.repeat(280) + '  '
         }
       ]
     });
@@ -632,26 +644,34 @@ const tests = [
     assert.strictEqual(item.mathAnswer, '2x + 5');
     assert.strictEqual(item.draftText, 'Essay draft');
     assert.strictEqual(item.codeText, '    def f():\n        return 1');
+    assert.strictEqual(item.reasoning.length, 240);
+    assert.strictEqual(item.reasoning, 'R'.repeat(240));
   }),
 
-  test('background.js handles selective failover, AbortController timeout, batching, and onInstalled', async () => {
-    // background.js tests: isFailoverEligible, selective failover, AbortController timeout, batching, onInstalled
+  test('background.js handles selective failover, AbortController timeout, batching, commands, and onInstalled', async () => {
+    // background.js tests: isFailoverEligible, selective failover, AbortController timeout, batching, commands, onInstalled
     const storageData = {
       llmProvider: 'gemini',
       geminiApiKey: 'AIzaPrimaryKey123',
       geminiBackupApiKey: 'AIzaBackupKey456',
       geminiModel: 'gemini-3.5-flash-lite',
       requestTimeoutMs: 50,
-      maxCharsPerBatch: 180
+      maxCharsPerBatch: 180,
+      includeReasoning: false
     };
     let onInstalledCb = null;
+    let onCommandCb = null;
     let fetchImpl = null;
+    let activeTab = { id: 77, url: 'https://www.coursera.org/learn/ml/exam/123' };
+    let tabSendImpl = async () => ({ ok: true });
+    let executedScripts = [];
 
     const bgContext = {
       console,
       setTimeout,
       clearTimeout,
       AbortController,
+      URL,
       URLSearchParams,
       encodeURIComponent,
       importScripts(...files) {
@@ -677,6 +697,26 @@ const tests = [
             },
             async set(obj) {
               Object.assign(storageData, obj);
+            }
+          }
+        },
+        tabs: {
+          async query() {
+            return activeTab ? [activeTab] : [];
+          },
+          async sendMessage(tabId, msg) {
+            return tabSendImpl(tabId, msg);
+          }
+        },
+        scripting: {
+          async executeScript(arg) {
+            executedScripts.push(arg);
+          }
+        },
+        commands: {
+          onCommand: {
+            addListener(cb) {
+              onCommandCb = cb;
             }
           }
         },
@@ -794,6 +834,74 @@ const tests = [
     await onInstalledCb();
     assert.strictEqual(storageData.geminiApiKey, 'AIzaKeepMe');
     assert.strictEqual(storageData.requestTimeoutMs, 30000);
+
+    // 7. chrome.commands.onCommand solve-current-quiz validates HTTPS Coursera + 4-file fallback
+    assert.strictEqual(typeof onCommandCb, 'function');
+    assert.strictEqual(bgContext.isCourseraUrl('https://www.coursera.org/learn/ml'), true);
+    assert.strictEqual(bgContext.isCourseraUrl('http://www.coursera.org/learn/ml'), false);
+    assert.strictEqual(bgContext.isCourseraUrl('https://evil.com/?coursera.org'), false);
+
+    let tabSendCalls = 0;
+    tabSendImpl = async () => {
+      tabSendCalls++;
+      return { ok: true };
+    };
+    activeTab = { id: 77, url: 'https://evil.com/quiz' };
+    await onCommandCb('solve-current-quiz');
+    assert.strictEqual(tabSendCalls, 0, 'Non-Coursera tab must be ignored cleanly');
+
+    activeTab = { id: 77, url: 'https://www.coursera.org/learn/ml/exam/123' };
+    await onCommandCb('unrelated-command');
+    assert.strictEqual(tabSendCalls, 0, 'Unrelated commands must be ignored');
+
+    let attempt = 0;
+    const sentCmdMsgs = [];
+    tabSendImpl = async (tabId, msg) => {
+      attempt++;
+      sentCmdMsgs.push({ tabId, msg });
+      if (attempt === 1) throw new Error('Receiving end does not exist');
+      return { ok: true };
+    };
+    await onCommandCb('solve-current-quiz');
+    assert.strictEqual(executedScripts.length, 1);
+    assert.strictEqual(executedScripts[0].target.tabId, 77);
+    assert.deepStrictEqual(
+      Array.from(executedScripts[0].files),
+      ['content/dom_utils.js', 'content/extractors.js', 'content/injectors.js', 'content.js']
+    );
+    assert.strictEqual(sentCmdMsgs.length, 2);
+    assert.strictEqual(sentCmdMsgs[1].tabId, 77);
+    assert.strictEqual(sentCmdMsgs[1].msg.type, 'SOLVE_CURRENT_QUIZ');
+
+    // 8. solveQuestions passes includeReasoning when enabled
+    storageData.includeReasoning = true;
+    let capturedPromptText = '';
+    fetchImpl = async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      capturedPromptText = body.contents[0].parts[0].text;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: JSON.stringify({ answers: [{ questionIndex: 0, selectedIndices: [0], reasoning: '  Because A is right.  ' }] }) }
+                  ]
+                }
+              }
+            ]
+          };
+        }
+      };
+    };
+    const reasoned = await bgContext.solveQuestions([
+      { questionIndex: 0, type: 'single_choice', prompt: 'Q0', options: ['A', 'B'] }
+    ]);
+    assert.ok(capturedPromptText.includes('"reasoning": "<1 short sentence>"'));
+    assert.strictEqual(reasoned.answers[0].reasoning, 'Because A is right.');
   }),
 
   test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener', () => {
@@ -1015,12 +1123,30 @@ const tests = [
           { questionIndex: 5, orderedIndices: [1, 0] },
           { questionIndex: 6, mathAnswer: '5x' },
           { questionIndex: 7, fieldValues: [{ fieldIndex: 0, value: '7' }], mathAnswer: '7' },
-          { questionIndex: 8, draftText: 'Line one\nLine two' },
+          { questionIndex: 8, draftText: 'Line one\nLine two', reasoning: 'Explains variance clearly.' },
           { questionIndex: 9, codeText: 'def add(a, b):\n    return a + b' },
           { questionIndex: 10, codeText: 'print("lab")' }
         ]
       };
     });
+
+    // Add unmatched inputs outside containers (including PII value & hidden inputs) to test diagnostics privacy
+    const unmatchedVisible = document.createElement('input');
+    unmatchedVisible.type = 'text';
+    unmatchedVisible.value = 'SECRET_USER_PII_VALUE';
+    unmatchedVisible.setAttribute('placeholder', 'Sensitive Placeholder');
+    unmatchedVisible.setAttribute('data-testid', 'extra-search');
+    document.body.appendChild(unmatchedVisible);
+
+    const unmatchedHidden = document.createElement('input');
+    unmatchedHidden.type = 'hidden';
+    unmatchedHidden.value = 'HIDDEN_TOKEN';
+    document.body.appendChild(unmatchedHidden);
+
+    const unmatchedAriaHidden = document.createElement('input');
+    unmatchedAriaHidden.type = 'text';
+    unmatchedAriaHidden.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(unmatchedAriaHidden);
 
     // Trigger SOLVE_CURRENT_QUIZ via registered message listener
     const listener = env.listeners[0];
@@ -1063,6 +1189,7 @@ const tests = [
     const q8Draft = solveResponse.draftItems.find((d) => d.questionIndex === 8);
     assert.strictEqual(q8Draft.type, 'essay');
     assert.strictEqual(q8Draft.canInsert, true);
+    assert.strictEqual(q8Draft.reasoning, 'Explains variance clearly.');
 
     const q9Draft = solveResponse.draftItems.find((d) => d.questionIndex === 9);
     assert.strictEqual(q9Draft.type, 'code_block');
@@ -1133,6 +1260,28 @@ const tests = [
     });
     assert.strictEqual(draftsRes.ok, true);
     assert.strictEqual(draftsRes.draftItems.length, 0, 'CLEAR_DRAFTS must clear stored drafts');
+
+    // Verify GET_DOM_DIAGNOSTICS synchronous IPC + privacy guarantees
+    let diagRes = null;
+    const isAsyncDiag = listener({ type: 'GET_DOM_DIAGNOSTICS' }, null, (r) => {
+      diagRes = r;
+    });
+    assert.strictEqual(isAsyncDiag, false, 'GET_DOM_DIAGNOSTICS must reply synchronously');
+    assert.strictEqual(diagRes.ok, true);
+    assert.strictEqual(diagRes.snapshot.urlPath, '/learn/ml/exam/mock-quiz');
+    assert.strictEqual(diagRes.snapshot.detectedCount, 11);
+    assert.strictEqual(diagRes.snapshot.typeBreakdown.ordering, 2);
+    assert.strictEqual(diagRes.snapshot.typeBreakdown.math, 2);
+    assert.strictEqual(diagRes.snapshot.containers.length, 11);
+    assert.strictEqual(diagRes.snapshot.containers[0].inputCounts.radio, 2);
+    assert.strictEqual(diagRes.snapshot.unmatchedInputs.count, 1);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(diagRes.snapshot.unmatchedInputs.samples)), [
+      { tagName: 'input', type: 'text', role: '', testId: 'extra-search' }
+    ]);
+    const diagJson = JSON.stringify(diagRes.snapshot);
+    assert.ok(!diagJson.includes('SECRET_USER_PII_VALUE'), 'Diagnostics must never leak input values');
+    assert.ok(!diagJson.includes('Sensitive Placeholder'), 'Diagnostics must never leak placeholders/text');
+    assert.ok(!diagJson.includes('secret_query_token'), 'Diagnostics must strip query params and hashes');
   })
 ];
 

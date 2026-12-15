@@ -38,6 +38,7 @@
   const clearDraftsBtn = document.getElementById('clearDraftsBtn');
   const draftsListEl = document.getElementById('draftsList');
   const openOptionsBtn = document.getElementById('openOptionsBtn');
+  const copyDiagnosticsBtn = document.getElementById('copyDiagnosticsBtn');
 
   let settings = { ...DEFAULT_SETTINGS };
   let activeTabId = null;
@@ -173,6 +174,13 @@
       noteEl.className = 'draft-note';
       noteEl.textContent = item.note;
       card.appendChild(noteEl);
+    }
+
+    if (typeof item.reasoning === 'string' && item.reasoning.trim()) {
+      const reasoningEl = document.createElement('div');
+      reasoningEl.className = 'draft-reasoning';
+      reasoningEl.textContent = item.reasoning.trim();
+      card.appendChild(reasoningEl);
     }
 
     const contentEl = document.createElement('pre');
@@ -372,6 +380,19 @@
     }
   });
 
+  async function sendTabMessageWithInject(tabId, message) {
+    try {
+      return await chrome.tabs.sendMessage(tabId, message);
+    } catch {
+      // Inject modular content scripts in manifest dependency order if tab pre-dated extension load
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: CONTENT_SCRIPT_FILES
+      });
+      return await chrome.tabs.sendMessage(tabId, message);
+    }
+  }
+
   solveQuizBtn.addEventListener('click', async () => {
     solveQuizBtn.disabled = true;
     solveQuizBtn.classList.add('loading');
@@ -391,18 +412,7 @@
       }
 
       activeTabId = tab.id;
-
-      let response;
-      try {
-        response = await chrome.tabs.sendMessage(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
-      } catch {
-        // Inject modular content scripts in manifest dependency order if tab pre-dated extension load
-        await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: CONTENT_SCRIPT_FILES
-        });
-        response = await chrome.tabs.sendMessage(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
-      }
+      const response = await sendTabMessageWithInject(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
 
       if (response && response.ok) {
         setStatus(buildSolveSummary(response), 'success');
@@ -416,6 +426,44 @@
       solveQuizBtn.disabled = false;
       solveQuizBtn.classList.remove('loading');
       solveBtnLabel.textContent = 'Solve This Quiz';
+    }
+  });
+
+  copyDiagnosticsBtn.addEventListener('click', async () => {
+    copyDiagnosticsBtn.disabled = true;
+    setStatus('Collecting DOM diagnostics...', 'info');
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || !tab.id) {
+        setStatus('No active browser tab found.', 'error');
+        return;
+      }
+      if (!isCourseraUrl(tab.url)) {
+        setStatus('Open an HTTPS Coursera quiz page first.', 'error');
+        return;
+      }
+
+      const res = await sendTabMessageWithInject(tab.id, { type: 'GET_DOM_DIAGNOSTICS' });
+      if (!res || !res.ok || !res.snapshot) {
+        setStatus((res && res.error) || 'Could not collect DOM diagnostics.', 'error');
+        return;
+      }
+
+      const copied = await copyText(JSON.stringify(res.snapshot, null, 2));
+      if (!copied) {
+        setStatus('Could not copy diagnostics to clipboard.', 'error');
+        return;
+      }
+
+      const detected = typeof res.snapshot.detectedCount === 'number' ? res.snapshot.detectedCount : 0;
+      const unmatched = res.snapshot.unmatchedInputs && typeof res.snapshot.unmatchedInputs.count === 'number'
+        ? res.snapshot.unmatchedInputs.count
+        : 0;
+      setStatus(`Copied DOM diagnostics (${detected} detected, ${unmatched} unmatched).`, 'success');
+    } catch (err) {
+      setStatus((err && err.message) || 'Failed to collect DOM diagnostics.', 'error');
+    } finally {
+      copyDiagnosticsBtn.disabled = false;
     }
   });
 

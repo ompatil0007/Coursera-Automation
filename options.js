@@ -14,6 +14,7 @@
   const groqModelEl = document.getElementById('groqModel');
   const requestTimeoutMsEl = document.getElementById('requestTimeoutMs');
   const maxCharsPerBatchEl = document.getElementById('maxCharsPerBatch');
+  const includeReasoningEl = document.getElementById('includeReasoning');
   const saveBtn = document.getElementById('saveBtn');
   const resetBtn = document.getElementById('resetBtn');
   const statusEl = document.getElementById('status');
@@ -78,6 +79,7 @@
     groqKeyEl.value = s.groqApiKey;
     requestTimeoutMsEl.value = String(s.requestTimeoutMs);
     maxCharsPerBatchEl.value = String(s.maxCharsPerBatch);
+    includeReasoningEl.checked = Boolean(s.includeReasoning);
     populateSelect(geminiModelEl, GEMINI_MODELS, s.geminiModel);
     populateSelect(groqModelEl, GROQ_MODELS, s.groqModel);
   }
@@ -140,7 +142,8 @@
       groqApiKey: groqKey,
       groqModel: groqModelEl.value,
       requestTimeoutMs: timeoutCheck.value,
-      maxCharsPerBatch: batchCheck.value
+      maxCharsPerBatch: batchCheck.value,
+      includeReasoning: Boolean(includeReasoningEl.checked)
     });
 
     showStatus('Settings saved successfully.', 'success');
