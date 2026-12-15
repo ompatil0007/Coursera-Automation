@@ -111,7 +111,7 @@
     };
   }
 
-  function handleInsertDraft(message) {
+  async function handleInsertDraft(message) {
     const injectors = window.CQS && window.CQS.injectors;
     if (!injectors) {
       return { ok: false, error: 'Extension modules not loaded.' };
@@ -132,15 +132,39 @@
       return { ok: false, error: err };
     }
 
-    const res = injectors.insertDraftContent(question, message.content);
-    if (res.ok) {
+    const res = await injectors.insertDraftContent(question, message.content);
+    if (res && res.ok) {
       showToast(`Inserted draft for item ${qIdx + 1}. Review before submitting.`, 'success');
       return { ok: true };
     }
 
-    const err = res.error || 'Failed to insert draft content.';
+    const err = (res && res.error) || 'Failed to insert draft content.';
     showToast(err, 'error');
     return { ok: false, error: err };
+  }
+
+  function runModuleAgent(agentKey, label, message, sendResponse) {
+    (async () => {
+      const agent = window.CQS && window.CQS[agentKey];
+      if (!agent || typeof agent.run !== 'function') {
+        const err = `${label} module not loaded.`;
+        showToast(err, 'error');
+        sendResponse({ ok: false, error: err });
+        return;
+      }
+      try {
+        const res = await agent.run(message);
+        const ok = Boolean(res && res.ok);
+        const toastMsg = (res && (res.message || res.error)) || (ok ? `${label} finished.` : `${label} did not complete.`);
+        showToast(toastMsg, ok ? 'success' : 'error');
+        sendResponse(res && typeof res === 'object' ? res : { ok: false, error: `Invalid ${label} response.` });
+      } catch (err) {
+        const errMsg = err && err.message ? err.message : `Unexpected error running ${label}.`;
+        showToast(errMsg, 'error');
+        sendResponse({ ok: false, error: errMsg });
+      }
+    })();
+    return true;
   }
 
   function handleMessage(message, _sender, sendResponse) {
@@ -158,12 +182,10 @@
     }
 
     if (message.type === 'INSERT_DRAFT') {
-      try {
-        sendResponse(handleInsertDraft(message));
-      } catch (err) {
-        sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to insert draft.' });
-      }
-      return false;
+      handleInsertDraft(message)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to insert draft.' }));
+      return true;
     }
 
     if (message.type === 'GET_LAST_DRAFTS') {
@@ -234,9 +256,10 @@
         return false;
       }
       const enabled = Boolean(message.enabled);
+      const opts = { fromBackground: Boolean(message.fromBackground) };
       const action = enabled
-        ? automator.startAutoAdvance()
-        : automator.stopAutoAdvance('Auto-Advance stopped.');
+        ? automator.startAutoAdvance(opts)
+        : automator.stopAutoAdvance(message.reason || 'Auto-Advance stopped.', opts);
       Promise.resolve(action)
         .then((res) => {
           sendResponse({
@@ -248,6 +271,46 @@
         .catch((err) => {
           sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to update Auto-Advance.' });
         });
+      return true;
+    }
+
+    if (message.type === 'AUTOPILOT_TICK') {
+      const automator = window.CQS && window.CQS.automator;
+      if (!automator) {
+        sendResponse({ ok: false, error: 'Course Automator module not loaded.' });
+        return false;
+      }
+      const status = typeof automator.getAutoAdvanceStatus === 'function'
+        ? automator.getAutoAdvanceStatus()
+        : { enabled: false };
+      if (!status.enabled) {
+        const action = typeof automator.resumeAutoAdvanceIfEnabled === 'function'
+          ? automator.resumeAutoAdvanceIfEnabled()
+          : Promise.resolve({ ok: true, resumed: false });
+        Promise.resolve(action)
+          .then((res) => sendResponse({ ok: true, ...(res || {}) }))
+          .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Autopilot tick failed.' }));
+        return true;
+      }
+      if (typeof automator.runAutoAdvanceStep === 'function') {
+        Promise.resolve(automator.runAutoAdvanceStep())
+          .then((res) => sendResponse({ ok: true, stepResult: res || null }))
+          .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Autopilot step failed.' }));
+        return true;
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 'RUN_AUTOPILOT_STEP') {
+      const automator = window.CQS && window.CQS.automator;
+      if (!automator || typeof automator.runAutoAdvanceStep !== 'function') {
+        sendResponse({ ok: false, error: 'Course Automator module not loaded.' });
+        return false;
+      }
+      Promise.resolve(automator.runAutoAdvanceStep())
+        .then((res) => sendResponse({ ok: true, result: res || null }))
+        .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Autopilot step failed.' }));
       return true;
     }
 
@@ -270,6 +333,75 @@
       return false;
     }
 
+    if (message.type === 'RUN_DIALOGUE_AGENT') {
+      return runModuleAgent('dialogueAgent', 'Dialogue Agent', message, sendResponse);
+    }
+
+    if (message.type === 'RUN_PEER_AGENT') {
+      return runModuleAgent('peerAgent', 'Peer Agent', message, sendResponse);
+    }
+
+    if (message.type === 'RUN_EMBEDDED_CODE_LOOP') {
+      (async () => {
+        const automator = window.CQS && window.CQS.automator;
+        if (!automator || typeof automator.runEmbeddedCodeLoop !== 'function') {
+          const err = 'Course Automator module not loaded.';
+          showToast(err, 'error');
+          sendResponse({ ok: false, status: 'failed', passed: false, attemptsUsed: 0, error: err });
+          return;
+        }
+        try {
+          const res = await automator.runEmbeddedCodeLoop(message);
+          const ok = Boolean(res && res.ok);
+          const toastMsg = (res && (res.message || res.error)) || (ok ? 'Embedded code loop finished.' : 'Embedded code loop did not complete.');
+          showToast(toastMsg, ok ? 'success' : 'error');
+          sendResponse(res && typeof res === 'object' ? res : { ok: false, status: 'failed', passed: false, attemptsUsed: 0, error: 'Invalid code loop response.' });
+        } catch (err) {
+          const errMsg = err && err.message ? err.message : 'Unexpected error running embedded code loop.';
+          showToast(errMsg, 'error');
+          sendResponse({ ok: false, status: 'failed', passed: false, attemptsUsed: 0, error: errMsg });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'EXPORT_ARCHIVE_VAULT') {
+      (async () => {
+        const archiveExporter = window.CQS && window.CQS.archiveExporter;
+        if (!archiveExporter || typeof archiveExporter.exportArchiveVault !== 'function') {
+          const err = 'Archive Exporter module not loaded.';
+          showToast(err, 'error');
+          sendResponse({ ok: false, error: err });
+          return;
+        }
+        try {
+          const res = await archiveExporter.exportArchiveVault(message);
+          if (!res || res.ok === false) {
+            const errMsg = (res && (res.error || res.message)) || 'Failed to export archive vault.';
+            showToast(errMsg, 'error');
+            sendResponse({ ok: false, error: errMsg });
+            return;
+          }
+          const filename = res.filename || '';
+          const fileCount = typeof res.fileCount === 'number' ? res.fileCount : 0;
+          const byteLength = typeof res.byteLength === 'number' ? res.byteLength : 0;
+          const successMsg = res.message || `Exported ${fileCount} file(s) to ${filename || 'archive vault'}.`;
+          showToast(successMsg, 'success');
+          sendResponse({
+            ok: true,
+            filename,
+            fileCount,
+            byteLength
+          });
+        } catch (err) {
+          const errMsg = err && err.message ? err.message : 'Unexpected error exporting archive vault.';
+          showToast(errMsg, 'error');
+          sendResponse({ ok: false, error: errMsg });
+        }
+      })();
+      return true;
+    }
+
     return false;
   }
 
@@ -282,9 +414,10 @@
       clearTimeout(window.__cqsToastTimer);
       window.__cqsToastTimer = null;
     }
-    if (window.CQS && window.CQS.automator && typeof window.CQS.automator.cleanup === 'function') {
-      window.CQS.automator.cleanup();
-    }
+    window.CQS?.dialogueAgent?.cleanup?.();
+    window.CQS?.peerAgent?.cleanup?.();
+    window.CQS?.archiveExporter?.cleanup?.();
+    window.CQS?.automator?.cleanup?.();
     chrome.runtime.onMessage.removeListener(handleMessage);
   };
 

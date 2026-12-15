@@ -13,8 +13,10 @@ const RUNTIME_FILES = [
   'background.js',
   'content.js',
   'popup.html',
+  'popup.css',
   'popup.js',
   'options.html',
+  'options.css',
   'options.js',
   'LICENSE'
 ];
@@ -34,6 +36,7 @@ const EXCLUDED_NAMES = new Set([
   'REVERSE_ENGINEER.md',
   'implementation_plan_v4_0_0.md',
   'implementation_plan_v4_2_0.md',
+  'implementation_plan_v5_0_0.md',
   'agent_context_technical_contracts.md',
   'remianing Testing courses coursera.txt'
 ]);
@@ -96,7 +99,7 @@ function validateManifestAndRuntimeFiles() {
   }
 
   // Additional explicit runtime files required by spec
-  const explicitRequired = ['defaults.js', 'popup.js', 'options.js'];
+  const explicitRequired = ['defaults.js', 'popup.css', 'popup.js', 'options.css', 'options.js'];
   for (const rel of explicitRequired) {
     manifestRefs.add(rel);
   }

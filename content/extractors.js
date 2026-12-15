@@ -68,6 +68,7 @@
     '[data-slate-editor="true"]',
     '.monaco-editor',
     '.CodeMirror',
+    '.cm-editor',
     '.mq-editable-field',
     '[data-testid*="order"]',
     '[aria-roledescription="sortable"]',
@@ -83,6 +84,38 @@
   function isInsidePromptContent(el) {
     if (!el || typeof el.closest !== 'function') return false;
     return Boolean(el.closest(PROMPT_CONTENT_SELECTOR));
+  }
+
+  function isExcludedPortalChrome(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const tag = cur.tagName ? cur.tagName.toUpperCase() : '';
+      if (tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'ASIDE') {
+        return true;
+      }
+      const role = cur.getAttribute ? (cur.getAttribute('role') || '').toLowerCase() : '';
+      if (role === 'navigation' || role === 'banner' || role === 'contentinfo') {
+        return true;
+      }
+      const id = typeof cur.id === 'string' ? cur.id : (cur.getAttribute ? cur.getAttribute('id') || '' : '');
+      if (id.startsWith('cqs-')) {
+        return true;
+      }
+      cur = cur.parentElement || (cur.parentNode && cur.parentNode.nodeType === 1 ? cur.parentNode : null);
+    }
+    return false;
+  }
+
+  function isHonorCodeCheckboxControl(el) {
+    if (!el || el.tagName !== 'INPUT') return false;
+    const type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+    if (type !== 'checkbox') return false;
+    const aria = ((el.getAttribute && el.getAttribute('aria-label')) || '').toLowerCase();
+    const tid = ((el.getAttribute && el.getAttribute('data-testid')) || '').toLowerCase();
+    const lbl = typeof el.closest === 'function' ? el.closest('label') : null;
+    const lblText = (lbl && lbl.textContent ? lbl.textContent : '').toLowerCase();
+    const combined = `${aria} ${tid} ${lblText}`;
+    return /honor\s*code|academic\s*integrity|understand.*submitting|agree\s+to\s+the/i.test(combined);
   }
 
   function isVisibleInteractiveControl(el) {
@@ -125,20 +158,7 @@
     return true;
   }
 
-  function findQuestionContainers() {
-    const matched = [];
-    const seen = new Set();
-
-    for (const sel of CONTAINER_SELECTORS) {
-      const nodes = document.querySelectorAll(sel);
-      for (const el of nodes) {
-        if (seen.has(el)) continue;
-        if (!el.querySelector(WIDGET_SELECTOR)) continue;
-        seen.add(el);
-        matched.push(el);
-      }
-    }
-
+  function sortAndDedupeContainers(matched) {
     // Deduplicate nested containers (keep outermost container)
     const topLevel = matched.filter(
       (el) => !matched.some((other) => other !== el && other.contains(el))
@@ -156,6 +176,127 @@
     }
 
     return topLevel;
+  }
+
+  function findQuestionContainers(searchRoot) {
+    const root = searchRoot || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    const matched = [];
+    const seen = new Set();
+
+    for (const sel of CONTAINER_SELECTORS) {
+      const nodes = root.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (seen.has(el) || isExcludedPortalChrome(el)) continue;
+        const widgets = Array.from(el.querySelectorAll(WIDGET_SELECTOR));
+        if (!widgets.some((w) => !isExcludedPortalChrome(w))) continue;
+        seen.add(el);
+        matched.push(el);
+      }
+    }
+
+    return sortAndDedupeContainers(matched);
+  }
+
+  function resolvePortalQuestionBlock(startEl, root) {
+    let cur = startEl;
+    let best = startEl;
+    const boundary = root && root !== document ? root : document.body;
+    while (cur && cur !== boundary && cur !== document.body && cur !== document.documentElement) {
+      if (isExcludedPortalChrome(cur)) return null;
+      const hasPromptText = Boolean(
+        cur.querySelector &&
+        cur.querySelector('p, h1, h2, h3, h4, legend, [data-testid="cml-viewer"], .rc-CML')
+      );
+      if (hasPromptText) {
+        best = cur;
+        break;
+      }
+      if (
+        cur.parentElement &&
+        cur.parentElement !== boundary &&
+        cur.parentElement !== document.body &&
+        !isExcludedPortalChrome(cur.parentElement)
+      ) {
+        const siblingGroups = cur.parentElement.querySelectorAll('[role="radiogroup"], [data-testid*="question" i]');
+        if (siblingGroups.length <= 1) {
+          best = cur.parentElement;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+      cur = cur.parentElement;
+    }
+    return best;
+  }
+
+  function findFallbackPortalContainers(searchRoot) {
+    const root = searchRoot || document.body || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    const matched = [];
+    const seen = new Set();
+    const addContainer = (el) => {
+      if (!el || el === root || el === document.body || el === document.documentElement) return;
+      if (seen.has(el) || isExcludedPortalChrome(el)) return;
+      seen.add(el);
+      matched.push(el);
+    };
+
+    const portalCandidates = Array.from(
+      root.querySelectorAll('[data-testid*="question" i], [class*="FormPartsQuestion" i], [role="radiogroup"]')
+    );
+    for (const el of portalCandidates) {
+      if (isExcludedPortalChrome(el)) continue;
+      const widgets = Array.from(el.querySelectorAll(WIDGET_SELECTOR)).filter(
+        (w) => !isExcludedPortalChrome(w) && isVisibleInteractiveControl(w) && !isHonorCodeCheckboxControl(w)
+      );
+      if (widgets.length === 0) continue;
+      const resolved = el.getAttribute && el.getAttribute('role') === 'radiogroup'
+        ? resolvePortalQuestionBlock(el, root)
+        : el;
+      addContainer(resolved || el);
+    }
+
+    if (matched.length > 0) {
+      return sortAndDedupeContainers(matched);
+    }
+
+    const radioGroups = new Map();
+    const radios = Array.from(root.querySelectorAll('input[type="radio"]')).filter(
+      (el) => !isExcludedPortalChrome(el) && isVisibleInteractiveControl(el) && !isInsideToolbar(el)
+    );
+    for (const r of radios) {
+      const key = (r.getAttribute && r.getAttribute('name')) || `__anon_${matched.length}`;
+      if (!radioGroups.has(key)) radioGroups.set(key, []);
+      radioGroups.get(key).push(r);
+    }
+    for (const group of radioGroups.values()) {
+      const host = group[0] && (group[0].closest('fieldset, [role="radiogroup"], [role="group"], div, section') || group[0].parentElement);
+      const resolved = host ? resolvePortalQuestionBlock(host, root) : null;
+      addContainer(resolved || host);
+    }
+
+    const extraControls = Array.from(
+      root.querySelectorAll(
+        `${RICH_EDITOR_SELECTOR}, textarea, select, [role="combobox"], input[type="checkbox"]`
+      )
+    ).filter(
+      (el) =>
+        !isExcludedPortalChrome(el) &&
+        isVisibleInteractiveControl(el) &&
+        !isInsideToolbar(el) &&
+        !isHonorCodeCheckboxControl(el)
+    );
+    for (const ctrl of extraControls) {
+      if (matched.some((c) => c.contains(ctrl))) continue;
+      const host = ctrl.closest('fieldset, [role="group"], div, section') || ctrl.parentElement;
+      const resolved = host ? resolvePortalQuestionBlock(host, root) : null;
+      addContainer(resolved || host);
+    }
+
+    return sortAndDedupeContainers(matched);
   }
 
   function extractPrompt(container, fallbackInputs) {
@@ -183,6 +324,7 @@
       'textarea',
       '.monaco-editor',
       '.CodeMirror',
+      '.cm-editor',
       '[contenteditable]:not([contenteditable="false"])',
       '.ProseMirror',
       '.ql-editor',
@@ -433,7 +575,7 @@
     const monaco = Array.from(container.querySelectorAll('.monaco-editor')).find(
       (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
     ) || null;
-    const codeMirror = Array.from(container.querySelectorAll('.CodeMirror')).find(
+    const codeMirror = Array.from(container.querySelectorAll('.CodeMirror, .cm-editor')).find(
       (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
     ) || null;
     const labIframe = Array.from(
@@ -451,7 +593,7 @@
     if (!monaco && !codeMirror && !labIframe && !codeTextarea) return null;
 
     const isLab = Boolean(labIframe);
-    const codeEl = Array.from(container.querySelectorAll('pre code, pre, .CodeMirror-code, .view-lines')).find(
+    const codeEl = Array.from(container.querySelectorAll('pre code, pre, .CodeMirror-code, .cm-content, .view-lines')).find(
       (el) => !isInsideToolbar(el)
     );
     const starterCode = codeEl
@@ -690,17 +832,289 @@
     return null;
   }
 
-  function extractQuestionsWithContainers() {
-    const containers = findQuestionContainers();
-    const questions = [];
-    const extractedContainers = [];
+  function parsePositivePx(val) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+    if (typeof val !== 'string') return 0;
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.endsWith('%')) return 0;
+    const parsed = parseFloat(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
 
+  function getVisualMediaDimensions(el) {
+    let width = 0;
+    let height = 0;
+
+    if (el && typeof el.getAttribute === 'function') {
+      width = parsePositivePx(el.getAttribute('width'));
+      height = parsePositivePx(el.getAttribute('height'));
+    }
+    if ((!width || !height) && el) {
+      if (typeof el.naturalWidth === 'number' && el.naturalWidth > 0) width = width || el.naturalWidth;
+      if (typeof el.naturalHeight === 'number' && el.naturalHeight > 0) height = height || el.naturalHeight;
+      if (typeof el.width === 'number' && el.width > 0) width = width || el.width;
+      if (typeof el.height === 'number' && el.height > 0) height = height || el.height;
+    }
+    if ((!width || !height) && el && typeof el.getBoundingClientRect === 'function') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          width = width || rect.width;
+          height = height || rect.height;
+        }
+      } catch {
+        // Ignore layout errors in synthetic DOMs
+      }
+    }
+    if ((!width || !height) && el && el.tagName && el.tagName.toLowerCase() === 'svg' && typeof el.getAttribute === 'function') {
+      const vb = el.getAttribute('viewBox') || '';
+      const parts = vb.trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3]) && parts[2] > 0 && parts[3] > 0) {
+        width = width || parts[2];
+        height = height || parts[3];
+      }
+    }
+    return { width, height };
+  }
+
+  function isTinyIconDimensions(dims) {
+    return Boolean(dims && dims.width > 0 && dims.height > 0 && dims.width <= 24 && dims.height <= 24);
+  }
+
+  function isHiddenOrIgnoredVisualNode(el) {
+    if (!el) return true;
+    if (el.hidden === true || (el.hasAttribute && el.hasAttribute('hidden'))) return true;
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return true;
+    if (isInsideToolbar(el)) return true;
+    if (typeof el.closest === 'function') {
+      if (el.closest('[hidden], [aria-hidden="true"], button, [role="button"], .mq-editable-field, .monaco-editor, .CodeMirror, .cm-editor')) {
+        return true;
+      }
+      if (el.closest(RICH_EDITOR_SELECTOR)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasVisualDiagramMedia(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') return false;
+
+    const images = Array.from(container.querySelectorAll('img'));
+    for (const img of images) {
+      if (isHiddenOrIgnoredVisualNode(img)) continue;
+      const dims = getVisualMediaDimensions(img);
+      if (isTinyIconDimensions(dims)) continue;
+      return true;
+    }
+
+    const canvases = Array.from(container.querySelectorAll('canvas'));
+    for (const canvas of canvases) {
+      if (isHiddenOrIgnoredVisualNode(canvas)) continue;
+      const dims = getVisualMediaDimensions(canvas);
+      if (isTinyIconDimensions(dims)) continue;
+      return true;
+    }
+
+    const svgs = Array.from(container.querySelectorAll('svg'));
+    for (const svg of svgs) {
+      if (isHiddenOrIgnoredVisualNode(svg)) continue;
+      const classAttr = svg.getAttribute ? (svg.getAttribute('class') || '') : '';
+      const testIdAttr = svg.getAttribute ? (svg.getAttribute('data-testid') || '') : '';
+      if (/\bicon\b|icon[-_]|[-_]icon/i.test(classAttr) || /\bicon\b|icon[-_]|[-_]icon/i.test(testIdAttr)) {
+        continue;
+      }
+      const dims = getVisualMediaDimensions(svg);
+      if (isTinyIconDimensions(dims)) continue;
+      return true;
+    }
+
+    return false;
+  }
+
+  function isExcludedContextNode(el, containers) {
+    if (!el) return true;
+    if (typeof el.closest === 'function') {
+      if (el.closest('nav, aside, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"], [data-testid*="sidebar" i], [data-testid*="outline" i], [class*="Sidebar" i], [class*="ItemList" i], #cqs-auto-pill, #cqs-toast')) {
+        return true;
+      }
+      if (el.closest('button, [role="button"], form input, form select, form textarea')) {
+        return true;
+      }
+    }
+    if (Array.isArray(containers)) {
+      for (const c of containers) {
+        if (c === el || (typeof c.contains === 'function' && c.contains(el)) || (typeof el.contains === 'function' && el.contains(c))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function extractAssignmentPageContext(containers, contextRootOverride) {
+    if (typeof document === 'undefined') return '';
+    const dom = getDom();
+    const pathname = typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string'
+      ? window.location.pathname
+      : '';
+    const hash = typeof window !== 'undefined' && window.location && typeof window.location.hash === 'string'
+      ? window.location.hash
+      : '';
+    const isAssignmentSubmission = /\/assignment-submission\//i.test(pathname) || /\/assignment-submission\//i.test(hash);
+
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    const mainRoot =
+      contextRootOverride ||
+      (domUtils && typeof domUtils.getCourseMainContainer === 'function'
+        ? domUtils.getCourseMainContainer(document)
+        : document.querySelector('main, [role="main"], #main-content, #rendered-content, .rc-ItemLayout')) ||
+      document.body;
+    if (!mainRoot || typeof mainRoot.querySelectorAll !== 'function') return '';
+
+    const sectionHeadingRe = /^(?:overview|goals?|scenario|instructions?|background|context)\b/i;
+    const explicitHeadings = Array.from(mainRoot.querySelectorAll('h1, h2, h3, h4')).filter((h) => {
+      if (isExcludedContextNode(h, containers) || !isVisibleInteractiveOrTextNode(h)) return false;
+      return sectionHeadingRe.test(dom.normalizeWhitespace(h.textContent));
+    });
+
+    if (!isAssignmentSubmission && explicitHeadings.length === 0) {
+      return '';
+    }
+
+    const parts = [];
+    const seenTexts = new Set();
+    const addPart = (raw) => {
+      const txt = dom.normalizeWhitespace(raw);
+      if (!txt || txt.length < 10) return;
+      if (/^(?:loading\.{0,3}|back|next|submit|save\s+draft|honor\s+code)$/i.test(txt)) return;
+      if (seenTexts.has(txt)) return;
+      for (const existing of seenTexts) {
+        if (existing.includes(txt)) return;
+      }
+      seenTexts.add(txt);
+      parts.push(txt);
+    };
+
+    const priorityNodes = Array.from(
+      mainRoot.querySelectorAll(
+        '[data-testid*="overview" i], [data-testid*="scenario" i], [data-testid*="instruction" i], [data-testid*="background" i], [data-testid*="context" i], [class*="overview" i], [class*="scenario" i], [data-testid="cml-viewer"], .rc-CML'
+      )
+    );
+    for (const node of priorityNodes) {
+      if (isExcludedContextNode(node, containers) || !isVisibleInteractiveOrTextNode(node)) continue;
+      addPart(dom.extractMathAwareText(node));
+    }
+
+    for (const h of explicitHeadings) {
+      const section = typeof h.closest === 'function' ? h.closest('section, article, [data-testid], div') : null;
+      if (section && section !== mainRoot && !isExcludedContextNode(section, containers)) {
+        addPart(dom.extractMathAwareText(section));
+        continue;
+      }
+      addPart(dom.extractMathAwareText(h));
+      let sib = h.nextElementSibling;
+      let steps = 0;
+      while (sib && steps < 6) {
+        if (isExcludedContextNode(sib, containers)) break;
+        if (/^H[1-4]$/i.test(sib.tagName || '')) break;
+        if (isVisibleInteractiveOrTextNode(sib)) {
+          addPart(dom.extractMathAwareText(sib));
+        }
+        sib = sib.nextElementSibling;
+        steps++;
+      }
+    }
+
+    if (parts.length === 0 && isAssignmentSubmission) {
+      const fallbackBlocks = Array.from(mainRoot.querySelectorAll('p, li')).filter(
+        (el) => !isExcludedContextNode(el, containers) && isVisibleInteractiveOrTextNode(el)
+      );
+      for (const el of fallbackBlocks.slice(0, 12)) {
+        addPart(dom.extractMathAwareText(el));
+      }
+    }
+
+    return parts.join('\n').slice(0, 2500);
+  }
+
+  function isVisibleInteractiveOrTextNode(el) {
+    if (!el) return false;
+    if (el.hidden === true || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+    if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"]')) return false;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
+    if (win && typeof win.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch {
+        // Ignore computed style issues in synthetic DOMs
+      }
+    }
+    return true;
+  }
+
+  function extractFromContainersList(containers, questions, extractedContainers) {
     for (const container of containers) {
       const extracted = extractContainerQuestion(container);
       if (!extracted) continue;
       extracted.questionIndex = questions.length;
+      if (hasVisualDiagramMedia(container)) {
+        extracted.hasVisualMedia = true;
+      }
       questions.push(extracted);
       extractedContainers.push(container);
+    }
+  }
+
+  function extractQuestionsWithContainers() {
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    const mainRoot =
+      (domUtils && typeof domUtils.getCourseMainContainer === 'function'
+        ? domUtils.getCourseMainContainer(document)
+        : null) ||
+      document.querySelector('main, [role="main"], #main-content, #rendered-content, .rc-ItemLayout') ||
+      document.body;
+
+    const questions = [];
+    const extractedContainers = [];
+    let usedRoot = mainRoot || document.body || document;
+
+    if (usedRoot) {
+      const primaryContainers = findQuestionContainers(usedRoot);
+      extractFromContainersList(primaryContainers, questions, extractedContainers);
+      if (questions.length === 0) {
+        const fallbackInRoot = findFallbackPortalContainers(usedRoot);
+        extractFromContainersList(fallbackInRoot, questions, extractedContainers);
+      }
+    }
+
+    if (questions.length === 0 && typeof document !== 'undefined' && document.body && usedRoot !== document.body) {
+      usedRoot = document.body;
+      const bodyContainers = findQuestionContainers(document.body);
+      extractFromContainersList(bodyContainers, questions, extractedContainers);
+      if (questions.length === 0) {
+        const fallbackBody = findFallbackPortalContainers(document.body);
+        extractFromContainersList(fallbackBody, questions, extractedContainers);
+      }
+    }
+
+    if (questions.some((q) => q.type === 'essay' || q.type === 'discussion' || q.type === 'short_answer')) {
+      const pageContext = extractAssignmentPageContext(extractedContainers, usedRoot);
+      if (pageContext) {
+        for (const q of questions) {
+          if (
+            (q.type === 'essay' || q.type === 'discussion' || q.type === 'short_answer') &&
+            typeof q.prompt === 'string' &&
+            !q.prompt.startsWith('[Assignment Context]')
+          ) {
+            q.prompt = `[Assignment Context]\n${pageContext}\n\n[Question]\n${q.prompt}`;
+          }
+        }
+      }
     }
 
     return { questions, containers: extractedContainers };
@@ -845,6 +1259,9 @@
         type: q.type,
         prompt: q.prompt || ''
       };
+      if (q.hasVisualMedia) {
+        base.hasVisualMedia = true;
+      }
 
       if (q.type === 'single_choice' || q.type === 'multi_choice') {
         base.options = Array.isArray(q.options) ? q.options.slice() : [];
@@ -901,6 +1318,7 @@
   window.CQS.extractors = {
     findQuestionContainers,
     extractQuestions,
+    hasVisualDiagramMedia,
     serializeForBackground,
     buildDiagnosticSnapshot
   };

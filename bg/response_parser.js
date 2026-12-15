@@ -143,6 +143,16 @@
     return out;
   }
 
+  function normalizeConfidence(val) {
+    if (val === null || val === undefined || typeof val === 'boolean') return null;
+    const num = typeof val === 'number'
+      ? val
+      : (typeof val === 'string' && val.trim() !== '' ? Number(val.trim()) : NaN);
+    if (!Number.isFinite(num)) return null;
+    const clamped = Math.min(1, Math.max(0, num));
+    return Math.round(clamped * 10000) / 10000;
+  }
+
   function validateAnswersPayload(parsed) {
     if (!parsed || !Array.isArray(parsed.answers)) {
       throw new Error('Response JSON is missing the "answers" array.');
@@ -164,7 +174,8 @@
         mathAnswer: typeof item.mathAnswer === 'string' ? item.mathAnswer.trim() : '',
         draftText: typeof item.draftText === 'string' ? item.draftText.trim() : '',
         codeText: stripAccidentalCodeFence(item.codeText),
-        reasoning: typeof item.reasoning === 'string' ? item.reasoning.trim().slice(0, 240) : ''
+        reasoning: typeof item.reasoning === 'string' ? item.reasoning.trim().slice(0, 240) : '',
+        confidence: normalizeConfidence(item.confidence)
       };
 
       if (typeof item.textAnswer === 'string' && item.textAnswer.trim() && entry.fieldValues.length === 0) {

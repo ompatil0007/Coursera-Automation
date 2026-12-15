@@ -3,773 +3,175 @@
 <head>
   <meta charset="UTF-8">
   <title>Coursera Quiz Solver</title>
-  <style>
-    :root {
-      --bg: #080a12;
-      --surface: rgba(17, 21, 34, 0.85);
-      --surface-solid: #111522;
-      --surface-elevated: #181d2f;
-      --border: rgba(148, 163, 184, 0.14);
-      --border-focus: #6366f1;
-      --text: #f8fafc;
-      --text-muted: #94a3b8;
-      --accent-1: #4f46e5;
-      --accent-2: #7c3aed;
-      --accent-3: #0ea5e9;
-      --success: #10b981;
-      --error: #ef4444;
-    }
-
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-
-    body {
-      width: 380px;
-      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      background-image:
-        radial-gradient(circle at 15% 0%, rgba(99, 102, 241, 0.18), transparent 45%),
-        radial-gradient(circle at 85% 15%, rgba(14, 165, 233, 0.14), transparent 40%);
-      color: var(--text);
-      padding: 18px;
-      overflow-x: hidden;
-    }
-
-    @keyframes fadeSlideUp {
-      from { opacity: 0; transform: translateY(8px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    @keyframes pulseDot {
-      0%, 100% { transform: scale(1); opacity: 1; }
-      50% { transform: scale(1.35); opacity: 0.6; }
-    }
-
-    @keyframes shimmer {
-      0% { transform: translateX(-120%) skewX(-18deg); }
-      100% { transform: translateX(220%) skewX(-18deg); }
-    }
-
-    @keyframes spin {
-      to { transform: rotate(360deg); }
-    }
-
-    .header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 16px;
-      animation: fadeSlideUp 0.3s ease both;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 11px;
-    }
-
-    .brand-logo {
-      width: 42px;
-      height: 42px;
-      border-radius: 12px;
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      box-shadow: 0 8px 20px rgba(79, 70, 229, 0.28);
-      transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
-      object-fit: cover;
-    }
-
-    .brand-logo:hover {
-      transform: scale(1.06) rotate(-2deg);
-    }
-
-    .brand-text h1 {
-      font-size: 1.05rem;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      color: var(--text);
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .version-pill {
-      font-size: 0.62rem;
-      font-weight: 600;
-      padding: 2px 6px;
-      border-radius: 999px;
-      background: rgba(99, 102, 241, 0.16);
-      color: #a5b4fc;
-      border: 1px solid rgba(99, 102, 241, 0.28);
-    }
-
-    .subtitle {
-      font-size: 0.72rem;
-      color: var(--text-muted);
-      margin-top: 2px;
-    }
-
-    .status-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 9px;
-      border-radius: 999px;
-      background: rgba(16, 185, 129, 0.1);
-      border: 1px solid rgba(16, 185, 129, 0.24);
-      font-size: 0.68rem;
-      font-weight: 600;
-      color: #34d399;
-    }
-
-    .status-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #10b981;
-      animation: pulseDot 2s infinite;
-    }
-
-    .btn-solve {
-      position: relative;
-      overflow: hidden;
-      width: 100%;
-      padding: 13px 16px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 14px;
-      background: linear-gradient(135deg, var(--accent-1), var(--accent-2), var(--accent-3));
-      background-size: 180% 180%;
-      color: #fff;
-      font-weight: 600;
-      font-size: 0.9rem;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      margin-bottom: 14px;
-      box-shadow: 0 10px 24px rgba(79, 70, 229, 0.34);
-      transition: transform 0.18s ease, box-shadow 0.18s ease, opacity 0.18s ease;
-      animation: fadeSlideUp 0.35s ease 0.05s both;
-    }
-
-    .btn-solve::after {
-      content: "";
-      position: absolute;
-      inset: 0;
-      width: 45%;
-      background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.26), transparent);
-      transform: translateX(-120%) skewX(-18deg);
-    }
-
-    .btn-solve:hover:not(:disabled)::after {
-      animation: shimmer 0.85s ease;
-    }
-
-    .btn-solve:hover:not(:disabled) {
-      transform: translateY(-1px);
-      box-shadow: 0 14px 28px rgba(99, 102, 241, 0.42);
-    }
-
-    .btn-solve:active:not(:disabled) {
-      transform: scale(0.985);
-    }
-
-    .btn-solve:disabled {
-      opacity: 0.72;
-      cursor: not-allowed;
-    }
-
-    .spinner {
-      width: 15px;
-      height: 15px;
-      border: 2px solid rgba(255, 255, 255, 0.3);
-      border-top-color: #fff;
-      border-radius: 50%;
-      animation: spin 0.7s linear infinite;
-      display: none;
-    }
-
-    .btn-solve.loading .spinner { display: inline-block; }
-    .btn-solve.loading .solve-icon { display: none; }
-
-    .course-tools {
-      background: var(--surface);
-      backdrop-filter: blur(14px);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 11px 12px;
-      margin-bottom: 14px;
-      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
-      animation: fadeSlideUp 0.38s ease 0.08s both;
-    }
-
-    .course-tools-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 8px;
-    }
-
-    .course-tools-title {
-      font-size: 0.68rem;
-      font-weight: 700;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-
-    .course-tools-badge {
-      font-size: 0.62rem;
-      font-weight: 600;
-      color: #a5b4fc;
-      background: rgba(99, 102, 241, 0.14);
-      border: 1px solid rgba(99, 102, 241, 0.26);
-      border-radius: 999px;
-      padding: 1px 7px;
-    }
-
-    .course-tools-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-    }
-
-    .btn-tool {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 8px 10px;
-      background: var(--surface-elevated);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      font-size: 0.74rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: border-color 0.18s ease, background 0.18s ease, transform 0.15s ease, color 0.18s ease;
-      white-space: nowrap;
-    }
-
-    .btn-tool:hover:not(:disabled) {
-      border-color: var(--border-focus);
-      background: rgba(99, 102, 241, 0.16);
-      transform: translateY(-1px);
-    }
-
-    .btn-tool:active:not(:disabled) {
-      transform: scale(0.985);
-    }
-
-    .btn-tool:disabled {
-      opacity: 0.6;
-      cursor: not-allowed;
-    }
-
-    .btn-tool-full {
-      grid-column: 1 / -1;
-    }
-
-    .btn-tool.btn-auto-active {
-      background: rgba(16, 185, 129, 0.16);
-      border-color: rgba(16, 185, 129, 0.45);
-      color: #34d399;
-      box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.2);
-    }
-
-    .btn-tool.btn-auto-active:hover:not(:disabled) {
-      border-color: rgba(16, 185, 129, 0.65);
-      background: rgba(16, 185, 129, 0.24);
-    }
-
-    .card {
-      background: var(--surface);
-      backdrop-filter: blur(14px);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 14px;
-      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
-      animation: fadeSlideUp 0.4s ease 0.1s both;
-    }
-
-    .field {
-      margin-bottom: 13px;
-    }
-
-    .field:last-child {
-      margin-bottom: 0;
-    }
-
-    label {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 0.7rem;
-      font-weight: 600;
-      color: var(--text-muted);
-      margin-bottom: 6px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-
-    .segmented {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-      background: rgba(8, 10, 18, 0.75);
-      padding: 4px;
-      border-radius: 12px;
-      border: 1px solid var(--border);
-    }
-
-    .seg-btn {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 8px 10px;
-      border: none;
-      border-radius: 9px;
-      background: transparent;
-      color: var(--text-muted);
-      font-size: 0.78rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.2s cubic-bezier(0.22, 1, 0.36, 1);
-    }
-
-    .seg-btn:hover {
-      color: var(--text);
-    }
-
-    .seg-btn.active {
-      background: linear-gradient(135deg, rgba(99, 102, 241, 0.24), rgba(14, 165, 233, 0.18));
-      color: #fff;
-      box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.38);
-    }
-
-    select, input {
-      width: 100%;
-      padding: 9px 11px;
-      background: rgba(8, 10, 18, 0.85);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      color: var(--text);
-      font-size: 0.8rem;
-      transition: border-color 0.2s ease, box-shadow 0.2s ease;
-    }
-
-    select:focus, input:focus {
-      outline: none;
-      border-color: var(--border-focus);
-      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.16);
-    }
-
-    .row {
-      display: flex;
-      gap: 6px;
-      align-items: center;
-    }
-
-    .input-wrap {
-      position: relative;
-      flex: 1;
-      display: flex;
-      align-items: center;
-    }
-
-    .input-wrap input {
-      padding-right: 34px;
-    }
-
-    .eye-btn {
-      position: absolute;
-      right: 6px;
-      background: none;
-      border: none;
-      color: var(--text-muted);
-      cursor: pointer;
-      padding: 4px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 6px;
-      transition: color 0.15s ease, background 0.15s ease;
-    }
-
-    .eye-btn:hover {
-      color: var(--text);
-      background: rgba(255, 255, 255, 0.06);
-    }
-
-    .btn-small {
-      padding: 9px 11px;
-      background: var(--surface-elevated);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      font-size: 0.76rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: border-color 0.18s ease, background 0.18s ease, transform 0.15s ease;
-      white-space: nowrap;
-    }
-
-    .btn-small:hover:not(:disabled) {
-      border-color: var(--border-focus);
-      background: rgba(99, 102, 241, 0.16);
-      transform: translateY(-1px);
-    }
-
-    .btn-small:disabled {
-      opacity: 0.6;
-      cursor: not-allowed;
-    }
-
-    .status {
-      margin: 0 0 14px;
-      padding: 9px 12px;
-      border-radius: 11px;
-      font-size: 0.76rem;
-      font-weight: 500;
-      text-align: center;
-      display: none;
-      animation: fadeSlideUp 0.22s ease both;
-    }
-
-    .status.show { display: block; }
-    .status.info { background: rgba(99, 102, 241, 0.12); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.28); }
-    .status.success { background: rgba(16, 185, 129, 0.12); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.28); }
-    .status.error { background: rgba(239, 68, 68, 0.12); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.28); }
-
-    .footer {
-      margin-top: 12px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 0.72rem;
-      color: var(--text-muted);
-      animation: fadeSlideUp 0.45s ease 0.15s both;
-    }
-
-    .footer-actions {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .footer-sep {
-      color: rgba(148, 163, 184, 0.45);
-    }
-
-    .link-btn {
-      background: none;
-      border: none;
-      color: #a5b4fc;
-      font-size: 0.74rem;
-      font-weight: 600;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      transition: color 0.15s ease;
-    }
-
-    .link-btn:hover {
-      color: #c7d2fe;
-      text-decoration: underline;
-    }
-
-    .drafts-panel {
-      display: none;
-      margin-top: 12px;
-      background: var(--surface);
-      backdrop-filter: blur(14px);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 12px;
-      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
-      animation: fadeSlideUp 0.25s ease both;
-    }
-
-    .drafts-panel.show {
-      display: block;
-    }
-
-    .drafts-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 10px;
-      padding-bottom: 8px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .drafts-title {
-      font-size: 0.76rem;
-      font-weight: 700;
-      color: #c7d2fe;
-      letter-spacing: 0.02em;
-    }
-
-    .btn-clear-drafts {
-      background: none;
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      color: var(--text-muted);
-      font-size: 0.68rem;
-      font-weight: 600;
-      padding: 3px 8px;
-      cursor: pointer;
-      transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
-    }
-
-    .btn-clear-drafts:hover {
-      color: var(--text);
-      border-color: var(--border-focus);
-      background: rgba(99, 102, 241, 0.12);
-    }
-
-    .drafts-list {
-      display: flex;
-      flex-direction: column;
-      gap: 9px;
-      max-height: 230px;
-      overflow-y: auto;
-      padding-right: 2px;
-    }
-
-    .draft-card {
-      background: rgba(8, 10, 18, 0.8);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-    }
-
-    .draft-card-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .draft-badge {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 7px;
-      border-radius: 999px;
-      font-size: 0.62rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      background: rgba(99, 102, 241, 0.18);
-      color: #a5b4fc;
-      border: 1px solid rgba(99, 102, 241, 0.32);
-    }
-
-    .draft-badge[data-type="code_block"],
-    .draft-badge[data-type="lab"] {
-      background: rgba(14, 165, 233, 0.16);
-      color: #38bdf8;
-      border-color: rgba(14, 165, 233, 0.32);
-    }
-
-    .draft-badge[data-type="ordering"],
-    .draft-badge[data-type="math"],
-    .draft-badge[data-type="dropdown"] {
-      background: rgba(16, 185, 129, 0.15);
-      color: #34d399;
-      border-color: rgba(16, 185, 129, 0.3);
-    }
-
-    .draft-index {
-      font-size: 0.68rem;
-      color: var(--text-muted);
-      font-weight: 600;
-    }
-
-    .draft-prompt {
-      font-size: 0.74rem;
-      color: var(--text);
-      line-height: 1.35;
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-    }
-
-    .draft-note {
-      font-size: 0.68rem;
-      color: var(--text-muted);
-      line-height: 1.3;
-    }
-
-    .draft-reasoning {
-      font-size: 0.69rem;
-      color: #a5b4fc;
-      background: rgba(99, 102, 241, 0.08);
-      border-left: 2px solid rgba(99, 102, 241, 0.5);
-      padding: 4px 8px;
-      border-radius: 0 6px 6px 0;
-      line-height: 1.35;
-    }
-
-    .draft-content {
-      margin: 0;
-      padding: 8px 9px;
-      border-radius: 8px;
-      background: rgba(17, 21, 34, 0.92);
-      border: 1px solid rgba(148, 163, 184, 0.12);
-      color: #e2e8f0;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.72rem;
-      line-height: 1.4;
-      white-space: pre-wrap;
-      word-break: break-word;
-      max-height: 115px;
-      overflow-y: auto;
-    }
-
-    .draft-actions {
-      display: flex;
-      gap: 6px;
-      justify-content: flex-end;
-    }
-
-    .btn-draft {
-      padding: 5px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface-elevated);
-      color: var(--text);
-      font-size: 0.71rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: border-color 0.15s ease, background 0.15s ease;
-    }
-
-    .btn-draft:hover:not(:disabled) {
-      border-color: var(--border-focus);
-      background: rgba(99, 102, 241, 0.18);
-    }
-
-    .btn-draft:disabled {
-      opacity: 0.6;
-      cursor: not-allowed;
-    }
-
-    .btn-draft-insert {
-      background: rgba(16, 185, 129, 0.15);
-      border-color: rgba(16, 185, 129, 0.35);
-      color: #34d399;
-    }
-
-    .btn-draft-insert:hover:not(:disabled) {
-      border-color: rgba(16, 185, 129, 0.6);
-      background: rgba(16, 185, 129, 0.25);
-    }
-  </style>
+  <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <div class="header">
-    <div class="brand">
-      <img src="icons/icon64.png" alt="Logo" class="brand-logo">
-      <div class="brand-text">
-        <h1>Coursera Quiz Solver <span class="version-pill">v4.2</span></h1>
-        <div class="subtitle">Groq &amp; Gemini AI · by Om Patil</div>
-      </div>
-    </div>
-    <div class="status-chip"><span class="status-dot"></span>Ready</div>
-  </div>
-
-  <button id="solveQuizBtn" class="btn-solve">
-    <svg class="solve-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M12 3l1.9 5.8L20 10.7l-5.8 1.9L12 18.5l-1.9-5.9L4.3 10.7l5.8-1.9z"/>
-    </svg>
-    <span class="spinner"></span>
-    <span id="solveBtnLabel">Solve This Quiz</span>
-  </button>
-
-  <div class="course-tools" aria-label="Course Tools">
-    <div class="course-tools-header">
-      <span class="course-tools-title">Course Tools</span>
-      <span class="course-tools-badge">0 API Tokens</span>
-    </div>
-    <div class="course-tools-grid">
-      <button type="button" id="completeItemBtn" class="btn-tool" title="Complete current Video, Audio, Reading, or Ungraded Plugin (0 API tokens)">Complete Item</button>
-      <button type="button" id="shareableLinkBtn" class="btn-tool" title="Copy Peer Assignment review URL from the My Submission tab">Shareable Link</button>
-      <button type="button" id="toggleAutoAdvanceBtn" class="btn-tool btn-tool-full" aria-pressed="false" title="Automatically complete non-quiz items and advance (pauses on Quizzes, Peer Assignments &amp; Labs)">Auto-Advance: OFF</button>
-    </div>
-  </div>
-
-  <div id="statusBox" class="status"></div>
-
-  <div class="card">
-    <div class="field">
-      <label>AI Provider</label>
-      <div class="segmented" role="tablist" aria-label="AI Provider">
-        <button type="button" class="seg-btn active" data-provider="gemini">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2Z"/></svg>
-          Gemini
-        </button>
-        <button type="button" class="seg-btn" data-provider="groq">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-          Groq
-        </button>
-      </div>
-    </div>
-
-    <div class="field">
-      <label for="modelSelect">Model</label>
-      <select id="modelSelect"></select>
-    </div>
-
-    <div class="field">
-      <label id="apiKeyLabel" for="apiKeyInput">API Key</label>
-      <div class="row">
-        <div class="input-wrap">
-          <input type="password" id="apiKeyInput" placeholder="Enter API key" autocomplete="off">
-          <button type="button" id="toggleKeyBtn" class="eye-btn" title="Show/Hide API key" aria-label="Toggle API key visibility">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+  <div class="app-shell">
+    <header class="header">
+      <div class="header-top">
+        <div class="brand">
+          <img src="icons/icon64.png" alt="Logo" class="brand-logo">
+          <div class="brand-text">
+            <h1>Coursera Quiz Solver <span class="version-pill">v5.0</span></h1>
+            <div class="subtitle">Gemini &amp; Groq AI · by Om Patil</div>
+          </div>
+        </div>
+        <div class="header-controls">
+          <button type="button" id="themeToggleBtn" class="icon-btn" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
+            <svg class="theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+            <svg class="theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="5"/>
+              <line x1="12" y1="1" x2="12" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="23"/>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+              <line x1="1" y1="12" x2="3" y2="12"/>
+              <line x1="21" y1="12" x2="23" y2="12"/>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+            </svg>
+          </button>
+          <button type="button" id="openOptionsBtn" class="icon-btn" title="Open Full Settings" aria-label="Open Full Settings">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
           </button>
         </div>
-        <button id="saveKeyBtn" class="btn-small">Save</button>
-        <button id="testKeyBtn" class="btn-small">Test</button>
       </div>
-    </div>
+      <div class="header-status-row">
+        <div id="autopilotModeBadge" class="mode-badge" aria-live="polite">
+          <span class="mode-badge-dot" aria-hidden="true"></span>
+          <span class="mode-badge-text">Co-Pilot</span>
+        </div>
+      </div>
+    </header>
 
-    <div id="backupKeyField" class="field" style="display:none;">
-      <label for="backupApiKeyInput">Backup Gemini Key (Failover)</label>
-      <div class="row">
-        <div class="input-wrap">
-          <input type="password" id="backupApiKeyInput" placeholder="Optional AIza... or AQ...." autocomplete="off">
-          <button type="button" id="toggleBackupKeyBtn" class="eye-btn" title="Show/Hide Backup key" aria-label="Toggle Backup key visibility">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+    <button id="solveQuizBtn" class="btn-solve">
+      <svg class="solve-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3l1.9 5.8L20 10.7l-5.8 1.9L12 18.5l-1.9-5.9L4.3 10.7l5.8-1.9z"/>
+      </svg>
+      <span class="spinner" aria-hidden="true"></span>
+      <span id="solveBtnLabel">Solve This Quiz</span>
+    </button>
+
+    <section class="course-tools" aria-label="Course Tools">
+      <div class="course-tools-header">
+        <span class="course-tools-title">Course Tools</span>
+        <span class="course-tools-badge">3-Tier Engine</span>
+      </div>
+      <div class="course-tools-grid">
+        <button type="button" id="completeItemBtn" class="btn-tool interactive-surface" title="Complete current Video, Audio, Reading, or Ungraded Plugin">Complete Item</button>
+        <button type="button" id="toggleAutoAdvanceBtn" class="btn-tool interactive-surface" aria-pressed="false" title="Start or stop autonomous course progression">Auto-Advance</button>
+        <button type="button" id="shareableLinkBtn" class="btn-tool interactive-surface" title="Copy clean Peer Assignment review URL from My Submission tab">Shareable Link</button>
+        <button type="button" id="exportArchiveBtn" class="btn-tool interactive-surface" title="Export offline course outline, readings &amp; transcripts as ZIP">Archive Vault</button>
+      </div>
+      <button type="button" id="grantLabAccessBtn" class="btn-lab-access interactive-surface is-hidden" hidden title="Grant optional HTTPS host permission for JupyterLab &amp; LTI Launch Apps">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+          <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+        </svg>
+        <span>Grant Lab Access</span>
+      </button>
+    </section>
+
+    <div id="statusBox" class="status" role="status" aria-live="polite"></div>
+
+    <section class="card" aria-label="AI Provider Configuration">
+      <div class="field">
+        <label>AI Provider</label>
+        <div class="segmented" role="tablist" aria-label="AI Provider">
+          <button type="button" class="seg-btn active" data-provider="gemini">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2Z"/></svg>
+            Gemini
+          </button>
+          <button type="button" class="seg-btn" data-provider="groq">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            Groq
           </button>
         </div>
-        <button id="saveBackupKeyBtn" class="btn-small">Save</button>
-        <button id="testBackupKeyBtn" class="btn-small">Test</button>
+      </div>
+
+      <div class="field">
+        <label for="modelSelect">Model</label>
+        <select id="modelSelect"></select>
+      </div>
+
+      <div class="field">
+        <label id="apiKeyLabel" for="apiKeyInput">API Key</label>
+        <div class="row">
+          <div class="input-wrap">
+            <input type="password" id="apiKeyInput" placeholder="Enter API key" autocomplete="off">
+            <button type="button" id="toggleKeyBtn" class="eye-btn" title="Show/Hide API key" aria-label="Toggle API key visibility">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <button type="button" id="saveKeyBtn" class="btn-small">Save</button>
+          <button type="button" id="testKeyBtn" class="btn-small">Test</button>
+        </div>
+      </div>
+
+      <div id="backupKeyField" class="field" style="display:none;">
+        <label for="backupApiKeyInput">Backup Gemini Key (Failover)</label>
+        <div class="row">
+          <div class="input-wrap">
+            <input type="password" id="backupApiKeyInput" placeholder="Optional AIza... or AQ...." autocomplete="off">
+            <button type="button" id="toggleBackupKeyBtn" class="eye-btn" title="Show/Hide Backup key" aria-label="Toggle Backup key visibility">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <button type="button" id="saveBackupKeyBtn" class="btn-small">Save</button>
+          <button type="button" id="testBackupKeyBtn" class="btn-small">Test</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="draftsPanel" class="drafts-panel" aria-live="polite">
+      <div class="drafts-inner">
+        <div class="drafts-box">
+          <div class="drafts-header">
+            <span id="draftsTitle" class="drafts-title">Drafts &amp; Manual Review (0)</span>
+            <button type="button" id="clearDraftsBtn" class="btn-clear-drafts">Clear</button>
+          </div>
+          <div id="draftsList" class="drafts-list"></div>
+        </div>
       </div>
     </div>
-  </div>
 
-  <div id="draftsPanel" class="drafts-panel" aria-live="polite">
-    <div class="drafts-header">
-      <span id="draftsTitle" class="drafts-title">Drafts &amp; Manual Review (0)</span>
-      <button type="button" id="clearDraftsBtn" class="btn-clear-drafts">Clear</button>
-    </div>
-    <div id="draftsList" class="drafts-list"></div>
-  </div>
+    <section class="logs-section" aria-label="Execution Logs">
+      <button type="button" id="toggleLogsBtn" class="logs-toggle-btn" aria-expanded="false" aria-controls="logsDrawer">
+        <span class="logs-toggle-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5"/>
+            <line x1="12" y1="19" x2="20" y2="19"/>
+          </svg>
+          <span>Execution Logs</span>
+        </span>
+        <svg class="logs-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9"/>
+        </svg>
+      </button>
+      <div id="logsDrawer" class="logs-drawer">
+        <div class="logs-drawer-inner">
+          <div class="logs-toolbar">
+            <span id="logsMeta" class="logs-meta">FSM: IDLE · API calls: 0 / 60</span>
+            <button type="button" id="refreshLogsBtn" class="logs-refresh-btn">Refresh</button>
+          </div>
+          <div id="logsList" class="logs-list">
+            <div class="logs-empty">No execution logs yet.</div>
+          </div>
+        </div>
+      </div>
+    </section>
 
-  <div class="footer">
-    <div class="footer-actions">
-      <button id="openOptionsBtn" class="link-btn">Open Full Settings</button>
-      <span class="footer-sep" aria-hidden="true">·</span>
-      <button type="button" id="copyDiagnosticsBtn" class="link-btn" title="Copy privacy-safe DOM diagnostics JSON">Diagnostics</button>
-    </div>
-    <span>@ompatil0007</span>
+    <footer class="footer">
+      <div class="footer-actions">
+        <button type="button" id="copyDiagnosticsBtn" class="link-btn" title="Copy privacy-safe DOM diagnostics JSON">Copy Diagnostics</button>
+      </div>
+      <span>@ompatil0007</span>
+    </footer>
   </div>
 
   <script src="defaults.js"></script>

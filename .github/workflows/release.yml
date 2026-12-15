@@ -1,0 +1,43 @@
+name: Release Extension Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Syntax check all JavaScript files
+        run: |
+          find . -type f -name '*.js' -not -path './.git/*' -not -path './dist/*' -print0 | xargs -0 -n1 node --check
+
+      - name: Run core verification suite
+        run: node tests/verify_core.js
+
+      - name: Run UI and security verification suite
+        run: node tests/verify_ui.js
+
+      - name: Build clean release ZIP package
+        run: node scripts/package_release.js
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

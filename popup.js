@@ -5,6 +5,9 @@
     'content/dom_utils.js',
     'content/extractors.js',
     'content/injectors.js',
+    'content/dialogue_agent.js',
+    'content/peer_agent.js',
+    'content/archive_exporter.js',
     'content/course_automator.js',
     'content.js'
   ];
@@ -19,11 +22,22 @@
     dropdown: 'Dropdown'
   };
 
+  const INACTIVE_FSM_STATES = new Set(['IDLE', 'STOPPED', 'COMPLETED', 'PAUSED', 'FAILED', 'ERROR']);
+
   const solveQuizBtn = document.getElementById('solveQuizBtn');
   const solveBtnLabel = document.getElementById('solveBtnLabel');
   const completeItemBtn = document.getElementById('completeItemBtn');
   const toggleAutoAdvanceBtn = document.getElementById('toggleAutoAdvanceBtn');
   const shareableLinkBtn = document.getElementById('shareableLinkBtn');
+  const exportArchiveBtn = document.getElementById('exportArchiveBtn');
+  const grantLabAccessBtn = document.getElementById('grantLabAccessBtn');
+  const autopilotModeBadge = document.getElementById('autopilotModeBadge');
+  const themeToggleBtn = document.getElementById('themeToggleBtn');
+  const toggleLogsBtn = document.getElementById('toggleLogsBtn');
+  const logsDrawer = document.getElementById('logsDrawer');
+  const logsMetaEl = document.getElementById('logsMeta');
+  const refreshLogsBtn = document.getElementById('refreshLogsBtn');
+  const logsListEl = document.getElementById('logsList');
   const providerButtons = Array.from(document.querySelectorAll('.seg-btn[data-provider]'));
   const modelSelectEl = document.getElementById('modelSelect');
   const apiKeyLabelEl = document.getElementById('apiKeyLabel');
@@ -47,6 +61,54 @@
   let settings = { ...DEFAULT_SETTINGS };
   let activeTabId = null;
   let autoAdvanceActive = false;
+  let lastSessionSnapshot = null;
+
+  function getInitialTheme() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const saved = localStorage.getItem('cqsTheme');
+        if (saved === 'dark' || saved === 'light') return saved;
+      }
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+    } catch {
+      // Ignore storage/matchMedia errors in sandboxed/mocked environments
+    }
+    return 'light';
+  }
+
+  function applyTheme(theme) {
+    const resolved = theme === 'dark' ? 'dark' : 'light';
+    if (document.documentElement && document.documentElement.dataset) {
+      document.documentElement.dataset.theme = resolved;
+    }
+    if (themeToggleBtn) {
+      const nextLabel = resolved === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+      themeToggleBtn.setAttribute('aria-label', nextLabel);
+      themeToggleBtn.title = nextLabel;
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('cqsTheme', resolved);
+      }
+    } catch {
+      // Ignore storage errors in mocked environments
+    }
+  }
+
+  function wireInteractiveSurfaces() {
+    if (typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('.interactive-surface').forEach((el) => {
+      if (!el || typeof el.addEventListener !== 'function') return;
+      el.addEventListener('pointermove', (e) => {
+        if (typeof el.getBoundingClientRect !== 'function' || !el.style) return;
+        const rect = el.getBoundingClientRect();
+        el.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+        el.style.setProperty('--my', `${e.clientY - rect.top}px`);
+      });
+    });
+  }
 
   /**
    * Validate that a tab URL belongs strictly to HTTPS Coursera domains.
@@ -69,24 +131,140 @@
     statusBoxEl.className = `status show ${type}`;
   }
 
+  function setGrantLabAccessVisible(visible) {
+    if (!grantLabAccessBtn) return;
+    const show = Boolean(visible);
+    grantLabAccessBtn.hidden = !show;
+    grantLabAccessBtn.classList.toggle('is-hidden', !show);
+  }
+
+  function updateAutopilotBadge(session) {
+    if (!autopilotModeBadge) return;
+    if (session && typeof session === 'object') {
+      lastSessionSnapshot = session;
+    } else if (session === null) {
+      lastSessionSnapshot = null;
+    }
+    const isFull = settings.autopilotMode === 'full_autopilot';
+    const modeLabel = isFull ? 'Full Autopilot' : 'Co-Pilot';
+    const fsmState = session && typeof session.state === 'string' ? session.state.toUpperCase() : '';
+    const isRunning = Boolean(
+      (session && session.active === true) ||
+      (fsmState && !INACTIVE_FSM_STATES.has(fsmState))
+    );
+    const used = session && typeof session.apiCallsUsed === 'number' ? session.apiCallsUsed : 0;
+    const maxApi = session && typeof session.maxApiCallsPerRun === 'number'
+      ? session.maxApiCallsPerRun
+      : (settings.maxApiCallsPerRun || 60);
+
+    const badgeTextEl = typeof autopilotModeBadge.querySelector === 'function'
+      ? autopilotModeBadge.querySelector('.mode-badge-text')
+      : null;
+    const label = isRunning && fsmState
+      ? `${modeLabel} · ${fsmState} · ${used}/${maxApi}`
+      : modeLabel;
+
+    if (badgeTextEl) {
+      badgeTextEl.textContent = label;
+    } else {
+      autopilotModeBadge.textContent = label;
+    }
+    autopilotModeBadge.classList.toggle('is-autopilot', isFull);
+    autopilotModeBadge.classList.toggle('is-running', isRunning);
+    autopilotModeBadge.title = 'Click to switch between Co-Pilot and Full Autopilot';
+  }
+
+  async function toggleAutopilotModeFromBadge() {
+    const nextMode = settings.autopilotMode === 'full_autopilot' ? 'copilot' : 'full_autopilot';
+    settings.autopilotMode = nextMode;
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === 'function') {
+      await chrome.storage.local.set({ autopilotMode: nextMode });
+    }
+
+    let syncedSession = lastSessionSnapshot ? { ...lastSessionSnapshot, mode: nextMode } : null;
+    try {
+      let targetTabId = activeTabId;
+      if (targetTabId === null && typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.query === 'function') {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab && typeof tab.id === 'number') {
+          targetTabId = tab.id;
+        }
+      }
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        const res = await chrome.runtime.sendMessage({
+          type: 'UPDATE_AUTOPILOT_MODE',
+          tabId: targetTabId,
+          mode: nextMode
+        });
+        if (res && res.session) {
+          syncedSession = res.session;
+        } else if (autoAdvanceActive && targetTabId !== null) {
+          const startRes = await chrome.runtime.sendMessage({
+            type: 'START_AUTOPILOT',
+            tabId: targetTabId,
+            mode: nextMode
+          });
+          if (startRes && startRes.session) {
+            syncedSession = startRes.session;
+          }
+        }
+      }
+    } catch {
+      // Ignore runtime sync failures in mocked/offline contexts
+    }
+
+    updateAutopilotBadge(syncedSession);
+    setStatus(
+      nextMode === 'full_autopilot'
+        ? 'Switched to Full Autopilot mode.'
+        : 'Switched to Co-Pilot mode.',
+      'info'
+    );
+  }
+
+  if (autopilotModeBadge) {
+    autopilotModeBadge.setAttribute('role', 'button');
+    autopilotModeBadge.setAttribute('tabindex', '0');
+    autopilotModeBadge.title = 'Click to switch between Co-Pilot and Full Autopilot';
+    autopilotModeBadge.addEventListener('click', () => {
+      void toggleAutopilotModeFromBadge();
+    });
+    autopilotModeBadge.addEventListener('keydown', (e) => {
+      if (e && (e.key === 'Enter' || e.key === ' ')) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        void toggleAutopilotModeFromBadge();
+      }
+    });
+  }
+
   function updateAutoAdvanceUi(enabled) {
     autoAdvanceActive = Boolean(enabled);
     settings.autoAdvanceEnabled = autoAdvanceActive;
-    toggleAutoAdvanceBtn.textContent = autoAdvanceActive ? 'Auto-Advance: ON' : 'Auto-Advance: OFF';
+    toggleAutoAdvanceBtn.textContent = autoAdvanceActive ? 'Stop Auto-Advance' : 'Auto-Advance';
     toggleAutoAdvanceBtn.classList.toggle('btn-auto-active', autoAdvanceActive);
     toggleAutoAdvanceBtn.setAttribute('aria-pressed', autoAdvanceActive ? 'true' : 'false');
+    toggleAutoAdvanceBtn.title = autoAdvanceActive
+      ? 'Stop autonomous course progression'
+      : 'Start autonomous course progression';
   }
 
   function wirePasswordToggle(btn, input) {
     btn.addEventListener('click', () => {
       const showing = input.type === 'text';
       input.type = showing ? 'password' : 'text';
-      btn.style.color = showing ? '' : '#a5b4fc';
+      btn.style.color = showing ? '' : 'var(--accent-blue-ink)';
     });
   }
 
   wirePasswordToggle(toggleKeyBtn, apiKeyInputEl);
   wirePasswordToggle(toggleBackupKeyBtn, backupApiKeyInputEl);
+
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', () => {
+      const current = document.documentElement?.dataset?.theme === 'dark' ? 'dark' : 'light';
+      applyTheme(current === 'dark' ? 'light' : 'dark');
+    });
+  }
 
   function populateModels(provider, selectedModel) {
     const models = provider === 'groq' ? GROQ_MODELS : GEMINI_MODELS;
@@ -127,6 +305,30 @@
     const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
     settings = { ...DEFAULT_SETTINGS, ...stored };
     syncUiFromSettings();
+  }
+
+  async function hasLabHostPermission() {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.permissions && typeof chrome.permissions.contains === 'function') {
+        return await chrome.permissions.contains({ origins: ['https://*/*'] });
+      }
+    } catch {
+      // Ignore permission check failures in mocked/restricted environments
+    }
+    return true;
+  }
+
+  async function refreshLabAccessBanner(forceShow = false) {
+    if (forceShow) {
+      setGrantLabAccessVisible(true);
+      return;
+    }
+    if (!settings.automateLabsAndLti) {
+      setGrantLabAccessVisible(false);
+      return;
+    }
+    const granted = await hasLabHostPermission();
+    setGrantLabAccessVisible(!granted);
   }
 
   async function copyText(text) {
@@ -283,6 +485,119 @@
       draftsListEl.appendChild(createDraftCard(item));
     }
     draftsPanelEl.classList.add('show');
+  }
+
+  function formatLogTimestamp(rawTs) {
+    if (!rawTs) return '--:--:--';
+    if (typeof rawTs === 'string' && /^\d{2}:\d{2}:\d{2}/.test(rawTs)) {
+      return rawTs.slice(0, 8);
+    }
+    const d = new Date(rawTs);
+    if (Number.isNaN(d.getTime())) return '--:--:--';
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function createLogEntryNode(entry) {
+    const row = document.createElement('div');
+    row.className = 'log-entry';
+
+    if (typeof entry === 'string') {
+      const msg = document.createElement('span');
+      msg.className = 'log-msg';
+      msg.textContent = entry;
+      row.appendChild(msg);
+      return row;
+    }
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'log-time';
+    timeEl.textContent = formatLogTimestamp(entry.timestamp || entry.ts || entry.time);
+    row.appendChild(timeEl);
+
+    const levelRaw = typeof entry.level === 'string' ? entry.level.toLowerCase() : 'info';
+    const levelEl = document.createElement('span');
+    levelEl.className = 'log-level';
+    levelEl.dataset.level = levelRaw;
+    levelEl.textContent = levelRaw;
+    row.appendChild(levelEl);
+
+    const stateStr = entry.state || entry.fsmState || '';
+    if (stateStr) {
+      const stateEl = document.createElement('span');
+      stateEl.className = 'log-state';
+      stateEl.textContent = `[${stateStr}]`;
+      row.appendChild(stateEl);
+    }
+
+    const msgEl = document.createElement('span');
+    msgEl.className = 'log-msg';
+    msgEl.textContent = entry.message || entry.msg || '';
+    row.appendChild(msgEl);
+
+    return row;
+  }
+
+  function renderExecutionLogs(payload) {
+    if (!logsMetaEl || !logsListEl) return;
+    const session = payload && payload.session ? payload.session : payload;
+    const state = (session && typeof session.state === 'string' && session.state) ? session.state : 'IDLE';
+    const used = session && typeof session.apiCallsUsed === 'number' ? session.apiCallsUsed : 0;
+    const maxApi = session && typeof session.maxApiCallsPerRun === 'number'
+      ? session.maxApiCallsPerRun
+      : (settings.maxApiCallsPerRun || 60);
+
+    logsMetaEl.textContent = `FSM: ${state} · API calls: ${used} / ${maxApi}`;
+
+    const logs = Array.isArray(payload?.logs)
+      ? payload.logs
+      : (Array.isArray(session?.logs) ? session.logs : []);
+
+    logsListEl.replaceChildren();
+    if (logs.length === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'logs-empty';
+      emptyEl.textContent = 'No execution logs for this tab yet.';
+      logsListEl.appendChild(emptyEl);
+    } else {
+      for (const entry of logs) {
+        logsListEl.appendChild(createLogEntryNode(entry));
+      }
+    }
+
+    if (session) {
+      updateAutopilotBadge(session);
+      if (session.permissionRequired) {
+        setGrantLabAccessVisible(true);
+      }
+    }
+  }
+
+  async function refreshExecutionLogs() {
+    if (!logsDrawer) return;
+    try {
+      let targetTabId = activeTabId;
+      if (targetTabId === null && chrome.tabs && typeof chrome.tabs.query === 'function') {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab && typeof tab.id === 'number') {
+          targetTabId = tab.id;
+          if (isCourseraUrl(tab.url)) {
+            activeTabId = tab.id;
+          }
+        }
+      }
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        const res = await chrome.runtime.sendMessage({
+          type: 'GET_EXECUTION_LOGS',
+          tabId: targetTabId
+        });
+        renderExecutionLogs(res || {});
+      }
+    } catch {
+      renderExecutionLogs({});
+    }
   }
 
   function buildSolveSummary(response) {
@@ -456,6 +771,9 @@
         setStatus(buildSolveSummary(response), 'success');
         renderDraftItems(response.draftItems || []);
       } else {
+        if (response && response.permissionRequired) {
+          setGrantLabAccessVisible(true);
+        }
         setStatus(response?.error || 'Could not solve quiz on this page.', 'error');
       }
     } catch (err) {
@@ -478,6 +796,9 @@
       if (!tab) return;
 
       const res = await sendTabMessageWithInject(tab.id, { type: 'COMPLETE_CURRENT_ITEM' });
+      if (res && res.permissionRequired) {
+        setGrantLabAccessVisible(true);
+      }
       if (res && res.ok) {
         setStatus(res.message || 'Item completed.', 'success');
       } else if (res && res.itemType === 'quiz_or_assignment' && res.status === 'paused') {
@@ -489,7 +810,7 @@
           'Paused: Peer-Graded Assignment detected. Use Shareable Link on the My Submission tab, or Solve This Quiz for essay prompts.',
           'info'
         );
-      } else if (res && (res.itemType === 'code_lab' || res.itemType === 'unsupported')) {
+      } else if (res && (res.itemType === 'code_lab' || res.itemType === 'unsupported' || res.itemType === 'external_app')) {
         setStatus(res.message || res.error || 'Paused on this item.', 'info');
       } else {
         setStatus(
@@ -512,20 +833,54 @@
       if (!tab) return;
 
       const nextEnabled = !autoAdvanceActive;
+      if (nextEnabled && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === 'function') {
+        await chrome.storage.local.set({ autopilotMode: settings.autopilotMode });
+      }
       const res = await sendTabMessageWithInject(tab.id, {
         type: 'SET_AUTO_ADVANCE',
-        enabled: nextEnabled
+        enabled: nextEnabled,
+        mode: settings.autopilotMode,
+        fromPopup: true
       });
+
+      let fsmRes = null;
+      try {
+        if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+          fsmRes = await chrome.runtime.sendMessage(
+            nextEnabled
+              ? { type: 'START_AUTOPILOT', tabId: tab.id, url: tab.url, mode: settings.autopilotMode }
+              : { type: 'STOP_AUTOPILOT', tabId: tab.id }
+          );
+        }
+      } catch {
+        // Silent fallback if background FSM is unavailable in mocked test environments
+      }
+
+      if ((res && res.permissionRequired) || (fsmRes && fsmRes.permissionRequired)) {
+        setGrantLabAccessVisible(true);
+      }
 
       if (res && res.ok) {
         const enabled = Boolean(res.enabled);
         updateAutoAdvanceUi(enabled);
+        updateAutopilotBadge(enabled ? (fsmRes?.session || fsmRes || { active: true, state: 'INSPECTING' }) : null);
         setStatus(
           res.message || (enabled ? 'Auto-Advance started.' : 'Auto-Advance stopped.'),
           enabled ? 'success' : 'info'
         );
+      } else if (fsmRes && fsmRes.ok) {
+        updateAutoAdvanceUi(nextEnabled);
+        updateAutopilotBadge(nextEnabled ? (fsmRes.session || fsmRes) : null);
+        setStatus(
+          fsmRes.message || (nextEnabled ? 'Autopilot started.' : 'Autopilot stopped.'),
+          nextEnabled ? 'success' : 'info'
+        );
       } else {
-        setStatus(res?.error || 'Could not toggle Auto-Advance.', 'error');
+        setStatus(res?.error || fsmRes?.error || 'Could not toggle Auto-Advance.', 'error');
+      }
+
+      if (logsDrawer && logsDrawer.classList.contains('is-open')) {
+        await refreshExecutionLogs();
       }
     } catch (err) {
       setStatus((err && err.message) || 'Could not toggle Auto-Advance.', 'error');
@@ -562,6 +917,68 @@
       shareableLinkBtn.disabled = false;
     }
   });
+
+  if (exportArchiveBtn) {
+    exportArchiveBtn.addEventListener('click', async () => {
+      if (exportArchiveBtn.disabled) return;
+      exportArchiveBtn.disabled = true;
+      setStatus('Exporting Archive Vault ZIP...', 'info');
+      try {
+        const tab = await getActiveCourseraTab('Open an HTTPS Coursera course page first.');
+        if (!tab) return;
+
+        const res = await sendTabMessageWithInject(tab.id, { type: 'EXPORT_ARCHIVE_VAULT' });
+        if (res && res.ok) {
+          const filename = res.filename || 'course-archive.zip';
+          const fileCount = typeof res.fileCount === 'number' ? res.fileCount : 0;
+          setStatus(`Exported ${filename} (${fileCount} files)`, 'success');
+        } else {
+          setStatus(res?.error || 'Could not export Archive Vault.', 'error');
+        }
+      } catch (err) {
+        setStatus((err && err.message) || 'Could not export Archive Vault.', 'error');
+      } finally {
+        exportArchiveBtn.disabled = false;
+      }
+    });
+  }
+
+  if (grantLabAccessBtn) {
+    grantLabAccessBtn.addEventListener('click', async () => {
+      try {
+        if (typeof chrome === 'undefined' || !chrome.permissions || typeof chrome.permissions.request !== 'function') {
+          setStatus('Permissions API is unavailable in this environment.', 'error');
+          return;
+        }
+        const granted = await chrome.permissions.request({ origins: ['https://*/*'] });
+        if (granted) {
+          setGrantLabAccessVisible(false);
+          setStatus('Lab & LTI host access granted.', 'success');
+        } else {
+          setStatus('Lab & LTI host access was declined.', 'info');
+        }
+      } catch (err) {
+        setStatus((err && err.message) || 'Could not request Lab host access.', 'error');
+      }
+    });
+  }
+
+  if (toggleLogsBtn && logsDrawer) {
+    toggleLogsBtn.addEventListener('click', async () => {
+      const nextOpen = !logsDrawer.classList.contains('is-open');
+      logsDrawer.classList.toggle('is-open', nextOpen);
+      toggleLogsBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+      if (nextOpen) {
+        await refreshExecutionLogs();
+      }
+    });
+  }
+
+  if (refreshLogsBtn) {
+    refreshLogsBtn.addEventListener('click', () => {
+      refreshExecutionLogs();
+    });
+  }
 
   copyDiagnosticsBtn.addEventListener('click', async () => {
     copyDiagnosticsBtn.disabled = true;
@@ -620,10 +1037,43 @@
       if (!tab || typeof tab.id !== 'number' || !isCourseraUrl(tab.url)) {
         return;
       }
-      const res = await chrome.tabs.sendMessage(tab.id, { type: 'GET_AUTO_ADVANCE_STATUS' });
-      if (res && res.ok) {
-        activeTabId = tab.id;
-        updateAutoAdvanceUi(Boolean(res.enabled));
+      activeTabId = tab.id;
+
+      let contentEnabled = null;
+      try {
+        const res = await chrome.tabs.sendMessage(tab.id, { type: 'GET_AUTO_ADVANCE_STATUS' });
+        if (res && res.ok) {
+          contentEnabled = Boolean(res.enabled);
+          updateAutoAdvanceUi(contentEnabled);
+        }
+      } catch {
+        // Silent no-op: do not inject scripts on passive popup open
+      }
+
+      try {
+        if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+          const stateRes = await chrome.runtime.sendMessage({
+            type: 'GET_AUTOPILOT_STATE',
+            tabId: tab.id
+          });
+          const session = stateRes && stateRes.session ? stateRes.session : stateRes;
+          if (session && (stateRes?.ok || typeof session.state === 'string')) {
+            const fsmState = typeof session.state === 'string' ? session.state.toUpperCase() : '';
+            const fsmActive = Boolean(session.active) || (Boolean(fsmState) && !INACTIVE_FSM_STATES.has(fsmState));
+            if (contentEnabled === null && fsmActive) {
+              updateAutoAdvanceUi(true);
+            }
+            if (fsmActive && (session.mode === 'full_autopilot' || session.mode === 'copilot')) {
+              settings.autopilotMode = session.mode;
+            }
+            updateAutopilotBadge(session);
+            if (session.permissionRequired) {
+              setGrantLabAccessVisible(true);
+            }
+          }
+        }
+      } catch {
+        // Silent no-op when background FSM is unavailable
       }
     } catch {
       // Silent no-op: do not inject scripts on passive popup open
@@ -631,8 +1081,12 @@
   }
 
   async function init() {
+    applyTheme(getInitialTheme());
+    wireInteractiveSurfaces();
     await loadSettings();
     updateAutoAdvanceUi(Boolean(settings.autoAdvanceEnabled));
+    updateAutopilotBadge(null);
+    await refreshLabAccessBanner(false);
     await restoreLastDrafts();
     await syncAutoAdvanceStatus();
   }

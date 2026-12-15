@@ -158,8 +158,13 @@
       '      "orderedIndices": [<integer>, ...],',
       '      "mathAnswer": "<string>",',
       '      "draftText": "<string>",',
-      includeReasoning ? '      "codeText": "<string>",' : '      "codeText": "<string>"',
-      ...(includeReasoning ? ['      "reasoning": "<1 short sentence>"'] : []),
+      '      "codeText": "<string>",',
+      ...(includeReasoning
+        ? [
+            '      "confidence": <float 0.0-1.0>,',
+            '      "reasoning": "<1 short sentence>"'
+          ]
+        : ['      "confidence": <float 0.0-1.0>']),
       '    }'
     ];
 
@@ -174,6 +179,7 @@
       '- "math": set "fieldValues" (for standard inputs) and "mathAnswer" with the exact simplified expression or LaTeX.',
       '- "essay" or "discussion": set "draftText" to a concise, well-structured, original response addressing all rubric points.',
       '- "code_block" or "lab": set "codeText" to clean, working source code preserving proper indentation (no markdown backtick fences inside codeText).',
+      '- "confidence": optional float between 0.0 and 1.0 indicating your certainty in the answer (e.g. 0.95).',
       ...(includeReasoning ? ['- "reasoning": set to 1 short sentence briefly explaining the answer.'] : []),
       '- Output ONLY raw valid JSON. Do NOT wrap the JSON in markdown fences or add any explanatory commentary.'
     ];
