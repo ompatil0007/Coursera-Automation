@@ -53,8 +53,14 @@ function createFakeElement(tagName = 'div') {
     type: 'text',
     textContent: '',
     disabled: false,
+    hidden: false,
+    checked: false,
     placeholder: '',
-    style: {},
+    style: {
+      setProperty(k, v) {
+        this[k] = v;
+      }
+    },
     dataset: {},
     children,
     classList: {
@@ -91,6 +97,17 @@ function createFakeElement(tagName = 'div') {
     getAttribute(name) {
       return attributes.has(name) ? attributes.get(name) : null;
     },
+    querySelector(sel) {
+      if (typeof sel === 'string' && sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        for (const child of children) {
+          if (child && child.classList && child.classList.contains(cls)) {
+            return child;
+          }
+        }
+      }
+      return null;
+    },
     select() {},
     remove() {},
     appendChild(child) {
@@ -105,58 +122,95 @@ function createFakeElement(tagName = 'div') {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
     },
-    async trigger(type) {
+    async trigger(type, eventArg = {}) {
       const list = listeners.get(type) || [];
       for (const fn of list) {
-        await fn({ target: el });
+        await fn({ target: el, ...eventArg });
       }
     }
   };
   return el;
 }
 
+function createFakeLocalStorage(initial = {}) {
+  const store = new Map(Object.entries(initial));
+  return {
+    getItem(k) {
+      return store.has(k) ? store.get(k) : null;
+    },
+    setItem(k, v) {
+      store.set(k, String(v));
+    },
+    removeItem(k) {
+      store.delete(k);
+    }
+  };
+}
+
 async function run() {
-  // 1. Verify HTML IDs and data-targets
+  // 1. Verify HTML IDs, separated CSS links, and data-targets
   const popupHtml = readRepoFile('popup.html');
   const popupJs = readRepoFile('popup.js');
   const optionsHtml = readRepoFile('options.html');
   const optionsJs = readRepoFile('options.js');
   const manifest = JSON.parse(readRepoFile('manifest.json'));
 
+  assert.strictEqual(/<style\b/i.test(popupHtml), false, 'popup.html must have 0 inline <style> tags');
+  assert.strictEqual(/<style\b/i.test(optionsHtml), false, 'options.html must have 0 inline <style> tags');
+  assert.ok(/<link\s+[^>]*href=['"]popup\.css['"]/i.test(popupHtml), 'popup.html must link popup.css');
+  assert.ok(/<link\s+[^>]*href=['"]options\.css['"]/i.test(optionsHtml), 'options.html must link options.css');
+
   const popupHtmlIds = collectHtmlIds(popupHtml);
   const popupJsIds = collectJsGetElementByIds(popupJs);
-  assert.strictEqual(popupJsIds.length, 23, 'Expected all 23 getElementById calls in popup.js');
+  assert.strictEqual(popupJsIds.length, 32, 'Expected all 32 getElementById calls in popup.js');
   for (const id of popupJsIds) {
     assert.ok(popupHtmlIds.has(id), `popup.js references missing id="${id}" in popup.html`);
   }
-  assert.ok(popupHtmlIds.has('completeItemBtn'), 'popup.html must contain #completeItemBtn');
-  assert.ok(popupHtmlIds.has('toggleAutoAdvanceBtn'), 'popup.html must contain #toggleAutoAdvanceBtn');
-  assert.ok(popupHtmlIds.has('shareableLinkBtn'), 'popup.html must contain #shareableLinkBtn');
-  assert.ok(popupHtmlIds.has('copyDiagnosticsBtn'), 'popup.html must contain #copyDiagnosticsBtn');
-  assert.ok(popupHtml.includes('>v4.2<'), 'popup.html header pill must show v4.2');
+  const requiredPopupIds = [
+    'solveQuizBtn', 'solveBtnLabel', 'completeItemBtn', 'toggleAutoAdvanceBtn',
+    'shareableLinkBtn', 'exportArchiveBtn', 'grantLabAccessBtn', 'autopilotModeBadge',
+    'themeToggleBtn', 'toggleLogsBtn', 'logsDrawer', 'logsMeta', 'refreshLogsBtn',
+    'logsList', 'statusBox', 'modelSelect', 'apiKeyLabel', 'apiKeyInput',
+    'toggleKeyBtn', 'saveKeyBtn', 'testKeyBtn', 'backupKeyField', 'backupApiKeyInput',
+    'toggleBackupKeyBtn', 'saveBackupKeyBtn', 'testBackupKeyBtn', 'draftsPanel',
+    'draftsTitle', 'clearDraftsBtn', 'draftsList', 'openOptionsBtn', 'copyDiagnosticsBtn'
+  ];
+  for (const id of requiredPopupIds) {
+    assert.ok(popupHtmlIds.has(id), `popup.html must contain #${id}`);
+  }
+  assert.ok(popupHtml.includes('>v5.0<'), 'popup.html header pill must show v5.0');
   assert.strictEqual(manifest.version, '5.0.0', 'manifest.json version must be 5.0.0');
   assert.ok(manifest.commands && manifest.commands['solve-current-quiz'], 'manifest.json must define solve-current-quiz command');
-  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v5.0.0 + commands verified).`);
+  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v5.0.0 + separated CSS + commands verified).`);
 
   const optionsHtmlIds = collectHtmlIds(optionsHtml);
   const optionsJsIds = collectJsGetElementByIds(optionsJs);
   const optionsDataTargets = collectDataTargets(optionsHtml);
-  assert.strictEqual(optionsJsIds.length, 17, 'Expected all 17 getElementById calls in options.js');
+  assert.strictEqual(optionsJsIds.length, 36, 'Expected all 36 getElementById calls in options.js');
   for (const id of optionsJsIds) {
     assert.ok(optionsHtmlIds.has(id), `options.js references missing id="${id}" in options.html`);
   }
-  assert.ok(optionsHtmlIds.has('includeReasoning'), 'options.html must contain #includeReasoning');
-  assert.ok(optionsHtmlIds.has('autoAdvanceDelayMs'), 'options.html must contain #autoAdvanceDelayMs');
-  assert.ok(optionsHtmlIds.has('automateVideosAudio'), 'options.html must contain #automateVideosAudio');
-  assert.ok(optionsHtmlIds.has('automateReadings'), 'options.html must contain #automateReadings');
-  assert.ok(optionsHtmlIds.has('automateUngradedPlugins'), 'options.html must contain #automateUngradedPlugins');
-  assert.ok(optionsHtmlIds.has('pauseOnAssignments'), 'options.html must contain #pauseOnAssignments');
+  const requiredOptionsIds = [
+    'themeToggleBtn', 'defaultProvider', 'geminiKey', 'geminiBackupKey', 'geminiModel',
+    'groqKey', 'groqModel', 'requestTimeoutMs', 'maxCharsPerBatch', 'includeReasoning',
+    'autoAdvanceDelayMs', 'automateVideosAudio', 'automateReadings', 'automateUngradedPlugins',
+    'pauseOnAssignments', 'autopilotMode', 'autoSubmitField', 'autoSubmitHint',
+    'autoSubmitQuizzes', 'minConfidenceToSubmit', 'minQuizDwellSec', 'maxRetriesPerQuiz',
+    'minItemDelayMs', 'maxItemDelayMs', 'enablePlaybackFallback16x', 'automateCoachDialogues',
+    'automateDiscussions', 'automatePeerAssignments', 'automateLabsAndLti',
+    'maxComputerUseTurns', 'maxApiCallsPerRun', 'labPermissionStatus',
+    'requestLabPermissionBtn', 'saveBtn', 'resetBtn', 'status'
+  ];
+  for (const id of requiredOptionsIds) {
+    assert.ok(optionsHtmlIds.has(id), `options.html must contain #${id}`);
+  }
+  assert.strictEqual(optionsDataTargets.length, 3, 'Expected 3 data-target password toggles in options.html');
   for (const target of optionsDataTargets) {
     assert.ok(optionsHtmlIds.has(target), `options.html data-target="${target}" missing matching id`);
   }
   console.log(`PASS: All ${optionsJsIds.length} DOM IDs and ${optionsDataTargets.length} data-target attributes exist in options.html.`);
 
-  // 2. Verify Forbidden Patterns Scan across all 21 extension JS and HTML files
+  // 2. Verify Forbidden Patterns Scan across all 23 runtime JS, HTML, and CSS files
   const scanFiles = [
     'defaults.js',
     'background.js',
@@ -178,9 +232,11 @@ async function run() {
     'popup.js',
     'options.js',
     'popup.html',
-    'options.html'
+    'options.html',
+    'popup.css',
+    'options.css'
   ];
-  assert.strictEqual(scanFiles.length, 21, 'Expected 21 runtime JS/HTML files in security scan');
+  assert.strictEqual(scanFiles.length, 23, 'Expected 23 runtime JS/HTML/CSS files in security scan');
   const forbidden = [
     { name: '.innerHTML', re: /\.innerHTML\b/ },
     { name: '.outerHTML', re: /\.outerHTML\b/ },
@@ -194,14 +250,18 @@ async function run() {
       assert.strictEqual(rule.re.test(src), false, `Forbidden pattern ${rule.name} found in ${rel}`);
     }
   }
-  console.log(`PASS: Zero forbidden patterns across all ${scanFiles.length} JS/HTML files.`);
+  console.log(`PASS: Zero forbidden patterns across all ${scanFiles.length} runtime JS/HTML/CSS files.`);
 
-  // 3. Verify popup.js executeScript array & isCourseraUrl() & draft UI behavior
+  // 3. Verify popup.js executeScript array, isCourseraUrl(), draft UI, & v5.0.0 controls
   const defaults = require(path.join(ROOT, 'defaults.js'));
   const popupElements = new Map();
   for (const id of popupHtmlIds) {
     popupElements.set(id, createFakeElement(id.includes('Select') ? 'select' : 'div'));
   }
+  const badgeTextEl = createFakeElement('span');
+  badgeTextEl.className = 'mode-badge-text';
+  popupElements.get('autopilotModeBadge').appendChild(badgeTextEl);
+
   const segGemini = createFakeElement('button');
   segGemini.dataset.provider = 'gemini';
   const segGroq = createFakeElement('button');
@@ -209,6 +269,7 @@ async function run() {
 
   let injectedFiles = null;
   let sentTabMessages = [];
+  let sentRuntimeMessages = [];
   let solveAttempts = 0;
   let diagAttempts = 0;
   let completeAttempts = 0;
@@ -217,14 +278,22 @@ async function run() {
   let solveBtnDisabledDuringSolve = null;
   let autoAdvanceAttempts = 0;
   let shareLinkAttempts = 0;
+  let archiveAttempts = 0;
   let copiedTexts = [];
   let popupStorage = { ...defaults.DEFAULT_SETTINGS };
+  let popupLocalStorage = createFakeLocalStorage();
+  let labHostPermissionGranted = false;
+  let permissionRequestCalls = [];
+  let autopilotRunning = false;
 
+  const popupDocEl = createFakeElement('html');
   const popupContext = {
     URL,
     CourseraSolverDefaults: defaults,
+    localStorage: popupLocalStorage,
     setTimeout,
     clearTimeout,
+    matchMedia: () => ({ matches: false }),
     navigator: {
       clipboard: {
         async writeText(text) {
@@ -233,6 +302,7 @@ async function run() {
       }
     },
     document: {
+      documentElement: popupDocEl,
       body: createFakeElement('body'),
       getElementById(id) {
         return popupElements.get(id) || null;
@@ -258,6 +328,17 @@ async function run() {
           async set(obj) {
             Object.assign(popupStorage, obj);
           }
+        }
+      },
+      permissions: {
+        async contains({ origins }) {
+          assert.deepStrictEqual(Array.from(origins), ['https://*/*']);
+          return labHostPermissionGranted;
+        },
+        async request({ origins }) {
+          permissionRequestCalls.push(Array.from(origins));
+          labHostPermissionGranted = true;
+          return true;
         }
       },
       tabs: {
@@ -305,6 +386,17 @@ async function run() {
               ok: true,
               url: 'https://www.coursera.org/learn/ml/peer/abc/proj/review/SUB_999',
               submissionId: 'SUB_999'
+            };
+          }
+          if (msg.type === 'EXPORT_ARCHIVE_VAULT') {
+            archiveAttempts++;
+            if (archiveAttempts === 1) {
+              throw new Error('Receiving end does not exist');
+            }
+            return {
+              ok: true,
+              filename: 'ml-course-archive.zip',
+              fileCount: 7
             };
           }
           if (msg.type === 'SOLVE_CURRENT_QUIZ') {
@@ -371,7 +463,42 @@ async function run() {
         }
       },
       runtime: {
-        async sendMessage() {
+        async sendMessage(msg) {
+          sentRuntimeMessages.push(msg);
+          if (msg.type === 'START_AUTOPILOT') {
+            autopilotRunning = true;
+            return {
+              ok: true,
+              session: { state: 'INSPECTING', active: true, apiCallsUsed: 1, maxApiCallsPerRun: 60 }
+            };
+          }
+          if (msg.type === 'STOP_AUTOPILOT') {
+            autopilotRunning = false;
+            return {
+              ok: true,
+              session: { state: 'IDLE', active: false, apiCallsUsed: 1, maxApiCallsPerRun: 60 }
+            };
+          }
+          if (msg.type === 'GET_AUTOPILOT_STATE') {
+            return {
+              ok: true,
+              session: autopilotRunning
+                ? { state: 'SOLVING', active: true, apiCallsUsed: 4, maxApiCallsPerRun: 60 }
+                : { state: 'IDLE', active: false, apiCallsUsed: 0, maxApiCallsPerRun: 60 }
+            };
+          }
+          if (msg.type === 'GET_EXECUTION_LOGS') {
+            return {
+              ok: true,
+              state: 'SOLVING',
+              apiCallsUsed: 4,
+              maxApiCallsPerRun: 60,
+              logs: [
+                { timestamp: '2026-12-15T10:15:30Z', level: 'info', state: 'INSPECTING', message: 'Detected quiz item' },
+                { timestamp: '2026-12-15T10:15:35Z', level: 'success', state: 'SOLVING', message: 'Filled 4 questions' }
+              ]
+            };
+          }
           return { ok: true, message: 'OK' };
         },
         openOptionsPage() {}
@@ -381,6 +508,7 @@ async function run() {
   popupContext.window = popupContext;
   vm.createContext(popupContext);
   vm.runInContext(popupJs, popupContext, { filename: 'popup.js' });
+  await new Promise((r) => setTimeout(r, 20));
 
   const { isCourseraUrl, CONTENT_SCRIPT_FILES } = popupContext.window.CQS_POPUP;
 
@@ -412,6 +540,15 @@ async function run() {
   );
   console.log('PASS: popup.js fallback executeScript 8-file list matches manifest.json in exact order.');
 
+  // Check #themeToggleBtn toggles dataset.theme & persists to localStorage
+  assert.strictEqual(popupDocEl.dataset.theme, 'light');
+  await popupElements.get('themeToggleBtn').trigger('click');
+  assert.strictEqual(popupDocEl.dataset.theme, 'dark');
+  assert.strictEqual(popupLocalStorage.getItem('cqsTheme'), 'dark');
+  await popupElements.get('themeToggleBtn').trigger('click');
+  assert.strictEqual(popupDocEl.dataset.theme, 'light');
+  assert.strictEqual(popupLocalStorage.getItem('cqsTheme'), 'light');
+
   // Check isCourseraUrl()
   assert.strictEqual(isCourseraUrl('https://www.coursera.org/learn/ml/exam/1'), true);
   assert.strictEqual(isCourseraUrl('https://coursera.org/'), true);
@@ -420,7 +557,7 @@ async function run() {
   assert.strictEqual(isCourseraUrl('https://notcoursera.org/learn/ml'), false);
   assert.strictEqual(isCourseraUrl('chrome://extensions'), false);
   assert.strictEqual(isCourseraUrl(''), false);
-  console.log('PASS: isCourseraUrl() strictly validates HTTPS Coursera origins.');
+  console.log('PASS: isCourseraUrl() and #themeToggleBtn theme persistence verified.');
 
   // Trigger Solve Quiz -> verify multi-file fallback + draft panel rendering + Insert
   await popupElements.get('solveQuizBtn').trigger('click');
@@ -472,7 +609,7 @@ async function run() {
   assert.strictEqual(popupElements.get('statusBox').textContent, 'Copied DOM diagnostics (2 detected, 1 unmatched).');
   console.log('PASS: popup.js multi-file fallback, draft card rendering, reasoning, diagnostics, Insert, and Clear work.');
 
-  // Trigger Course Tools buttons (#completeItemBtn, #toggleAutoAdvanceBtn, #shareableLinkBtn) with 8-file fallback injection
+  // Trigger Course Tools buttons (#completeItemBtn, #toggleAutoAdvanceBtn, #shareableLinkBtn, #exportArchiveBtn)
   injectedFiles = null;
   await popupElements.get('completeItemBtn').trigger('click');
   assert.strictEqual(injectedFiles.length, 8);
@@ -484,16 +621,26 @@ async function run() {
   await popupElements.get('toggleAutoAdvanceBtn').trigger('click');
   assert.strictEqual(injectedFiles.length, 8);
   assert.deepStrictEqual(Array.from(injectedFiles), expectedContentScriptFiles);
-  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').textContent, 'Auto-Advance: ON');
+  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').textContent, 'Stop Auto-Advance');
   assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').getAttribute('aria-pressed'), 'true');
   assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').classList.contains('btn-auto-active'), true);
   assert.strictEqual(popupElements.get('statusBox').textContent, 'Auto-Advance started.');
+  assert.ok(
+    sentRuntimeMessages.some((m) => m.type === 'START_AUTOPILOT' && m.tabId === 101),
+    'Toggling Auto-Advance ON must send START_AUTOPILOT'
+  );
+  assert.ok(badgeTextEl.textContent.includes('INSPECTING'), 'Active Autopilot must update #autopilotModeBadge');
 
   await popupElements.get('toggleAutoAdvanceBtn').trigger('click');
-  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').textContent, 'Auto-Advance: OFF');
+  assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').textContent, 'Auto-Advance');
   assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').getAttribute('aria-pressed'), 'false');
   assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').classList.contains('btn-auto-active'), false);
   assert.strictEqual(popupElements.get('statusBox').textContent, 'Auto-Advance stopped.');
+  assert.ok(
+    sentRuntimeMessages.some((m) => m.type === 'STOP_AUTOPILOT' && m.tabId === 101),
+    'Toggling Auto-Advance OFF must send STOP_AUTOPILOT'
+  );
+  assert.strictEqual(badgeTextEl.textContent, 'Co-Pilot');
 
   injectedFiles = null;
   copiedTexts = [];
@@ -503,7 +650,42 @@ async function run() {
   assert.deepStrictEqual(copiedTexts, ['https://www.coursera.org/learn/ml/peer/abc/proj/review/SUB_999']);
   assert.ok(popupElements.get('statusBox').textContent.includes('Copied Shareable Link'));
   assert.ok(popupElements.get('statusBox').classList.contains('success'));
-  console.log('PASS: popup.js Course Tools (Complete Item, Auto-Advance toggle, Shareable Link) work with 8-file fallback.');
+
+  // Trigger #exportArchiveBtn -> verifies 8-file fallback + Exported <filename> (<fileCount> files)
+  injectedFiles = null;
+  await popupElements.get('exportArchiveBtn').trigger('click');
+  assert.strictEqual(injectedFiles.length, 8);
+  assert.deepStrictEqual(Array.from(injectedFiles), expectedContentScriptFiles);
+  assert.strictEqual(popupElements.get('statusBox').textContent, 'Exported ml-course-archive.zip (7 files)');
+  assert.ok(popupElements.get('statusBox').classList.contains('success'));
+
+  // Trigger #toggleLogsBtn + #refreshLogsBtn -> opens #logsDrawer, fetches GET_EXECUTION_LOGS, renders #logsList + #logsMeta
+  assert.strictEqual(popupElements.get('logsDrawer').classList.contains('is-open'), false);
+  await popupElements.get('toggleLogsBtn').trigger('click');
+  assert.strictEqual(popupElements.get('logsDrawer').classList.contains('is-open'), true);
+  assert.strictEqual(popupElements.get('toggleLogsBtn').getAttribute('aria-expanded'), 'true');
+  assert.ok(sentRuntimeMessages.some((m) => m.type === 'GET_EXECUTION_LOGS' && m.tabId === 101));
+  assert.strictEqual(popupElements.get('logsMeta').textContent, 'FSM: SOLVING · API calls: 4 / 60');
+  assert.strictEqual(popupElements.get('logsList').children.length, 2);
+  assert.ok(
+    popupElements.get('logsList').children[0].children.some((c) => c.textContent === 'Detected quiz item'),
+    'Log entry must render message via textContent'
+  );
+  await popupElements.get('refreshLogsBtn').trigger('click');
+  assert.strictEqual(
+    sentRuntimeMessages.filter((m) => m.type === 'GET_EXECUTION_LOGS').length,
+    2,
+    'Clicking #refreshLogsBtn must re-fetch GET_EXECUTION_LOGS'
+  );
+
+  // Trigger #grantLabAccessBtn -> requests https://*/* host permission and updates status
+  await popupElements.get('grantLabAccessBtn').trigger('click');
+  assert.strictEqual(permissionRequestCalls.length, 1);
+  assert.deepStrictEqual(permissionRequestCalls[0], ['https://*/*']);
+  assert.strictEqual(popupElements.get('grantLabAccessBtn').hidden, true);
+  assert.strictEqual(popupElements.get('statusBox').textContent, 'Lab & LTI host access granted.');
+  assert.ok(popupElements.get('statusBox').classList.contains('success'));
+  console.log('PASS: popup.js Course Tools, Archive Vault, Execution Logs drawer, and Grant Lab Access work.');
 
   // 3a-2. Verify manual Complete Item -> Solve This Quiz handoff vs Peer Assignment pause
   await popupElements.get('clearDraftsBtn').trigger('click');
@@ -550,11 +732,15 @@ async function run() {
   nextCompleteResponse = null;
   console.log('PASS: popup.js manual Complete Item hands off quizzes to Solve This Quiz and never auto-solves peer assignments.');
 
-  // 3b. Verify popup.js restores drafts on reopen without injecting scripts
+  // 3b. Verify popup.js restores drafts and FSM state on reopen without injecting scripts
   const reopenElements = new Map();
   for (const id of popupHtmlIds) {
     reopenElements.set(id, createFakeElement(id.includes('Select') ? 'select' : 'div'));
   }
+  const reopenBadgeTextEl = createFakeElement('span');
+  reopenBadgeTextEl.className = 'mode-badge-text';
+  reopenElements.get('autopilotModeBadge').appendChild(reopenBadgeTextEl);
+
   const reopenSegGemini = createFakeElement('button');
   reopenSegGemini.dataset.provider = 'gemini';
   const reopenSegGroq = createFakeElement('button');
@@ -562,13 +748,17 @@ async function run() {
 
   let reopenInjected = false;
   const reopenMessages = [];
+  const reopenRuntimeMessages = [];
+  const reopenStorage = { ...popupStorage, autopilotMode: 'full_autopilot' };
   const reopenContext = {
     URL,
     CourseraSolverDefaults: defaults,
+    localStorage: createFakeLocalStorage({ cqsTheme: 'dark' }),
     setTimeout,
     clearTimeout,
     navigator: { clipboard: { async writeText() {} } },
     document: {
+      documentElement: createFakeElement('html'),
       body: createFakeElement('body'),
       getElementById(id) {
         return reopenElements.get(id) || null;
@@ -587,13 +777,18 @@ async function run() {
           async get(keys) {
             const out = {};
             for (const k of keys) {
-              if (Object.prototype.hasOwnProperty.call(popupStorage, k)) out[k] = popupStorage[k];
+              if (Object.prototype.hasOwnProperty.call(reopenStorage, k)) out[k] = reopenStorage[k];
             }
             return out;
           },
           async set(obj) {
-            Object.assign(popupStorage, obj);
+            Object.assign(reopenStorage, obj);
           }
+        }
+      },
+      permissions: {
+        async contains() {
+          return true;
         }
       },
       tabs: {
@@ -632,7 +827,14 @@ async function run() {
         }
       },
       runtime: {
-        async sendMessage() {
+        async sendMessage(msg) {
+          reopenRuntimeMessages.push(msg);
+          if (msg.type === 'GET_AUTOPILOT_STATE') {
+            return {
+              ok: true,
+              session: { state: 'SOLVING', active: true, apiCallsUsed: 4, maxApiCallsPerRun: 60 }
+            };
+          }
           return { ok: true, message: 'OK' };
         },
         openOptionsPage() {}
@@ -645,11 +847,17 @@ async function run() {
   await new Promise((r) => setTimeout(r, 20));
 
   assert.strictEqual(reopenInjected, false, 'Passive popup open must NOT inject content scripts');
+  assert.strictEqual(reopenContext.document.documentElement.dataset.theme, 'dark');
   assert.ok(
     reopenMessages.some((m) => m.tabId === 202 && m.msg.type === 'GET_AUTO_ADVANCE_STATUS'),
     'Passive popup init must call GET_AUTO_ADVANCE_STATUS on Coursera tabs'
   );
-  assert.strictEqual(reopenElements.get('toggleAutoAdvanceBtn').textContent, 'Auto-Advance: ON');
+  assert.ok(
+    reopenRuntimeMessages.some((m) => m.type === 'GET_AUTOPILOT_STATE' && m.tabId === 202),
+    'Passive popup init must call GET_AUTOPILOT_STATE'
+  );
+  assert.strictEqual(reopenBadgeTextEl.textContent, 'Full Autopilot · SOLVING · 4/60');
+  assert.strictEqual(reopenElements.get('toggleAutoAdvanceBtn').textContent, 'Stop Auto-Advance');
   assert.strictEqual(reopenElements.get('toggleAutoAdvanceBtn').getAttribute('aria-pressed'), 'true');
   assert.strictEqual(reopenElements.get('toggleAutoAdvanceBtn').classList.contains('btn-auto-active'), true);
   assert.strictEqual(reopenElements.get('draftsPanel').classList.contains('show'), true);
@@ -668,20 +876,24 @@ async function run() {
     reopenMessages.some((m) => m.tabId === 202 && m.msg.type === 'CLEAR_DRAFTS'),
     'Clear on restored draft must send CLEAR_DRAFTS'
   );
-  console.log('PASS: popup.js restores drafts on reopen without script injection and clears them cleanly.');
+  console.log('PASS: popup.js restores drafts, theme, and FSM badge state on reopen without script injection.');
 
-  // 4. Verify options.js numeric validation, save, and two-click inline reset
+  // 4. Verify options.js 29-key loading, autopilot guardrails, clamping, permissions, save, and two-click reset
   const optionsElements = new Map();
   for (const id of optionsHtmlIds) {
-    optionsElements.set(id, createFakeElement(id.includes('Model') || id.includes('Provider') ? 'select' : 'input'));
+    optionsElements.set(id, createFakeElement(id.includes('Model') || id.includes('Provider') || id === 'autopilotMode' ? 'select' : 'input'));
   }
   optionsElements.get('resetBtn').textContent = 'Reset to Defaults';
   let optionsStorage = { ...defaults.DEFAULT_SETTINGS };
   let scheduledTimers = new Map();
   let nextTimerId = 1;
+  let optionsLabPermGranted = false;
+  let optionsPermRequestCalls = 0;
 
   const optionsContext = {
     CourseraSolverDefaults: defaults,
+    localStorage: createFakeLocalStorage(),
+    matchMedia: () => ({ matches: false }),
     setTimeout(fn, delay) {
       const id = nextTimerId++;
       scheduledTimers.set(id, { fn, delay });
@@ -691,6 +903,7 @@ async function run() {
       scheduledTimers.delete(id);
     },
     document: {
+      documentElement: createFakeElement('html'),
       getElementById(id) {
         return optionsElements.get(id) || null;
       },
@@ -715,6 +928,18 @@ async function run() {
             Object.assign(optionsStorage, obj);
           }
         }
+      },
+      permissions: {
+        async contains({ origins }) {
+          assert.deepStrictEqual(Array.from(origins), ['https://*/*']);
+          return optionsLabPermGranted;
+        },
+        async request({ origins }) {
+          assert.deepStrictEqual(Array.from(origins), ['https://*/*']);
+          optionsPermRequestCalls++;
+          optionsLabPermGranted = true;
+          return true;
+        }
       }
     }
   };
@@ -731,6 +956,33 @@ async function run() {
   assert.strictEqual(Boolean(optionsElements.get('automateReadings').checked), true);
   assert.strictEqual(Boolean(optionsElements.get('automateUngradedPlugins').checked), true);
   assert.strictEqual(Boolean(optionsElements.get('pauseOnAssignments').checked), false);
+  assert.strictEqual(optionsElements.get('autopilotMode').value, 'copilot');
+  assert.strictEqual(optionsElements.get('autoSubmitQuizzes').disabled, true, '#autoSubmitQuizzes must be disabled in copilot mode');
+  assert.strictEqual(optionsElements.get('autoSubmitQuizzes').checked, false);
+  assert.strictEqual(optionsElements.get('minConfidenceToSubmit').value, '0.85');
+  assert.strictEqual(optionsElements.get('minQuizDwellSec').value, '25');
+  assert.strictEqual(optionsElements.get('maxRetriesPerQuiz').value, '1');
+  assert.strictEqual(optionsElements.get('minItemDelayMs').value, '2500');
+  assert.strictEqual(optionsElements.get('maxItemDelayMs').value, '6000');
+  assert.strictEqual(optionsElements.get('enablePlaybackFallback16x').checked, true);
+  assert.strictEqual(optionsElements.get('automateCoachDialogues').checked, true);
+  assert.strictEqual(optionsElements.get('automateDiscussions').checked, true);
+  assert.strictEqual(optionsElements.get('automatePeerAssignments').checked, false);
+  assert.strictEqual(optionsElements.get('automateLabsAndLti').checked, false);
+  assert.strictEqual(optionsElements.get('maxComputerUseTurns').value, '20');
+  assert.strictEqual(optionsElements.get('maxApiCallsPerRun').value, '60');
+  assert.strictEqual(optionsElements.get('labPermissionStatus').textContent, 'Not Granted');
+
+  // Switching autopilotMode -> full_autopilot enables #autoSubmitQuizzes
+  optionsElements.get('autopilotMode').value = 'full_autopilot';
+  await optionsElements.get('autopilotMode').trigger('change');
+  assert.strictEqual(optionsElements.get('autoSubmitQuizzes').disabled, false, '#autoSubmitQuizzes must be enabled in full_autopilot mode');
+
+  // Request optional lab host permission
+  await optionsElements.get('requestLabPermissionBtn').trigger('click');
+  assert.strictEqual(optionsPermRequestCalls, 1);
+  assert.strictEqual(optionsElements.get('labPermissionStatus').textContent, 'Granted');
+  assert.ok(optionsElements.get('labPermissionStatus').classList.contains('is-granted'));
 
   // Out-of-range timeout rejected
   optionsElements.get('requestTimeoutMs').value = '100';
@@ -745,7 +997,7 @@ async function run() {
     assert.ok(optionsElements.get('status').classList.contains('error'), `Expected delay=${badDelay} to be rejected`);
   }
 
-  // Valid save (including Course Automation settings, preserving existing autoAdvanceEnabled=true)
+  // Valid save + clamping of v5.0.0 numeric fields (preserving runtime autoAdvanceEnabled=true)
   optionsStorage.autoAdvanceEnabled = true;
   optionsElements.get('defaultProvider').value = 'groq';
   optionsElements.get('geminiKey').value = 'AIzaTestPrimaryKey123';
@@ -761,7 +1013,22 @@ async function run() {
   optionsElements.get('automateReadings').checked = true;
   optionsElements.get('automateUngradedPlugins').checked = false;
   optionsElements.get('pauseOnAssignments').checked = true;
+  optionsElements.get('autopilotMode').value = 'full_autopilot';
+  optionsElements.get('autoSubmitQuizzes').checked = true;
+  optionsElements.get('minConfidenceToSubmit').value = '0.20'; // clamped to 0.5
+  optionsElements.get('minQuizDwellSec').value = '250';       // clamped to 180
+  optionsElements.get('maxRetriesPerQuiz').value = '9';       // clamped to 3
+  optionsElements.get('minItemDelayMs').value = '5000';
+  optionsElements.get('maxItemDelayMs').value = '2000';       // clamped up to minItemDelayMs (5000)
+  optionsElements.get('enablePlaybackFallback16x').checked = false;
+  optionsElements.get('automateCoachDialogues').checked = false;
+  optionsElements.get('automateDiscussions').checked = false;
+  optionsElements.get('automatePeerAssignments').checked = true;
+  optionsElements.get('automateLabsAndLti').checked = true;
+  optionsElements.get('maxComputerUseTurns').value = '99';    // clamped to 40
+  optionsElements.get('maxApiCallsPerRun').value = '500';     // clamped to 300
   await optionsElements.get('saveBtn').trigger('click');
+
   assert.strictEqual(optionsStorage.llmProvider, 'groq');
   assert.strictEqual(optionsStorage.geminiApiKey, 'AIzaTestPrimaryKey123');
   assert.strictEqual(optionsStorage.geminiBackupApiKey, 'AIzaTestBackupKey456');
@@ -776,6 +1043,20 @@ async function run() {
   assert.strictEqual(optionsStorage.automateReadings, true);
   assert.strictEqual(optionsStorage.automateUngradedPlugins, false);
   assert.strictEqual(optionsStorage.pauseOnAssignments, true);
+  assert.strictEqual(optionsStorage.autopilotMode, 'full_autopilot');
+  assert.strictEqual(optionsStorage.autoSubmitQuizzes, true);
+  assert.strictEqual(optionsStorage.minConfidenceToSubmit, 0.5);
+  assert.strictEqual(optionsStorage.minQuizDwellSec, 180);
+  assert.strictEqual(optionsStorage.maxRetriesPerQuiz, 3);
+  assert.strictEqual(optionsStorage.minItemDelayMs, 5000);
+  assert.strictEqual(optionsStorage.maxItemDelayMs, 5000);
+  assert.strictEqual(optionsStorage.enablePlaybackFallback16x, false);
+  assert.strictEqual(optionsStorage.automateCoachDialogues, false);
+  assert.strictEqual(optionsStorage.automateDiscussions, false);
+  assert.strictEqual(optionsStorage.automatePeerAssignments, true);
+  assert.strictEqual(optionsStorage.automateLabsAndLti, true);
+  assert.strictEqual(optionsStorage.maxComputerUseTurns, 40);
+  assert.strictEqual(optionsStorage.maxApiCallsPerRun, 300);
   assert.strictEqual(optionsStorage.autoAdvanceEnabled, true, 'Save must not overwrite runtime autoAdvanceEnabled');
 
   // Two-click inline reset: first click enters confirmation state & expires after 4000ms
@@ -814,10 +1095,25 @@ async function run() {
   assert.strictEqual(optionsElements.get('automateReadings').checked, true);
   assert.strictEqual(optionsElements.get('automateUngradedPlugins').checked, true);
   assert.strictEqual(optionsElements.get('pauseOnAssignments').checked, false);
+  assert.strictEqual(optionsElements.get('autopilotMode').value, 'copilot');
+  assert.strictEqual(optionsElements.get('autoSubmitQuizzes').disabled, true, 'Reset must re-disable #autoSubmitQuizzes');
+  assert.strictEqual(optionsElements.get('autoSubmitQuizzes').checked, false);
+  assert.strictEqual(optionsElements.get('minConfidenceToSubmit').value, '0.85');
+  assert.strictEqual(optionsElements.get('minQuizDwellSec').value, '25');
+  assert.strictEqual(optionsElements.get('maxRetriesPerQuiz').value, '1');
+  assert.strictEqual(optionsElements.get('minItemDelayMs').value, '2500');
+  assert.strictEqual(optionsElements.get('maxItemDelayMs').value, '6000');
+  assert.strictEqual(optionsElements.get('enablePlaybackFallback16x').checked, true);
+  assert.strictEqual(optionsElements.get('automateCoachDialogues').checked, true);
+  assert.strictEqual(optionsElements.get('automateDiscussions').checked, true);
+  assert.strictEqual(optionsElements.get('automatePeerAssignments').checked, false);
+  assert.strictEqual(optionsElements.get('automateLabsAndLti').checked, false);
+  assert.strictEqual(optionsElements.get('maxComputerUseTurns').value, '20');
+  assert.strictEqual(optionsElements.get('maxApiCallsPerRun').value, '60');
   assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Reset to Defaults');
   assert.ok(optionsElements.get('status').classList.contains('success'));
   assert.strictEqual(optionsElements.get('status').textContent, 'Reset to default settings.');
-  console.log('PASS: options.js loads, validates, saves, and performs two-click inline reset.');
+  console.log('PASS: options.js loads all 29 settings, clamps v5.0.0 fields, checks permissions, saves, and performs two-click inline reset.');
 }
 
 run().catch((err) => {
