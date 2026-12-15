@@ -793,6 +793,124 @@
     return false;
   }
 
+  function isExcludedContextNode(el, containers) {
+    if (!el) return true;
+    if (typeof el.closest === 'function') {
+      if (el.closest('nav, aside, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"], [data-testid*="sidebar" i], [data-testid*="outline" i], [class*="Sidebar" i], [class*="ItemList" i], #cqs-auto-pill, #cqs-toast')) {
+        return true;
+      }
+      if (el.closest('button, [role="button"], form input, form select, form textarea')) {
+        return true;
+      }
+    }
+    if (Array.isArray(containers)) {
+      for (const c of containers) {
+        if (c === el || (typeof c.contains === 'function' && c.contains(el)) || (typeof el.contains === 'function' && el.contains(c))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function extractAssignmentPageContext(containers) {
+    if (typeof document === 'undefined') return '';
+    const dom = getDom();
+    const pathname = typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string'
+      ? window.location.pathname
+      : '';
+    const hash = typeof window !== 'undefined' && window.location && typeof window.location.hash === 'string'
+      ? window.location.hash
+      : '';
+    const isAssignmentSubmission = /\/assignment-submission\//i.test(pathname) || /\/assignment-submission\//i.test(hash);
+
+    const mainRoot = document.querySelector('main, [role="main"], #main-content, .rc-ItemLayout') || document.body;
+    if (!mainRoot || typeof mainRoot.querySelectorAll !== 'function') return '';
+
+    const sectionHeadingRe = /^(?:overview|goals?|scenario|instructions?|background|context)\b/i;
+    const explicitHeadings = Array.from(mainRoot.querySelectorAll('h1, h2, h3, h4')).filter((h) => {
+      if (isExcludedContextNode(h, containers) || !isVisibleInteractiveOrTextNode(h)) return false;
+      return sectionHeadingRe.test(dom.normalizeWhitespace(h.textContent));
+    });
+
+    if (!isAssignmentSubmission && explicitHeadings.length === 0) {
+      return '';
+    }
+
+    const parts = [];
+    const seenTexts = new Set();
+    const addPart = (raw) => {
+      const txt = dom.normalizeWhitespace(raw);
+      if (!txt || txt.length < 10) return;
+      if (/^(?:loading\.{0,3}|back|next|submit|save\s+draft|honor\s+code)$/i.test(txt)) return;
+      if (seenTexts.has(txt)) return;
+      for (const existing of seenTexts) {
+        if (existing.includes(txt)) return;
+      }
+      seenTexts.add(txt);
+      parts.push(txt);
+    };
+
+    const priorityNodes = Array.from(
+      mainRoot.querySelectorAll(
+        '[data-testid*="overview" i], [data-testid*="scenario" i], [data-testid*="instruction" i], [data-testid*="background" i], [data-testid*="context" i], [class*="overview" i], [class*="scenario" i], [data-testid="cml-viewer"], .rc-CML'
+      )
+    );
+    for (const node of priorityNodes) {
+      if (isExcludedContextNode(node, containers) || !isVisibleInteractiveOrTextNode(node)) continue;
+      addPart(dom.extractMathAwareText(node));
+    }
+
+    for (const h of explicitHeadings) {
+      const section = typeof h.closest === 'function' ? h.closest('section, article, [data-testid], div') : null;
+      if (section && section !== mainRoot && !isExcludedContextNode(section, containers)) {
+        addPart(dom.extractMathAwareText(section));
+        continue;
+      }
+      addPart(dom.extractMathAwareText(h));
+      let sib = h.nextElementSibling;
+      let steps = 0;
+      while (sib && steps < 6) {
+        if (isExcludedContextNode(sib, containers)) break;
+        if (/^H[1-4]$/i.test(sib.tagName || '')) break;
+        if (isVisibleInteractiveOrTextNode(sib)) {
+          addPart(dom.extractMathAwareText(sib));
+        }
+        sib = sib.nextElementSibling;
+        steps++;
+      }
+    }
+
+    if (parts.length === 0 && isAssignmentSubmission) {
+      const fallbackBlocks = Array.from(mainRoot.querySelectorAll('p, li')).filter(
+        (el) => !isExcludedContextNode(el, containers) && isVisibleInteractiveOrTextNode(el)
+      );
+      for (const el of fallbackBlocks.slice(0, 12)) {
+        addPart(dom.extractMathAwareText(el));
+      }
+    }
+
+    return parts.join('\n').slice(0, 2500);
+  }
+
+  function isVisibleInteractiveOrTextNode(el) {
+    if (!el) return false;
+    if (el.hidden === true || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+    if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"]')) return false;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
+    if (win && typeof win.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch {
+        // Ignore computed style issues in synthetic DOMs
+      }
+    }
+    return true;
+  }
+
   function extractQuestionsWithContainers() {
     const containers = findQuestionContainers();
     const questions = [];
@@ -807,6 +925,21 @@
       }
       questions.push(extracted);
       extractedContainers.push(container);
+    }
+
+    if (questions.some((q) => q.type === 'essay' || q.type === 'discussion' || q.type === 'short_answer')) {
+      const pageContext = extractAssignmentPageContext(containers);
+      if (pageContext) {
+        for (const q of questions) {
+          if (
+            (q.type === 'essay' || q.type === 'discussion' || q.type === 'short_answer') &&
+            typeof q.prompt === 'string' &&
+            !q.prompt.startsWith('[Assignment Context]')
+          ) {
+            q.prompt = `[Assignment Context]\n${pageContext}\n\n[Question]\n${q.prompt}`;
+          }
+        }
+      }
     }
 
     return { questions, containers: extractedContainers };

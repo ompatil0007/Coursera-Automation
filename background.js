@@ -6,6 +6,8 @@ const { promptBuilder, responseParser, autopilotFsm, jupyterSolver, cdpControlle
 const AUTOPILOT_ALARM_NAME = 'cqs-autopilot-heartbeat';
 
 const FAILOVER_ELIGIBLE_STATUSES = new Set([429, 401, 403, 500, 502, 503, 504]);
+const TRANSIENT_RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash';
 const CONTENT_SCRIPT_FILES = [
   'content/dom_utils.js',
   'content/extractors.js',
@@ -84,6 +86,15 @@ function isFailoverEligible(err) {
   if (!err) return false;
   if (err.name === 'AbortError') return true;
   return typeof err.status === 'number' && FAILOVER_ELIGIBLE_STATUSES.has(err.status);
+}
+
+function isTransientError(err) {
+  if (!err) return false;
+  if (typeof err.status === 'number') {
+    return TRANSIENT_RETRY_STATUSES.has(err.status);
+  }
+  if (err.name === 'AbortError' || err.name === 'TypeError') return true;
+  return /network|fetch|timeout|econnreset|etimedout|socket|unavailable/i.test(err.message || '');
 }
 
 async function callGroq(apiKey, model, prompt, timeoutMs, options = {}) {
@@ -207,22 +218,103 @@ async function callGemini(apiKey, model, prompt, timeoutMs, options = {}) {
   return options.rawText ? content : responseParser.extractJsonFromText(content);
 }
 
+async function callGeminiWithRetry(apiKey, model, payload, timeoutMs, options = {}) {
+  const maxAttempts = Number.isInteger(options.maxAttempts) && options.maxAttempts > 0
+    ? options.maxAttempts
+    : 3;
+  const baseDelays = Array.isArray(options.retryDelaysMs) && options.retryDelaysMs.length > 0
+    ? options.retryDelaysMs
+    : [1500, 3000, 6000];
+  const sleepFn = typeof options.sleepFn === 'function'
+    ? options.sleepFn
+    : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  let lastError = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await callGemini(apiKey, model, payload, timeoutMs, options);
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts - 1 || !isTransientError(err)) {
+        throw err;
+      }
+      const baseDelay = typeof baseDelays[attempt] === 'number'
+        ? baseDelays[attempt]
+        : (baseDelays[baseDelays.length - 1] || 1500);
+      const jitter = typeof options.retryJitterMs === 'number'
+        ? options.retryJitterMs
+        : (Array.isArray(options.retryDelaysMs) ? 0 : Math.floor(Math.random() * 350));
+      await sleepFn(Math.max(0, baseDelay + jitter));
+    }
+  }
+  throw lastError || new Error('Gemini API request failed.');
+}
+
 async function callGeminiWithFailover(keys, model, prompt, timeoutMs, options = {}) {
   const validKeys = keys.map((k) => (k || '').trim()).filter(Boolean);
+  if (validKeys.length === 0) {
+    throw new Error('No Gemini API key configured.');
+  }
+  const meta = options._meta && typeof options._meta === 'object' ? options._meta : null;
   let lastError = null;
+
   for (let i = 0; i < validKeys.length; i++) {
     try {
-      return await callGemini(validKeys[i], model, prompt, timeoutMs, options);
+      const res = await callGeminiWithRetry(validKeys[i], model, prompt, timeoutMs, options);
+      if (meta) {
+        meta.usedProvider = 'gemini';
+        meta.usedModel = model;
+      }
+      return res;
     } catch (err) {
       lastError = err;
       if (i < validKeys.length - 1 && isFailoverEligible(err)) {
         console.warn(`Primary Gemini key failed (${err.message}); failing over to backup Gemini key.`);
         continue;
       }
-      throw err;
+      if (!isTransientError(err)) {
+        throw err;
+      }
     }
   }
-  throw lastError || new Error('No Gemini API key configured.');
+
+  if (lastError && isTransientError(lastError) && model !== GEMINI_FALLBACK_MODEL && !options.disableModelFallback) {
+    for (let i = 0; i < validKeys.length; i++) {
+      try {
+        console.warn(`Gemini model ${model} unavailable (${lastError.message}); falling back to ${GEMINI_FALLBACK_MODEL}.`);
+        const res = await callGeminiWithRetry(validKeys[i], GEMINI_FALLBACK_MODEL, prompt, timeoutMs, options);
+        if (meta) {
+          meta.usedProvider = 'gemini';
+          meta.usedModel = GEMINI_FALLBACK_MODEL;
+          meta.fallbackNote = `Gemini ${model} unavailable; succeeded on ${GEMINI_FALLBACK_MODEL}.`;
+        }
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (!isTransientError(err) && !isFailoverEligible(err)) {
+          throw err;
+        }
+      }
+    }
+  }
+
+  const groqKey = typeof options.groqApiKey === 'string' ? options.groqApiKey.trim() : '';
+  const isTextRequest = !options.rawBody && !options.imageBase64;
+  if (lastError && isTransientError(lastError) && isTextRequest && groqKey && validateApiKey('groq', groqKey).valid) {
+    const groqModel = (typeof options.groqModel === 'string' && options.groqModel.trim())
+      ? options.groqModel.trim()
+      : DEFAULT_SETTINGS.groqModel;
+    console.warn(`All Gemini attempts failed (${lastError.message}); failing over to Groq (${groqModel}).`);
+    const res = await callGroq(groqKey, groqModel, prompt, timeoutMs, options);
+    if (meta) {
+      meta.usedProvider = 'groq';
+      meta.usedModel = groqModel;
+      meta.fallbackNote = `Gemini unavailable (${lastError.message}); failed over to Groq (${groqModel}).`;
+    }
+    return res;
+  }
+
+  throw lastError || new Error('Gemini API request failed.');
 }
 
 async function solveQuestions(questions, tabId, windowId) {
@@ -269,6 +361,8 @@ async function solveQuestions(questions, tabId, windowId) {
   const includeReasoning = Boolean(settings.includeReasoning);
   let attemptedVisionCapture = false;
   let capturedPngBase64 = '';
+  let effectiveProvider = provider;
+  let effectiveModel = model;
 
   for (const batch of batches) {
     if (hasTabId && autopilotFsm) {
@@ -300,7 +394,12 @@ async function solveQuestions(questions, tabId, windowId) {
     }
 
     let prompt = promptBuilder.buildQuizPrompt(batch, { includeReasoning });
-    const geminiOptions = {};
+    const failoverMeta = {};
+    const geminiOptions = {
+      groqApiKey: settings.groqApiKey,
+      groqModel: settings.groqModel,
+      _meta: failoverMeta
+    };
     if (batchHasVisualMedia && provider === 'gemini' && capturedPngBase64) {
       prompt += '\n\n[Visual Media Attached] Inspect any visible charts, diagrams, graphs, or math images in the attached screenshot when answering questions with hasVisualMedia.';
       geminiOptions.imageBase64 = capturedPngBase64;
@@ -310,6 +409,20 @@ async function solveQuestions(questions, tabId, windowId) {
     const parsed = provider === 'groq'
       ? await callGroq(settings.groqApiKey.trim(), model, prompt, timeoutMs)
       : await callGeminiWithFailover(candidateGeminiKeys, model, prompt, timeoutMs, geminiOptions);
+
+    if (failoverMeta.usedProvider) {
+      effectiveProvider = failoverMeta.usedProvider;
+    }
+    if (failoverMeta.usedModel) {
+      effectiveModel = failoverMeta.usedModel;
+    }
+    if (failoverMeta.fallbackNote && hasTabId && autopilotFsm) {
+      const s = await autopilotFsm.getSession(tabId);
+      if (s) {
+        autopilotFsm.appendLog(s, 'warn', failoverMeta.fallbackNote);
+        await autopilotFsm.saveSession(s);
+      }
+    }
 
     const normalized = responseParser.validateAnswersPayload(parsed);
     for (const ans of normalized) {
@@ -323,7 +436,7 @@ async function solveQuestions(questions, tabId, windowId) {
     (a, b) => a.questionIndex - b.questionIndex
   );
 
-  return { answers, provider, model, batchCount: batches.length };
+  return { answers, provider: effectiveProvider, model: effectiveModel, batchCount: batches.length };
 }
 
 async function generateAgentCompletion(message, sender) {
@@ -381,17 +494,29 @@ async function generateAgentCompletion(message, sender) {
     }
   }
 
+  const failoverMeta = {};
   const llmOptions = {
     rawText: true,
     systemPrompt,
     expectJson,
-    maxTokens
+    maxTokens,
+    groqApiKey: settings.groqApiKey,
+    groqModel: settings.groqModel,
+    _meta: failoverMeta
   };
 
   try {
     const text = provider === 'groq'
       ? await callGroq(settings.groqApiKey.trim(), model, userPrompt, timeoutMs, llmOptions)
       : await callGeminiWithFailover(candidateGeminiKeys, model, userPrompt, timeoutMs, llmOptions);
+
+    if (failoverMeta.fallbackNote && tabId !== null && autopilotFsm) {
+      const s = await autopilotFsm.getSession(tabId);
+      if (s) {
+        autopilotFsm.appendLog(s, 'warn', failoverMeta.fallbackNote);
+        await autopilotFsm.saveSession(s);
+      }
+    }
 
     let parsed = null;
     if (expectJson) {
@@ -406,8 +531,8 @@ async function generateAgentCompletion(message, sender) {
       ok: true,
       text,
       parsed,
-      provider,
-      model
+      provider: failoverMeta.usedProvider || provider,
+      model: failoverMeta.usedModel || model
     };
   } catch (err) {
     return {
@@ -705,6 +830,30 @@ async function findSessionForTab(tabId) {
   return Object.values(all).find((s) => s && s.childTabId === tabId) || null;
 }
 
+async function waitForTabReady(tabId, timeoutMs = 5000) {
+  if (typeof tabId !== 'number' || !Number.isFinite(tabId) || !chrome.tabs || typeof chrome.tabs.get !== 'function') {
+    return null;
+  }
+  const deadline = Date.now() + (Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 5000);
+  let latestTab = null;
+  while (Date.now() <= deadline) {
+    try {
+      latestTab = await chrome.tabs.get(tabId);
+    } catch {
+      return latestTab;
+    }
+    const url = latestTab && typeof latestTab.url === 'string' ? latestTab.url.trim() : '';
+    const isHttp = /^https?:/i.test(url) && !/^about:blank/i.test(url);
+    const isComplete = !latestTab?.status || latestTab.status === 'complete';
+    if (isHttp && isComplete) {
+      return latestTab;
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return latestTab;
+}
+
 async function handleRunJupyterSolver(message, sender) {
   if (!jupyterSolver || typeof jupyterSolver.solveNotebook !== 'function') {
     return {
@@ -744,13 +893,29 @@ async function handleRunJupyterSolver(message, sender) {
   let labUrl = typeof message?.labUrl === 'string' && message.labUrl.trim()
     ? message.labUrl.trim()
     : '';
-  if (!labUrl && targetTabId !== null && chrome.tabs && typeof chrome.tabs.get === 'function') {
-    try {
-      const targetTab = await chrome.tabs.get(targetTabId);
-      labUrl = targetTab && typeof targetTab.url === 'string' ? targetTab.url : '';
-    } catch {
-      labUrl = '';
+  if ((!labUrl || /^about:blank/i.test(labUrl)) && targetTabId !== null && chrome.tabs && typeof chrome.tabs.get === 'function') {
+    const isChildTab = Boolean(session && session.childTabId === targetTabId);
+    const targetTab = isChildTab
+      ? await waitForTabReady(targetTabId, 5000)
+      : await chrome.tabs.get(targetTabId).catch(() => null);
+    if (targetTab && typeof targetTab.url === 'string' && targetTab.url.trim()) {
+      labUrl = targetTab.url.trim();
     }
+  }
+
+  if (
+    message?.allowComputerUseFallback === true &&
+    labUrl &&
+    /^https:/i.test(labUrl) &&
+    typeof jupyterSolver.parseJupyterLabUrl === 'function' &&
+    !jupyterSolver.parseJupyterLabUrl(labUrl).isJupyter
+  ) {
+    return await handleRunComputerUseTask({
+      ...message,
+      tabId: targetTabId,
+      url: labUrl,
+      autoRouteJupyter: false
+    }, sender);
   }
 
   const settings = await getSettings();
@@ -798,6 +963,23 @@ async function handleRunJupyterSolver(message, sender) {
   if (session) {
     const refreshed = await autopilotFsm.getSession(session.parentTabId);
     if (refreshed) {
+      if (
+        message?.closeChildTabOnDone === true &&
+        result &&
+        result.ok &&
+        (result.status === 'submitted' || result.status === 'no_exercises') &&
+        refreshed.childTabId === targetTabId
+      ) {
+        try {
+          if (chrome.tabs && typeof chrome.tabs.remove === 'function') {
+            await chrome.tabs.remove(targetTabId);
+          }
+        } catch {
+          // Ignore tab close failure if child tab was already closed
+        }
+        refreshed.childTabId = null;
+        autopilotFsm.appendLog(refreshed, 'info', `Closed child tab ${targetTabId} after JupyterLab completion.`);
+      }
       const level = result && result.ok ? 'info' : 'warn';
       const summary = result && result.ok
         ? `JupyterLab solver finished (${result.status}, solvedCells=${result.solvedCells}, attempts=${result.attemptsUsed}).`
@@ -862,14 +1044,28 @@ async function handleRunComputerUseTask(message, sender) {
 
   let tabUrl = typeof message?.url === 'string' ? message.url.trim() : '';
   if (chrome.tabs && typeof chrome.tabs.get === 'function') {
-    try {
-      const tab = await chrome.tabs.get(targetTabId);
-      if (tab && typeof tab.url === 'string' && tab.url.trim()) {
-        tabUrl = tab.url.trim();
-      }
-    } catch {
-      // Keep fallback tabUrl if available
+    const isChildTab = Boolean(session && session.childTabId === targetTabId);
+    const tab = (isChildTab && (!tabUrl || /^about:blank/i.test(tabUrl)))
+      ? await waitForTabReady(targetTabId, 5000)
+      : await chrome.tabs.get(targetTabId).catch(() => null);
+    if (tab && typeof tab.url === 'string' && tab.url.trim()) {
+      tabUrl = tab.url.trim();
     }
+  }
+
+  if (
+    message?.autoRouteJupyter !== false &&
+    tabUrl &&
+    jupyterSolver &&
+    typeof jupyterSolver.parseJupyterLabUrl === 'function' &&
+    jupyterSolver.parseJupyterLabUrl(tabUrl).isJupyter
+  ) {
+    return await handleRunJupyterSolver({
+      ...message,
+      tabId: targetTabId,
+      labUrl: tabUrl,
+      allowComputerUseFallback: false
+    }, sender);
   }
 
   let parsedOrigin = '';
@@ -1153,6 +1349,71 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
   });
 }
 
+async function handleUpdateAutopilotMode(message, sender) {
+  const mode = message?.mode === 'full_autopilot' ? 'full_autopilot' : 'copilot';
+  const tab = await resolveTargetTab(message, sender);
+  if (!tab || typeof tab.id !== 'number' || !autopilotFsm) {
+    return { ok: true, mode, session: null };
+  }
+  let session = await autopilotFsm.getSession(tab.id);
+  if (session) {
+    session.mode = mode;
+    autopilotFsm.appendLog(session, 'info', `Switched autopilot mode to ${mode}.`);
+    session = await autopilotFsm.saveSession(session);
+  }
+  return { ok: true, mode, session };
+}
+
+async function handleRunLabOrAppTask(message, sender) {
+  const senderTabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+  let session = senderTabId !== null ? await findSessionForTab(senderTabId) : null;
+  let targetTabId = typeof message?.tabId === 'number' && Number.isFinite(message.tabId)
+    ? message.tabId
+    : null;
+
+  if (targetTabId === null && session && typeof session.childTabId === 'number') {
+    targetTabId = session.childTabId;
+  }
+  if (targetTabId === null && senderTabId !== null) {
+    targetTabId = senderTabId;
+  }
+  if (!session && targetTabId !== null) {
+    session = await findSessionForTab(targetTabId);
+  }
+
+  let resolvedUrl = typeof message?.labUrl === 'string' && message.labUrl.trim()
+    ? message.labUrl.trim()
+    : (typeof message?.url === 'string' ? message.url.trim() : '');
+
+  if (targetTabId !== null && (!resolvedUrl || /^about:blank/i.test(resolvedUrl))) {
+    const loadedTab = await waitForTabReady(targetTabId, 5000);
+    if (loadedTab && typeof loadedTab.url === 'string' && loadedTab.url.trim()) {
+      resolvedUrl = loadedTab.url.trim();
+    }
+  }
+
+  if (
+    resolvedUrl &&
+    jupyterSolver &&
+    typeof jupyterSolver.parseJupyterLabUrl === 'function' &&
+    jupyterSolver.parseJupyterLabUrl(resolvedUrl).isJupyter
+  ) {
+    return await handleRunJupyterSolver({
+      ...message,
+      tabId: targetTabId,
+      labUrl: resolvedUrl,
+      allowComputerUseFallback: false
+    }, sender);
+  }
+
+  return await handleRunComputerUseTask({
+    ...message,
+    tabId: targetTabId,
+    url: resolvedUrl,
+    autoRouteJupyter: false
+  }, sender);
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
 
@@ -1241,6 +1502,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleFsmStepReport(message, sender)
       .then((result) => sendResponse(result))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'RUN_LAB_OR_APP_TASK') {
+    handleRunLabOrAppTask(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({
+        ok: false,
+        status: 'failed',
+        completed: false,
+        error: err && err.message ? err.message : String(err)
+      }));
+    return true;
+  }
+
+  if (message.type === 'UPDATE_AUTOPILOT_MODE') {
+    handleUpdateAutopilotMode(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
     return true;
   }
 

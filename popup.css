@@ -279,7 +279,19 @@ input:focus-visible {
   font-weight: 600;
   color: var(--ink);
   max-width: 100%;
-  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 180ms var(--ease-expressive), background-color 180ms ease, border-color 180ms ease, color 180ms ease, box-shadow 180ms ease;
+}
+
+.mode-badge:hover {
+  transform: translateY(-1px);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.mode-badge:active {
+  transform: translateY(0) scale(0.98);
 }
 
 .mode-badge-dot {

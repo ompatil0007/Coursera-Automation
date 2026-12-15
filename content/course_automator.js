@@ -40,31 +40,44 @@
   };
 
   const SAFETY_BLOCKLIST_RE = /submit|honor code|start assignment|resume assignment|try again|reattempt/i;
-  const QUIZ_ENTRY_TEXT_RE = /^(?:start assignment|resume assignment|start quiz|resume quiz|take quiz|try again|retake|reattempt|continue attempt)$/i;
+  const QUIZ_ENTRY_TEXT_RE = /^(?:start(?:\s+practice)?\s+assignment|resume(?:\s+practice)?\s+assignment|start(?:\s+practice)?\s+quiz|resume(?:\s+practice)?\s+quiz|take\s+quiz|try\s+again|retake|reattempt|continue(?:\s+attempt)?)$/i;
   const QUIZ_RETRY_TEXT_RE = /try again|retake|reattempt|start new attempt/i;
   const QUIZ_SUBMIT_TEXT_RE = /^submit(?:\s+(?:assignment|quiz|test))?$/i;
   const HONOR_CODE_TEXT_RE = /honor code|academic integrity|understand.*submitting|agree/i;
   const MARK_COMPLETE_TEXT_RE = /^mark as completed?$|^complete$/i;
   const COMPLETED_BADGE_TEXT_RE = /^completed$/i;
-  const NEXT_ITEM_TEXT_RE = /^(?:go to next item|next item|next)$/i;
+  const NEXT_ITEM_TEXT_RE = /^(?:go to next item|next item|next module|next|continue)$/i;
 
   const PEER_URL_RE = /^https:\/\/(?:www\.)?coursera\.org\/learn\/([^/?#]+)\/peer\/([^/?#]+)\/([^/?#]+)/i;
   const PEER_PATH_RE = /^\/learn\/([^/?#]+)\/peer\/([^/?#]+)\/([^/?#]+)/i;
   const REVIEW_SEGMENT_RE = /\/review\/([A-Za-z0-9_-]+)/i;
   const LAB_IFRAME_SELECTOR = 'iframe[src*="labs.coursera.org"], iframe[src*="coursera-apps.org"], iframe[src*="jupyter"], iframe[src*="vocareum"]';
   const JUPYTER_IFRAME_SELECTOR = 'iframe[src*="labs.coursera.org"], iframe[src*="coursera-apps.org"], iframe[src*="/notebooks/"], iframe[src*="/lab/"]';
-  const LAUNCH_LAB_TEXT_RE = /^(?:launch\s+app|open\s+tool|launch\s+lab|open\s+lab|open\s+notebook)$/i;
+  const LAUNCH_LAB_TEXT_RE = /^(?:launch\s+app|open\s+tool|launch\s+lab|open\s+lab|open\s+notebook|work\s+in\s+browser|open\s+app)$/i;
+  const START_DIALOGUE_TEXT_RE = /^(?:start|resume|continue|begin)\s+dialogue$/i;
   const UNGRADED_CONTAINER_SELECTOR = '[data-testid="ungraded-widget"], .rc-UngradedWidget, [data-testid="dialogue-item"], .rc-DialogueItem, [data-testid="ungraded-lti"]';
   const READING_CONTAINER_SELECTOR = '.rc-ReadingItem, [data-testid="reading-item"], [data-testid="cml-viewer"]';
   const IN_VIDEO_QUIZ_SELECTOR = '[data-testid="in-video-quiz"], .rc-InVideoQuiz, .rc-VideoQuizOverlay, [class*="InVideoQuiz"], [class*="VideoQuiz"]';
+  const ACTIVE_FSM_STATES = new Set([
+    'INSPECTING',
+    'ENTERING_ITEM',
+    'SOLVING',
+    'VERIFYING',
+    'SUBMITTING',
+    'POST_RESULT',
+    'ADVANCING'
+  ]);
 
   let autoAdvanceRunning = false;
-  let isStepRunning = false;
+  let inFlightStep = false;
   let lastCompletedUrl = '';
   let lastObservedHref = '';
+  let awaitingNavigationFromUrl = '';
+  let lastCompletedMediaSrc = '';
   let quizAttemptEnteredAt = 0;
   let localRetriesByUrl = {};
   let sessionEpoch = 0;
+  let stepEpoch = 0;
   let navListener = null;
   let hashListener = null;
   let urlObserver = null;
@@ -371,6 +384,222 @@
     );
   }
 
+  function isInsideExcludedChrome(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    if (isInsideSidebarOrNav(el)) return true;
+    return Boolean(
+      el.closest('header, footer, [role="banner"], [role="contentinfo"], #cqs-auto-pill, #cqs-toast')
+    );
+  }
+
+  function hasCourseraProgressUi() {
+    if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+      if (document.querySelector('nav a[href*="/learn/"], aside a[href*="/learn/"], [data-testid*="sidebar" i] a[href*="/learn/"]')) {
+        return true;
+      }
+    }
+    const host = getEffectiveLocation().hostname || '';
+    return host === 'coursera.org' || host.endsWith('.coursera.org');
+  }
+
+  function isPageCurrentlyLoading() {
+    if (typeof document === 'undefined') return false;
+    const workspace = typeof document.querySelector === 'function'
+      ? document.querySelector('main, [role="main"], #main-content, .rc-ItemLayout')
+      : null;
+    const root = workspace || document.body;
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
+
+    const hasReadyVideo = Array.from(root.querySelectorAll('video')).some(
+      (v) => !isInsideExcludedChrome(v) && Number(v.readyState) >= 1 && Number.isFinite(v.duration) && v.duration > 0
+    );
+
+    const loadingNodes = Array.from(
+      root.querySelectorAll('[role="progressbar"], .rc-Loading, [data-testid*="loading" i], [class*="Spinner" i], [class*="Skeleton" i]')
+    );
+    for (const el of loadingNodes) {
+      if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
+      const cls = String(el.className || '');
+      if (hasReadyVideo && /vjs-loading-spinner/i.test(cls)) continue;
+      return true;
+    }
+
+    const centeredTextNodes = Array.from(root.querySelectorAll('div, span, p, h1, h2, [role="status"]'));
+    for (const el of centeredTextNodes) {
+      if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
+      if (typeof el.closest === 'function' && el.closest('button, a, label, [data-testid^="part-Submission_"], .rc-FormPartsQuestion')) {
+        continue;
+      }
+      const txt = normalizeText(el.textContent);
+      if (/^loading\.{0,3}$/i.test(txt)) {
+        return true;
+      }
+    }
+
+    if (workspace && isVisibleNode(workspace)) {
+      let visibleText = '';
+      if (typeof workspace.cloneNode === 'function') {
+        const clone = workspace.cloneNode(true);
+        clone.querySelectorAll('nav, aside, [role="navigation"], #cqs-auto-pill, #cqs-toast').forEach((n) => n.remove());
+        visibleText = normalizeText(clone.textContent);
+      } else {
+        visibleText = normalizeText(workspace.textContent);
+      }
+      const hasInteractive = Boolean(
+        workspace.querySelector('video, audio, button, input, textarea, [contenteditable="true"], iframe')
+      );
+      if (visibleText.length < 20 && !hasInteractive) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  async function waitForPageNotLoading(timeoutMs = 12000) {
+    if (!isPageCurrentlyLoading()) return true;
+    const startEpoch = sessionEpoch;
+    const startedWhileRunning = autoAdvanceRunning;
+    const limit = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 12000;
+    const deadline = Date.now() + limit;
+
+    while (Date.now() < deadline) {
+      await waitCancellable(200);
+      if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
+        return false;
+      }
+      if (!isPageCurrentlyLoading()) {
+        return true;
+      }
+    }
+    return !isPageCurrentlyLoading();
+  }
+
+  function normalizeCourseraItemPath(rawPathOrHref) {
+    if (!rawPathOrHref || typeof rawPathOrHref !== 'string') return '';
+    let path = rawPathOrHref.trim();
+    if (/^https?:\/\//i.test(path)) {
+      try {
+        path = new URL(path).pathname || '';
+      } catch {
+        // Keep raw path fallback
+      }
+    } else if (path.includes('#/learn/')) {
+      path = path.slice(path.indexOf('#/learn/') + 1);
+    }
+    const qIdx = path.indexOf('?');
+    if (qIdx !== -1) path = path.slice(0, qIdx);
+    const hIdx = path.indexOf('#');
+    if (hIdx !== -1) path = path.slice(0, hIdx);
+
+    const itemMatch = path.match(/^(\/learn\/[^/]+\/[^/]+\/[^/]+)/i);
+    if (itemMatch && itemMatch[1]) {
+      return itemMatch[1];
+    }
+    return path.replace(/\/(?:attempt|view-feedback|submission|review\/[^/]+)\/?$/i, '').replace(/\/+$/, '');
+  }
+
+  function getSidebarItemLinks() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return [];
+    const sidebarRoots = Array.from(
+      document.querySelectorAll('nav, aside, [role="navigation"], [data-testid*="sidebar" i], [data-testid*="outline" i], [class*="ItemList" i], [class*="Sidebar" i]')
+    );
+    const seen = new Set();
+    const links = [];
+    for (const root of sidebarRoots) {
+      const anchors = Array.from(root.querySelectorAll('a[href*="/learn/"]'));
+      for (const a of anchors) {
+        if (seen.has(a) || !isVisibleNode(a)) continue;
+        const href = (a.getAttribute && a.getAttribute('href')) || a.href || '';
+        const norm = normalizeCourseraItemPath(href);
+        if (/^\/learn\/[^/]+\/(?:lecture|supplement|exam|quiz|assignment-submission|peer|dialogue|coach|discussionPrompt|ungradedLab|programming|notebook|gradedLti|ungradedWidget|ungradedLti)\/[^/]+/i.test(norm) ||
+            /^\/learn\/[^/]+\/[^/]+\/[^/]+/i.test(norm)) {
+          seen.add(a);
+          links.push(a);
+        }
+      }
+    }
+    return links;
+  }
+
+  function findActiveSidebarEntry() {
+    const links = getSidebarItemLinks();
+    if (links.length === 0) return null;
+
+    const currentNorm = normalizeCourseraItemPath(getEffectiveLocation().pathname || getEffectiveLocation().href);
+    for (let i = 0; i < links.length; i++) {
+      const a = links[i];
+      if (a.getAttribute && a.getAttribute('aria-current') === 'page') {
+        return { link: a, index: i, links };
+      }
+      const activeParent = typeof a.closest === 'function'
+        ? a.closest('[aria-current="page"], [data-testid*="active" i], [class*="active" i], [class*="selected" i]')
+        : null;
+      if (activeParent && isInsideSidebarOrNav(activeParent)) {
+        return { link: a, index: i, links };
+      }
+    }
+
+    if (currentNorm) {
+      for (let i = 0; i < links.length; i++) {
+        const a = links[i];
+        const href = (a.getAttribute && a.getAttribute('href')) || a.href || '';
+        if (normalizeCourseraItemPath(href) === currentNorm) {
+          return { link: a, index: i, links };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function isCurrentSidebarItemCompleted() {
+    if (findCompletionButton()) {
+      return false;
+    }
+    if (isItemCompleted()) {
+      return true;
+    }
+
+    const active = findActiveSidebarEntry();
+    if (!active || !active.link) return false;
+    const row = (typeof active.link.closest === 'function' &&
+      active.link.closest('li, [role="listitem"], [data-testid*="item" i], [class*="NavItem" i]')) ||
+      active.link.parentElement ||
+      active.link;
+
+    const ariaNodes = [active.link, row, ...(row.querySelectorAll ? Array.from(row.querySelectorAll('[aria-label], [data-testid], [data-e2e], svg')) : [])];
+    for (const node of ariaNodes) {
+      if (!node) continue;
+      const aria = normalizeText(node.getAttribute ? node.getAttribute('aria-label') : '');
+      if (aria && /\bcompleted?\b/i.test(aria) && !/\b(?:not|in)\s*completed?\b/i.test(aria)) {
+        return true;
+      }
+      const tid = normalizeText(node.getAttribute ? node.getAttribute('data-testid') : '');
+      const e2e = normalizeText(node.getAttribute ? node.getAttribute('data-e2e') : '');
+      if ((/complete/i.test(tid) || /complete/i.test(e2e)) && !/incomplete/i.test(tid) && !/incomplete/i.test(e2e)) {
+        return true;
+      }
+      if (node.tagName && node.tagName.toLowerCase() === 'svg') {
+        const cls = String(node.getAttribute ? (node.getAttribute('class') || '') : '');
+        const styleAttr = String(node.getAttribute ? (node.getAttribute('style') || '') : '');
+        const fillAttr = String(node.getAttribute ? (node.getAttribute('fill') || '') : '');
+        if (/complete|check/i.test(cls) && !/incomplete/i.test(cls)) {
+          return true;
+        }
+        if (/#188038|#00a651|#1d7c50|green/i.test(`${styleAttr} ${fillAttr}`)) {
+          return true;
+        }
+      }
+    }
+
+    const rowText = normalizeText(row.textContent);
+    if (/\bGrade:\s*100%/i.test(rowText)) {
+      return true;
+    }
+    return false;
+  }
+
   function isNotHiddenOrDisplayNone(el) {
     if (!el) return false;
     if (el.hidden === true || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
@@ -548,13 +777,23 @@
     return pickVisible('audio');
   }
 
-  async function waitForPlayableMedia(preferType, maxWaitMs = 6000) {
+  function isMediaSourceFresh(mediaEl, prevSrc) {
+    if (!mediaEl) return false;
+    if (!prevSrc) return true;
+    const current = mediaEl.currentSrc || mediaEl.src || '';
+    if (!current) return true;
+    return current !== prevSrc;
+  }
+
+  async function waitForPlayableMedia(preferType, maxWaitMs = 6000, waitOptions = {}) {
     const startEpoch = sessionEpoch;
     const startedWhileRunning = autoAdvanceRunning;
     const timeoutMs = Number.isFinite(maxWaitMs) ? Math.max(0, maxWaitMs) : 6000;
+    const prevSrc = typeof waitOptions.prevSrc === 'string' ? waitOptions.prevSrc : '';
+    const freshDeadline = Date.now() + Math.min(3000, timeoutMs);
 
     const immediate = findPlayableMedia(preferType);
-    if (isMediaMetadataReady(immediate)) {
+    if (isMediaMetadataReady(immediate) && isMediaSourceFresh(immediate, prevSrc)) {
       return immediate;
     }
 
@@ -565,7 +804,7 @@
         return null;
       }
       const candidate = findPlayableMedia(preferType);
-      if (isMediaMetadataReady(candidate)) {
+      if (isMediaMetadataReady(candidate) && (isMediaSourceFresh(candidate, prevSrc) || Date.now() >= freshDeadline)) {
         return candidate;
       }
     }
@@ -612,7 +851,7 @@
     }
     if (containers.length === 0) return false;
 
-    const isDialoguePath = /\/(?:dialogue|discussionPrompt|ungradedWidget|ungradedLti)\//i.test(pathname);
+    const isDialoguePath = /\/(?:dialogue|coach|discussionPrompt|ungradedWidget|ungradedLti)\//i.test(pathname);
     if (!isDialoguePath) {
       return true;
     }
@@ -681,7 +920,14 @@
     }
 
     const dialogueAgent = window.CQS && window.CQS.dialogueAgent;
-    if (/\/dialogue\//i.test(pathname) || (dialogueAgent && typeof dialogueAgent.isCoachDialoguePage === 'function' && dialogueAgent.isCoachDialoguePage())) {
+    const hasStartDialogueBtn = Boolean(
+      findQuizActionButton(START_DIALOGUE_TEXT_RE)
+    );
+    if (
+      /\/(?:dialogue|coach)\//i.test(pathname) ||
+      hasStartDialogueBtn ||
+      (dialogueAgent && typeof dialogueAgent.isCoachDialoguePage === 'function' && dialogueAgent.isCoachDialoguePage())
+    ) {
       return { itemType: 'coach_dialogue', isCompleted: completedByBadge, details };
     }
 
@@ -962,9 +1208,13 @@
       waitTimer = scheduleTimer(finishWait, timeoutMs);
     });
 
+    const seekWaitMs = options && Number.isFinite(options.seekWaitMs) ? Math.max(50, options.seekWaitMs) : 4500;
     try {
       resolvedEl.muted = true;
-      resolvedEl.currentTime = Math.max(0, resolvedEl.duration - 0.5);
+      const seekTarget = resolvedEl.duration < 15
+        ? resolvedEl.duration * 0.96
+        : Math.max(0, resolvedEl.duration - 2.0);
+      resolvedEl.currentTime = seekTarget;
 
       if (typeof resolvedEl.addEventListener === 'function') {
         resolvedEl.addEventListener('ended', onEnded);
@@ -985,9 +1235,9 @@
         resolvedEl.dispatchEvent(createSafeEvent(resolvedEl, 'timeupdate'));
       }
 
-      await waitForEndedOrTimeout(600);
+      await waitForEndedOrTimeout(seekWaitMs);
 
-      const seekSucceeded = endedObserved || Boolean(resolvedEl.ended) || isItemCompleted();
+      const seekSucceeded = endedObserved || Boolean(resolvedEl.ended) || isItemCompleted() || isCurrentSidebarItemCompleted();
       if (!seekSucceeded && settings.enablePlaybackFallback16x !== false) {
         used16xFallback = true;
         resolvedEl.muted = true;
@@ -1028,6 +1278,20 @@
         // Ignore read-only playbackRate in synthetic elements
       }
       resolvedEl.muted = prevMuted;
+    }
+
+    lastCompletedMediaSrc = resolvedEl.currentSrc || resolvedEl.src || '';
+
+    const postSyncTimeoutMs = options && Number.isFinite(options.postSyncTimeoutMs)
+      ? Math.max(0, options.postSyncTimeoutMs)
+      : 3000;
+    if (postSyncTimeoutMs > 0 && hasCourseraProgressUi() && !isCurrentSidebarItemCompleted()) {
+      const syncDeadline = Date.now() + postSyncTimeoutMs;
+      while (Date.now() < syncDeadline) {
+        if (isCurrentSidebarItemCompleted()) break;
+        await waitCancellable(250);
+        if (isCurrentSidebarItemCompleted()) break;
+      }
     }
 
     return {
@@ -1074,7 +1338,26 @@
   async function completeReadingOrSupplement(itemType, options) {
     const resolvedType = itemType || 'reading';
 
-    if (isItemCompleted()) {
+    await waitForPageNotLoading(12000);
+
+    if (isCurrentSidebarItemCompleted()) {
+      return {
+        ok: true,
+        itemType: resolvedType,
+        status: 'already_completed',
+        message: 'Item is already completed.'
+      };
+    }
+
+    if (!findCompletionButton() && hasCourseraProgressUi()) {
+      const waitBtnDeadline = Date.now() + (options && Number.isFinite(options.waitForButtonMs) ? options.waitForButtonMs : 5000);
+      while (Date.now() < waitBtnDeadline) {
+        if (findCompletionButton() || isCurrentSidebarItemCompleted()) break;
+        await waitCancellable(250);
+      }
+    }
+
+    if (isCurrentSidebarItemCompleted()) {
       return {
         ok: true,
         itemType: resolvedType,
@@ -1098,10 +1381,26 @@
 
     const btn = findCompletionButton();
     if (btn && !isBlockedControl(btn)) {
+      if (typeof btn.scrollIntoView === 'function') {
+        try {
+          btn.scrollIntoView({ block: 'center' });
+        } catch {
+          // Ignore scrollIntoView errors in synthetic DOMs
+        }
+      }
       if (typeof btn.click === 'function') {
         btn.click();
       }
-      await waitCancellable(400);
+      const confirmLimit = options && Number.isFinite(options.confirmTimeoutMs) ? options.confirmTimeoutMs : 4500;
+      const confirmDeadline = Date.now() + confirmLimit;
+      while (Date.now() < confirmDeadline) {
+        const flippedText = COMPLETED_BADGE_TEXT_RE.test(normalizeText(btn.textContent));
+        const goneOrDisabled = btn.isConnected === false || !isVisibleNode(btn) || !isControlEnabled(btn);
+        if (flippedText || goneOrDisabled || isCurrentSidebarItemCompleted()) {
+          break;
+        }
+        await waitCancellable(250);
+      }
       return {
         ok: true,
         itemType: resolvedType,
@@ -1138,24 +1437,33 @@
 
   function findQuizActionButton(textRegex, prioritySelectors = []) {
     if (typeof document === 'undefined') return null;
-    const root = getMainContentRoot() || document;
+    const mainRoot = getMainContentRoot();
+    const searchRoots = mainRoot && mainRoot !== document && mainRoot !== document.body
+      ? [mainRoot, document.body || document]
+      : [mainRoot || document];
 
-    for (const sel of prioritySelectors) {
-      const candidates = Array.from(root.querySelectorAll(sel));
-      for (const el of candidates) {
-        if (!isInsideSidebarOrNav(el) && isControlEnabled(el)) {
-          return el;
+    for (const root of searchRoots) {
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      for (const sel of prioritySelectors) {
+        const candidates = Array.from(root.querySelectorAll(sel));
+        for (const el of candidates) {
+          if (!isInsideExcludedChrome(el) && isControlEnabled(el)) {
+            return el;
+          }
         }
       }
     }
 
-    const controls = Array.from(root.querySelectorAll('button, a[href], [role="button"]'));
-    for (const el of controls) {
-      if (isInsideSidebarOrNav(el) || !isControlEnabled(el)) continue;
-      const text = normalizeText(el.textContent);
-      const aria = normalizeText(el.getAttribute ? el.getAttribute('aria-label') : '');
-      if (textRegex.test(text) || textRegex.test(aria)) {
-        return el;
+    for (const root of searchRoots) {
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      const controls = Array.from(root.querySelectorAll('button, a, [role="button"]'));
+      for (const el of controls) {
+        if (isInsideExcludedChrome(el) || !isControlEnabled(el)) continue;
+        const text = normalizeText(el.textContent);
+        const aria = normalizeText(el.getAttribute ? el.getAttribute('aria-label') : '');
+        if (textRegex.test(text) || textRegex.test(aria)) {
+          return el;
+        }
       }
     }
     return null;
@@ -1163,26 +1471,70 @@
 
   function findHonorCodeCheckbox() {
     if (typeof document === 'undefined') return null;
-    const root = getMainContentRoot() || document;
-    const boxes = Array.from(root.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
-    for (const box of boxes) {
-      if (isInsideSidebarOrNav(box) || !isControlEnabled(box)) continue;
-      const aria = normalizeText(box.getAttribute ? box.getAttribute('aria-label') : '');
-      const testId = normalizeText(box.getAttribute ? box.getAttribute('data-testid') : '');
-      const labelEl = box.closest ? box.closest('label') : null;
-      const parentText = normalizeText(
-        (labelEl && labelEl.textContent) ||
-        (box.parentElement && box.parentElement.textContent) ||
-        ''
-      );
-      if (/honor/i.test(testId) || HONOR_CODE_TEXT_RE.test(aria) || HONOR_CODE_TEXT_RE.test(parentText)) {
-        return box;
+    const mainRoot = getMainContentRoot();
+    const searchRoots = mainRoot && mainRoot !== document && mainRoot !== document.body
+      ? [mainRoot, document.body || document]
+      : [mainRoot || document];
+
+    for (const root of searchRoots) {
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      const boxes = Array.from(root.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+      for (const box of boxes) {
+        if (isInsideExcludedChrome(box)) continue;
+        if (box.disabled === true || (box.hasAttribute && box.hasAttribute('disabled'))) continue;
+        if (box.getAttribute && box.getAttribute('aria-disabled') === 'true') continue;
+        const labelEl = box.closest ? box.closest('label') : null;
+        if (!isVisibleNode(box) && (!labelEl || !isVisibleNode(labelEl))) continue;
+
+        const aria = normalizeText(box.getAttribute ? box.getAttribute('aria-label') : '');
+        const testId = normalizeText(box.getAttribute ? box.getAttribute('data-testid') : '');
+        let labelledByText = '';
+        const labelledBy = box.getAttribute ? box.getAttribute('aria-labelledby') : '';
+        if (labelledBy && typeof document.getElementById === 'function') {
+          const refEl = document.getElementById(labelledBy);
+          if (refEl) labelledByText = normalizeText(refEl.textContent);
+        }
+        let forLabelText = '';
+        if (!labelEl && box.id && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+          const forLabel = root.querySelector(`label[for="${CSS.escape(box.id)}"]`);
+          if (forLabel) forLabelText = normalizeText(forLabel.textContent);
+        }
+        const parentText = normalizeText(
+          (labelEl && labelEl.textContent) ||
+          forLabelText ||
+          labelledByText ||
+          (box.parentElement && box.parentElement.textContent) ||
+          ''
+        );
+        if (/honor/i.test(testId) || HONOR_CODE_TEXT_RE.test(aria) || HONOR_CODE_TEXT_RE.test(parentText)) {
+          return box;
+        }
       }
     }
     return null;
   }
 
+  function hasAttemptControlsVisible(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
+    if (findHonorCodeCheckbox()) return true;
+    const submitBtn = findQuizActionButton(QUIZ_SUBMIT_TEXT_RE, [
+      'button[data-testid="submit-button"]',
+      'button[data-testid="quiz-submit-button"]'
+    ]);
+    if (submitBtn) return true;
+    const editors = Array.from(
+      root.querySelectorAll('[contenteditable="true"], .ProseMirror, .ql-editor, [data-lexical-editor="true"], [data-slate-editor="true"]')
+    );
+    return editors.some((el) => !isInsideExcludedChrome(el) && isControlEnabled(el));
+  }
+
   function detectQuizPhase() {
+    const loc = getEffectiveLocation();
+    const pathname = loc.pathname || '';
+    const href = loc.href || '';
+    const isAttemptUrl = /\/attempt(?:\/|$|\?)/i.test(pathname) || /\/attempt(?:\/|$|\?)/i.test(href);
+    const isFeedbackUrl = /\/(?:view-feedback|submission)(?:\/|$|\?)/i.test(pathname) || /\/(?:view-feedback|submission)(?:\/|$|\?)/i.test(href);
+
     const extractors = window.CQS && window.CQS.extractors;
     let questions = [];
     if (extractors && typeof extractors.extractQuestions === 'function') {
@@ -1192,42 +1544,64 @@
         questions = [];
       }
     }
-    if (questions.length > 0) {
+    if (questions.length > 0 && !isFeedbackUrl) {
       return { phase: 'attempt', questions };
     }
 
-    const root = getMainContentRoot() || (typeof document !== 'undefined' ? document : null);
+    const mainRoot = getMainContentRoot();
+    const root = mainRoot || (typeof document !== 'undefined' ? (document.body || document) : null);
     if (!root || typeof root.querySelectorAll !== 'function') {
-      return { phase: 'unknown' };
+      return isAttemptUrl ? { phase: 'attempt', questions: [] } : { phase: 'unknown' };
     }
 
-    const resultSelectors = '[data-testid*="quiz-result"], [data-testid*="grade-banner"], [data-testid*="attempt-summary"], .rc-AttemptSummary';
-    const resultNodes = Array.from(root.querySelectorAll(resultSelectors)).filter((el) => !isInsideSidebarOrNav(el) && isVisibleNode(el));
+    if (isAttemptUrl || (!isFeedbackUrl && hasAttemptControlsVisible(root))) {
+      return { phase: 'attempt', questions };
+    }
+
+    const resultSelectors = '[data-testid*="quiz-result" i], [data-testid*="grade-banner" i], [data-testid*="attempt-summary" i], [data-testid*="feedback" i], .rc-AttemptSummary';
+    const resultNodes = Array.from(root.querySelectorAll(resultSelectors)).filter((el) => !isInsideExcludedChrome(el) && isVisibleNode(el));
     const resultTextFromNodes = normalizeText(resultNodes.map((n) => n.textContent).join(' '));
-    const headingNodes = Array.from(root.querySelectorAll('h1, h2, h3, [role="status"], [role="alert"]'))
-      .filter((el) => !isInsideSidebarOrNav(el) && isVisibleNode(el));
+    const headingNodes = Array.from(root.querySelectorAll('h1, h2, h3, [role="status"], [role="alert"], [data-testid*="grade" i]'))
+      .filter((el) => !isInsideExcludedChrome(el) && isVisibleNode(el));
     const headingText = normalizeText(headingNodes.map((n) => n.textContent).join(' '));
-    const combinedResultText = resultTextFromNodes || headingText;
+    let workspaceCloneText = '';
+    if (typeof root.cloneNode === 'function') {
+      const clone = root.cloneNode(true);
+      clone.querySelectorAll('nav, aside, header, footer, [role="navigation"], #cqs-auto-pill, #cqs-toast').forEach((n) => n.remove());
+      workspaceCloneText = normalizeText(clone.textContent);
+    } else {
+      workspaceCloneText = normalizeText(root.textContent);
+    }
+    const combinedResultText = `${resultTextFromNodes} ${headingText}`.trim() || workspaceCloneText;
 
-    const retryBtn = findQuizActionButton(QUIZ_RETRY_TEXT_RE, ['button[data-testid="retry-button"]']);
-    const isResultPage =
-      resultNodes.length > 0 ||
-      /(?:you passed|congratulations!?\s*you passed|grade received|your grade|did not pass|try again to pass|highest grade)/i.test(combinedResultText);
+    const retryBtn = findQuizActionButton(QUIZ_RETRY_TEXT_RE, ['button[data-testid="retry-button"]', 'a[data-testid="retry-button"]']);
+    const nextItemBtn = findNextItemButton();
+    const hasScoreWithRetry = /\b\d{1,3}(?:\.\d+)?%\b/.test(workspaceCloneText) && Boolean(retryBtn);
+    const isResultMarkers =
+      /(?:you passed|congratulations!?\s*you passed|grade received|your grade|ai feedback|did not pass|try again to pass|highest grade|go to next item)/i.test(combinedResultText) ||
+      /(?:you passed|your grade|ai feedback|go to next item)/i.test(workspaceCloneText);
 
-    if (isResultPage) {
-      const failedMatch = /(?:did not pass|not passed|failed|try again to pass)/i.test(combinedResultText);
-      const passedMatch = !failedMatch && /(?:you passed|congratulations|passed)/i.test(combinedResultText);
+    if (isFeedbackUrl || resultNodes.length > 0 || isResultMarkers || hasScoreWithRetry) {
+      const failedMatch = /(?:did not pass|not passed|failed|try again to pass)/i.test(workspaceCloneText);
+      const passedMatch = !failedMatch && (
+        /(?:you passed|congratulations|passed|100%)/i.test(workspaceCloneText) ||
+        isCurrentSidebarItemCompleted()
+      );
       return {
         phase: 'result',
         quizPassed: failedMatch ? false : (passedMatch ? true : null),
-        retryBtn
+        retryBtn,
+        nextItemBtn
       };
     }
 
     const entryBtn = findQuizActionButton(QUIZ_ENTRY_TEXT_RE, [
       'button[data-testid="start-assignment-button"]',
       'button[data-testid="resume-assignment-button"]',
-      'button[data-testid="start-quiz-button"]'
+      'button[data-testid="start-quiz-button"]',
+      'button[data-testid="resume-quiz-button"]',
+      'a[data-testid*="start" i]',
+      'a[data-testid*="resume" i]'
     ]);
     if (entryBtn) {
       return { phase: 'landing', entryBtn };
@@ -1243,7 +1617,6 @@
     const list = Array.isArray(answers) ? answers : [];
     const seen = new Set();
     const scores = [];
-    let missingConfidence = false;
 
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
@@ -1252,32 +1625,179 @@
       if (seen.has(idxKey)) continue;
       seen.add(idxKey);
 
-      if (typeof item.confidence === 'number' && Number.isFinite(item.confidence)) {
+      if (item.confidence !== null && item.confidence !== undefined && typeof item.confidence === 'number' && Number.isFinite(item.confidence)) {
         scores.push(Math.min(1, Math.max(0, item.confidence)));
-      } else {
-        missingConfidence = true;
       }
     }
 
     const avgConfidence = scores.length > 0
       ? scores.reduce((sum, v) => sum + v, 0) / scores.length
-      : 0;
+      : null;
     const threshold = clampConfidenceVal(settings && settings.minConfidenceToSubmit);
 
     if (seen.size < totalQuestions) {
-      return { pass: false, avgConfidence, reason: `Only ${seen.size}/${totalQuestions} answers returned.` };
+      return {
+        pass: false,
+        avgConfidence: avgConfidence === null ? 0 : avgConfidence,
+        reason: `Only ${seen.size}/${totalQuestions} answers returned.`
+      };
     }
-    if (missingConfidence) {
-      return { pass: false, avgConfidence, reason: 'Missing confidence score on one or more answers.' };
-    }
-    if (avgConfidence < threshold) {
+    const lowScore = scores.find((v) => v < threshold);
+    if (lowScore !== undefined) {
       return {
         pass: false,
         avgConfidence,
-        reason: `Average confidence ${avgConfidence.toFixed(2)} < ${threshold.toFixed(2)}.`
+        reason: `Confidence ${lowScore.toFixed(2)} (avg ${avgConfidence.toFixed(2)}) < ${threshold.toFixed(2)}.`
       };
     }
+    if (scores.length === 0) {
+      return { pass: true, avgConfidence: null, reason: 'All questions answered (optional confidence omitted).' };
+    }
     return { pass: true, avgConfidence, reason: 'Confidence gate passed.' };
+  }
+
+  function findSubmitConfirmModalButton() {
+    if (typeof document === 'undefined') return null;
+    const dialogs = Array.from(
+      document.querySelectorAll('[role="dialog"], [aria-modal="true"], .rc-Modal, [data-testid*="confirm" i]')
+    );
+    for (const dlg of dialogs) {
+      if (!isVisibleNode(dlg)) continue;
+      const buttons = Array.from(dlg.querySelectorAll('button, [role="button"]'));
+      for (const b of buttons) {
+        if (!isControlEnabled(b)) continue;
+        const txt = normalizeText(b.textContent);
+        const aria = normalizeText(b.getAttribute ? b.getAttribute('aria-label') : '');
+        if (/^(?:submit(?:\s+(?:assignment|quiz))?|confirm(?:\s+submit)?|yes,?\s*submit)$/i.test(txt) ||
+            /^(?:submit(?:\s+(?:assignment|quiz))?|confirm(?:\s+submit)?|yes,?\s*submit)$/i.test(aria)) {
+          return b;
+        }
+      }
+    }
+    return null;
+  }
+
+  function isSubmittingOrGradingUiVisible() {
+    if (typeof document === 'undefined') return false;
+    const root = getMainContentRoot() || document.body;
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
+
+    const spinners = Array.from(
+      root.querySelectorAll('[role="progressbar"], .rc-Loading, [data-testid*="loading" i], [class*="Spinner" i], [class*="Skeleton" i]')
+    );
+    if (spinners.some((el) => !isInsideExcludedChrome(el) && isVisibleNode(el))) {
+      return true;
+    }
+
+    const statusNodes = Array.from(
+      document.querySelectorAll('main [role="status"], main [role="alert"], main h1, main h2, main p, [role="dialog"], [role="status"], [role="alert"]')
+    );
+    for (const el of statusNodes) {
+      if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
+      const txt = normalizeText(el.textContent);
+      if (/\b(?:submitting|grading|evaluating|please\s+wait|processing|in\s+progress)\b/i.test(txt) && txt.length < 220) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findTransientSubmitErrorBanner() {
+    if (typeof document === 'undefined') return '';
+    const nodes = Array.from(
+      document.querySelectorAll('[role="alert"], [data-testid*="error" i], [class*="Error" i], main [role="status"]')
+    );
+    for (const el of nodes) {
+      if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
+      const txt = normalizeText(el.textContent);
+      if (!txt || txt.length > 300) continue;
+      if (/\b(?:something\s+went\s+wrong|failed\s+to\s+submit|network\s+error)\b/i.test(txt)) {
+        return txt;
+      }
+    }
+    return '';
+  }
+
+  function isConcreteEvaluationResultVisible() {
+    if (typeof document === 'undefined') return false;
+    if (isCurrentSidebarItemCompleted()) return true;
+    const root = getMainContentRoot() || document.body;
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
+    const resultMarkers = Array.from(
+      root.querySelectorAll('[data-testid*="quiz-result" i], [data-testid*="grade" i], [data-testid*="feedback" i], [data-testid*="attempt-summary" i], .rc-AttemptSummary, h1, h2, h3, [role="status"]')
+    );
+    for (const el of resultMarkers) {
+      if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
+      const txt = normalizeText(el.textContent);
+      if (/(?:your grade|grade:|you passed|congratulations|ai feedback|go to next item|try again|did not pass|highest grade)/i.test(txt)) {
+        return true;
+      }
+    }
+    const retryBtn = findQuizActionButton(QUIZ_RETRY_TEXT_RE, ['button[data-testid="retry-button"]']);
+    if (retryBtn) return true;
+    const nextBtn = findNextItemButton();
+    if (nextBtn) return true;
+    return false;
+  }
+
+  async function waitForSubmissionEvaluation(timeoutMs = 90000, options = {}) {
+    const startEpoch = sessionEpoch;
+    const limit = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 90000;
+    const pollMs = options && Number.isFinite(options.pollMs) ? Math.max(50, options.pollMs) : 500;
+    const deadline = Date.now() + limit;
+    let retriedSubmit = false;
+
+    while (Date.now() <= deadline) {
+      if (sessionEpoch !== startEpoch) {
+        return { evaluated: false, error: 'Autopilot stopped during submission evaluation.' };
+      }
+
+      const errorBanner = findTransientSubmitErrorBanner();
+      if (errorBanner) {
+        if (!retriedSubmit) {
+          retriedSubmit = true;
+          renderAutoPill('Autopilot: Retrying submit...');
+          await waitCancellable(2500);
+          if (sessionEpoch !== startEpoch) {
+            return { evaluated: false, error: 'Autopilot stopped during submit retry.' };
+          }
+          const retrySubmitBtn = findQuizActionButton(QUIZ_SUBMIT_TEXT_RE, [
+            'button[data-testid="submit-button"]',
+            'button[data-testid="quiz-submit-button"]'
+          ]);
+          if (retrySubmitBtn && typeof retrySubmitBtn.click === 'function') {
+            retrySubmitBtn.click();
+            await waitCancellable(400);
+            const confirmBtn = findSubmitConfirmModalButton();
+            if (confirmBtn && typeof confirmBtn.click === 'function') {
+              confirmBtn.click();
+            }
+          }
+          continue;
+        }
+        return { evaluated: false, error: errorBanner };
+      }
+
+      const loc = getEffectiveLocation();
+      const onAttemptUrl = /\/attempt(?:\/|$|\?)/i.test(loc.pathname || '') || /\/attempt(?:\/|$|\?)/i.test(loc.href || '');
+      const busy = isSubmittingOrGradingUiVisible() || isPageCurrentlyLoading();
+      const hasResults = isConcreteEvaluationResultVisible();
+
+      if (!busy && (!onAttemptUrl || hasResults)) {
+        const phaseInfo = detectQuizPhase();
+        if (phaseInfo.phase === 'result' || !onAttemptUrl || hasResults) {
+          return { evaluated: true, phaseInfo };
+        }
+      }
+
+      if (Date.now() >= deadline) break;
+      await waitCancellable(pollMs);
+    }
+
+    return {
+      evaluated: false,
+      error: 'Timed out waiting for Coursera quiz/assignment evaluation to finish.'
+    };
   }
 
   function scrapeRetryFeedbackContext() {
@@ -1292,8 +1812,22 @@
 
   async function completeQuizInFullAutopilot(settings) {
     const startEpoch = sessionEpoch;
+    await waitForPageNotLoading(12000);
+    if (sessionEpoch !== startEpoch) {
+      return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: 'Autopilot cancelled.' };
+    }
+
     const url = getEffectiveLocation().href;
     let phaseInfo = detectQuizPhase();
+
+    if ((phaseInfo.phase === 'landing' || phaseInfo.phase === 'result') && isCurrentSidebarItemCompleted()) {
+      return {
+        ok: true,
+        itemType: 'quiz_or_assignment',
+        status: 'already_completed',
+        message: 'Quiz/Assignment is already completed.'
+      };
+    }
 
     if (phaseInfo.phase === 'landing' && phaseInfo.entryBtn) {
       const fsmRes = await reportFsmStep({
@@ -1313,14 +1847,17 @@
         phaseInfo.entryBtn.click();
       }
 
-      const mountDeadline = Date.now() + 4500;
+      const mountDeadline = Date.now() + 10000;
       while (Date.now() < mountDeadline) {
-        await waitCancellable(350);
+        await waitCancellable(300);
         if (sessionEpoch !== startEpoch) {
           return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: 'Autopilot cancelled.' };
         }
+        if (isPageCurrentlyLoading()) {
+          await waitForPageNotLoading(Math.max(500, mountDeadline - Date.now()));
+        }
         phaseInfo = detectQuizPhase();
-        if (phaseInfo.phase === 'attempt') {
+        if (phaseInfo.phase === 'attempt' && Array.isArray(phaseInfo.questions) && phaseInfo.questions.length > 0) {
           break;
         }
       }
@@ -1344,6 +1881,25 @@
         return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: err, error: err };
       }
 
+      let questions = Array.isArray(phaseInfo.questions) ? phaseInfo.questions : extractors.extractQuestions();
+      if (questions.length === 0) {
+        const qDeadline = Date.now() + 10000;
+        while (Date.now() < qDeadline) {
+          await waitForPageNotLoading(Math.max(400, qDeadline - Date.now()));
+          if (sessionEpoch !== startEpoch) {
+            return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: 'Autopilot cancelled.' };
+          }
+          questions = extractors.extractQuestions() || [];
+          if (questions.length > 0) break;
+          await waitCancellable(250);
+        }
+      }
+
+      if (questions.length === 0) {
+        const noQMsg = 'Autopilot paused: No extractable quiz questions mounted on attempt page.';
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: noQMsg, error: noQMsg };
+      }
+
       const attemptStartedAt = quizAttemptEnteredAt || Date.now();
       quizAttemptEnteredAt = attemptStartedAt;
       const attemptFsm = await reportFsmStep({
@@ -1357,7 +1913,6 @@
         return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: err, error: err };
       }
 
-      const questions = phaseInfo.questions || extractors.extractQuestions();
       renderAutoPill(`Autopilot: Solving ${questions.length} question(s)...`);
       const payload = extractors.serializeForBackground(questions);
       const solveRes = await sendRuntimeMessageSafe({
@@ -1371,7 +1926,10 @@
         return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: errMsg, error: errMsg };
       }
 
-      const applyRes = await injectors.applyAnswers(questions, solveRes.answers || [], { useCdpDrag: true });
+      const applyRes = await injectors.applyAnswers(questions, solveRes.answers || [], {
+        useCdpDrag: true,
+        autoInsertDrafts: true
+      });
       const draftCount = Array.isArray(applyRes.draftItems) ? applyRes.draftItems.length : 0;
 
       const solvedFsm = await reportFsmStep({
@@ -1390,7 +1948,9 @@
       const fsmAllowed = !solvedFsm || !solvedFsm.ok || solvedFsm.nextAction === 'WAIT_DWELL_AND_SUBMIT';
 
       if (settings.autoSubmitQuizzes !== true || !allAppliedCleanly || !localGate.pass || !fsmAllowed) {
-        const pauseMsg = 'Autopilot paused: manual review required before submitting.';
+        const pauseMsg = !allAppliedCleanly
+          ? 'Autopilot paused: manual review required for unfilled/draft items.'
+          : (!localGate.pass ? `Autopilot paused: ${localGate.reason}` : 'Autopilot paused: manual review required before submitting.');
         notifyToast(pauseMsg, 'warning');
         return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: pauseMsg, error: pauseMsg };
       }
@@ -1412,9 +1972,12 @@
       const honorBox = findHonorCodeCheckbox();
       if (honorBox) {
         const isChecked = Boolean(honorBox.checked) || (honorBox.getAttribute && honorBox.getAttribute('aria-checked') === 'true');
-        if (!isChecked && typeof honorBox.click === 'function') {
-          honorBox.click();
-          await waitCancellable(200);
+        if (!isChecked) {
+          const clickTarget = isVisibleNode(honorBox) ? honorBox : (honorBox.closest ? honorBox.closest('label') : honorBox);
+          if (clickTarget && typeof clickTarget.click === 'function') {
+            clickTarget.click();
+            await waitCancellable(250);
+          }
         }
       }
 
@@ -1431,15 +1994,23 @@
       if (typeof submitBtn.click === 'function') {
         submitBtn.click();
       }
-      await waitCancellable(600);
 
-      if (typeof document !== 'undefined') {
-        const confirmBtn = Array.from(document.querySelectorAll('[role="dialog"] button, [data-testid*="confirm"] button'))
-          .find((b) => isControlEnabled(b) && /^(?:submit|confirm(?:\s+submit)?)$/i.test(normalizeText(b.textContent)));
+      const modalDeadline = Date.now() + 3500;
+      while (Date.now() < modalDeadline) {
+        if (sessionEpoch !== startEpoch) {
+          return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: 'Autopilot stopped.' };
+        }
+        const confirmBtn = findSubmitConfirmModalButton();
         if (confirmBtn && typeof confirmBtn.click === 'function') {
           confirmBtn.click();
-          await waitCancellable(600);
+          await waitCancellable(350);
+          break;
         }
+        const curLoc = getEffectiveLocation();
+        if (!/\/attempt(?:\/|$|\?)/i.test(curLoc.pathname || '') || isConcreteEvaluationResultVisible()) {
+          break;
+        }
+        await waitCancellable(200);
       }
 
       await reportFsmStep({
@@ -1449,15 +2020,35 @@
       });
       quizAttemptEnteredAt = 0;
 
-      return {
-        ok: true,
-        itemType: 'quiz_or_assignment',
-        status: 'submitted',
-        message: 'Quiz submitted by Full Autopilot.'
-      };
+      renderAutoPill('Autopilot: Waiting for grading...');
+      const evalRes = await waitForSubmissionEvaluation(90000);
+      if (!evalRes.evaluated) {
+        const evalErr = evalRes.error || 'Submission evaluation did not complete.';
+        await reportFsmStep({ event: 'ERROR', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: evalErr });
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: evalErr, error: evalErr };
+      }
+
+      phaseInfo = evalRes.phaseInfo || detectQuizPhase();
+      if (phaseInfo.phase !== 'result') {
+        return {
+          ok: true,
+          itemType: 'quiz_or_assignment',
+          status: 'submitted',
+          message: 'Quiz submitted and evaluated by Full Autopilot.'
+        };
+      }
     }
 
-    if (phaseInfo.phase === 'result') {
+    if (phaseInfo.phase === 'result' || phaseInfo.phase === 'results') {
+      if (isCurrentSidebarItemCompleted()) {
+        return {
+          ok: true,
+          itemType: 'quiz_or_assignment',
+          status: 'completed',
+          message: 'Quiz passed.'
+        };
+      }
+
       const resultFsm = await reportFsmStep({
         event: 'QUIZ_RESULT',
         itemType: 'quiz_or_assignment',
@@ -1490,13 +2081,24 @@
         if (typeof phaseInfo.retryBtn.click === 'function') {
           phaseInfo.retryBtn.click();
         }
-        await waitCancellable(800);
+        await waitCancellable(600);
+        await waitForPageNotLoading(8000);
         return {
           ok: true,
           itemType: 'quiz_or_assignment',
           status: 'retrying',
           skipNextClick: true,
           message: 'Retrying quiz attempt.'
+        };
+      }
+
+      const isPracticeItem = /practice/i.test(getCurrentItemHeading()) || /practice/i.test(url);
+      if (isPracticeItem && phaseInfo.quizPassed !== false) {
+        return {
+          ok: true,
+          itemType: 'quiz_or_assignment',
+          status: 'completed',
+          message: 'Practice assignment evaluated; advancing.'
         };
       }
 
@@ -1653,7 +2255,7 @@
 
     if (itemType === 'external_app') {
       if (settings.autopilotMode === 'full_autopilot' && settings.automateLabsAndLti === true) {
-        if (isItemCompleted()) {
+        if (isCurrentSidebarItemCompleted()) {
           return { ok: true, itemType, status: 'already_completed', message: 'External Launch App is already completed.' };
         }
         return await runComputerUseFallback(itemType, settings, { clickLaunchButton: true });
@@ -1669,6 +2271,9 @@
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
     if (itemType === 'peer_assignment') {
+      if (isCurrentSidebarItemCompleted()) {
+        return { ok: true, itemType, status: 'already_completed', message: 'Peer-Graded Assignment is already completed.' };
+      }
       if (settings.autopilotMode === 'full_autopilot' && settings.automatePeerAssignments === true) {
         const peerAgent = window.CQS && window.CQS.peerAgent;
         if (!peerAgent || typeof peerAgent.run !== 'function') {
@@ -1707,7 +2312,7 @@
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
     if (itemType === 'coach_dialogue') {
-      if (isItemCompleted()) {
+      if (isCurrentSidebarItemCompleted()) {
         return { ok: true, itemType, status: 'already_completed', message: 'Coach dialogue is already completed.' };
       }
       const dialogueAgent = window.CQS && window.CQS.dialogueAgent;
@@ -1781,7 +2386,7 @@
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
     if (itemType === 'discussion') {
-      if (isItemCompleted()) {
+      if (isCurrentSidebarItemCompleted()) {
         return { ok: true, itemType, status: 'already_completed', message: 'Discussion is already completed.' };
       }
       const dialogueAgent = window.CQS && window.CQS.dialogueAgent;
@@ -1856,7 +2461,7 @@
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
     if (itemType === 'code_lab') {
-      if (isItemCompleted()) {
+      if (isCurrentSidebarItemCompleted()) {
         return { ok: true, itemType, status: 'already_completed', message: 'Code lab is already completed.' };
       }
       const embeddedInfo = findEmbeddedCodeEditorInMain();
@@ -1940,8 +2545,17 @@
         return { ok: false, itemType, status: 'disabled_by_setting', message: msg, error: msg };
       }
 
+      if (isCurrentSidebarItemCompleted()) {
+        return {
+          ok: true,
+          itemType,
+          status: 'already_completed',
+          message: `${itemType === 'audio' ? 'Audio' : 'Video'} is already completed.`
+        };
+      }
+
       const waitMs = options && Number.isFinite(options.mediaWaitMs) ? options.mediaWaitMs : 6000;
-      const readyMedia = await waitForPlayableMedia(itemType, waitMs);
+      const readyMedia = await waitForPlayableMedia(itemType, waitMs, { prevSrc: lastCompletedMediaSrc });
       const primaryMedia = readyMedia || findPlayableMedia(itemType);
 
       if (!primaryMedia) {
@@ -2065,7 +2679,9 @@
     const prioritySelectors = [
       'button[data-testid="next-item-button"]',
       'a[data-testid="next-item-link"]',
-      'a[data-testid="next-item-button"]'
+      'a[data-testid="next-item-button"]',
+      'button[data-testid="next-module-button"]',
+      'a[data-testid="next-module-button"]'
     ];
 
     for (const sel of prioritySelectors) {
@@ -2077,14 +2693,25 @@
       }
     }
 
-    const controls = Array.from(document.querySelectorAll('button, a[href], [role="button"]'));
+    const controls = Array.from(document.querySelectorAll('button, a, [role="button"]'));
     for (const el of controls) {
-      if (!isControlEnabled(el) || isBlockedControl(el)) continue;
+      if (isInsideSidebarOrNav(el) || !isControlEnabled(el) || isBlockedControl(el)) continue;
       const text = normalizeText(el.textContent);
       const aria = normalizeText(el.getAttribute ? el.getAttribute('aria-label') : '');
-      if (NEXT_ITEM_TEXT_RE.test(text) || NEXT_ITEM_TEXT_RE.test(aria)) {
-        return el;
+      if (/^(?:back|previous|prev|continue\s+(?:attempt|dialogue))$/i.test(text)) continue;
+      const matchedText = NEXT_ITEM_TEXT_RE.test(text) ? text : (NEXT_ITEM_TEXT_RE.test(aria) ? aria : '');
+      if (!matchedText) continue;
+      if (/^continue$/i.test(matchedText)) {
+        const inNavBar = Boolean(
+          typeof el.closest === 'function' &&
+          el.closest('[data-testid*="next" i], [class*="next" i], [class*="footer" i], [class*="navigation" i]')
+        );
+        const curType = detectCurrentCourseItem().itemType;
+        if (!inNavBar && (curType === 'quiz_or_assignment' || curType === 'coach_dialogue')) {
+          continue;
+        }
       }
+      return el;
     }
 
     return null;
@@ -2095,10 +2722,89 @@
     if (!btn || isBlockedControl(btn) || !isControlEnabled(btn)) {
       return false;
     }
+    if (typeof btn.scrollIntoView === 'function') {
+      try {
+        btn.scrollIntoView({ block: 'center' });
+      } catch {
+        // Ignore scrollIntoView errors in synthetic DOMs
+      }
+    }
     if (typeof btn.click === 'function') {
       btn.click();
     }
     return true;
+  }
+
+  function findNextCollapsedSidebarModuleAfter(activeLink) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
+    const sidebarRoots = Array.from(
+      document.querySelectorAll('nav, aside, [role="navigation"], [data-testid*="sidebar" i], [data-testid*="outline" i], [class*="ItemList" i], [class*="Sidebar" i]')
+    );
+    const seen = new Set();
+    for (const root of sidebarRoots) {
+      const toggles = Array.from(root.querySelectorAll('button[aria-expanded="false"]'));
+      for (const btn of toggles) {
+        if (seen.has(btn) || !isControlEnabled(btn)) continue;
+        seen.add(btn);
+        if (activeLink && typeof activeLink.compareDocumentPosition === 'function' && typeof Node !== 'undefined') {
+          const pos = activeLink.compareDocumentPosition(btn);
+          if (!(pos & Node.DOCUMENT_POSITION_FOLLOWING)) {
+            continue;
+          }
+        }
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  async function findAndClickNextItem() {
+    const nextBtn = findNextItemButton();
+    if (nextBtn && !isBlockedControl(nextBtn)) {
+      if (clickNextItem(nextBtn)) {
+        return { ok: true, method: 'button' };
+      }
+    }
+
+    const active = findActiveSidebarEntry();
+    if (active && Array.isArray(active.links) && active.links.length > 0) {
+      if (active.index >= 0 && active.index + 1 < active.links.length) {
+        const nextLink = active.links[active.index + 1];
+        if (nextLink && typeof nextLink.click === 'function') {
+          if (typeof nextLink.scrollIntoView === 'function') {
+            try {
+              nextLink.scrollIntoView({ block: 'center' });
+            } catch {
+              // Ignore scroll errors in synthetic DOMs
+            }
+          }
+          nextLink.click();
+          return { ok: true, method: 'sidebar' };
+        }
+      }
+
+      if (active.index === active.links.length - 1) {
+        const nextModuleToggle = findNextCollapsedSidebarModuleAfter(active.link);
+        if (nextModuleToggle && typeof nextModuleToggle.click === 'function') {
+          nextModuleToggle.click();
+          await waitCancellable(600);
+          const refreshedLinks = getSidebarItemLinks();
+          const refreshedActive = findActiveSidebarEntry();
+          let nextLink = null;
+          if (refreshedActive && refreshedActive.index >= 0 && refreshedActive.index + 1 < refreshedActive.links.length) {
+            nextLink = refreshedActive.links[refreshedActive.index + 1];
+          } else if (refreshedLinks.length > active.links.length) {
+            nextLink = refreshedLinks[active.links.length];
+          }
+          if (nextLink && typeof nextLink.click === 'function') {
+            nextLink.click();
+            return { ok: true, method: 'sidebar_module_expand' };
+          }
+        }
+      }
+    }
+
+    return { ok: false, endOfCourse: true };
   }
 
   function hasRouteOrHeadingChanged(navSnapshot) {
@@ -2162,15 +2868,28 @@
       }
     }
 
-    // Step 2: Poll every 250ms until the new item's content is genuinely ready
+    // Step 2: Wait past loading spinner and poll until the new item's content is genuinely ready
+    await waitForPageNotLoading(Math.max(500, deadline - Date.now()));
+    if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
+      return false;
+    }
+
     while (true) {
       if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
         return false;
       }
 
+      if (isPageCurrentlyLoading()) {
+        if (Date.now() >= deadline) {
+          return true;
+        }
+        await waitCancellable(250);
+        continue;
+      }
+
       const itemType = detectCurrentCourseItem().itemType;
-      if (itemType === 'quiz_or_assignment' || itemType === 'peer_assignment' || itemType === 'code_lab') {
-        await waitCancellable(900);
+      if (itemType === 'quiz_or_assignment' || itemType === 'peer_assignment' || itemType === 'code_lab' || itemType === 'external_app') {
+        await waitCancellable(500);
         if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
           return false;
         }
@@ -2202,14 +2921,16 @@
 
   function isTargetViewReady() {
     if (typeof document === 'undefined') return false;
+    if (isPageCurrentlyLoading()) return false;
     if (findPlayableMedia()) return true;
     if (findCompletionButton()) return true;
     if (isItemCompleted()) return true;
     if (findVisibleElements(LAB_IFRAME_SELECTOR).length > 0) return true;
     if (hasVisibleComposerInMain()) return true;
+    if (findQuizActionButton(START_DIALOGUE_TEXT_RE)) return true;
     const pathname = getEffectiveLocation().pathname;
     if (hasQuizContainers(pathname)) return true;
-    if (/\/(?:peer|exam|quiz|assignment-submission|gradedLti)\//i.test(pathname)) return true;
+    if (/\/(?:peer|exam|quiz|assignment-submission|gradedLti|coach|dialogue)\//i.test(pathname)) return true;
     return false;
   }
 
@@ -2266,19 +2987,23 @@
   }
 
   function handleRouteChange() {
-    if (!autoAdvanceRunning || isStepRunning) return;
+    if (!autoAdvanceRunning || inFlightStep) return;
     const nextHref = getEffectiveLocation().href;
     if (!nextHref || nextHref === lastObservedHref || nextHref === lastCompletedUrl) return;
+    if (awaitingNavigationFromUrl && nextHref !== awaitingNavigationFromUrl) {
+      awaitingNavigationFromUrl = '';
+    }
     const prevSnapshot = {
       prevUrl: lastObservedHref,
       prevTitle: getCurrentItemHeading()
     };
     lastObservedHref = nextHref;
     const startEpoch = sessionEpoch;
+    const routeStepEpoch = stepEpoch;
 
     void (async () => {
       await waitForNextViewMounted(prevSnapshot, 6500);
-      if (!autoAdvanceRunning || isStepRunning || sessionEpoch !== startEpoch) return;
+      if (!autoAdvanceRunning || inFlightStep || sessionEpoch !== startEpoch || stepEpoch !== routeStepEpoch) return;
       if (getEffectiveLocation().href === nextHref) {
         await runAutoAdvanceStep();
       }
@@ -2318,26 +3043,45 @@
   }
 
   async function runAutoAdvanceStep() {
-    if (!autoAdvanceRunning || isStepRunning) return null;
-    const currentUrl = getEffectiveLocation().href;
-    if (lastCompletedUrl && currentUrl && lastCompletedUrl === currentUrl) {
+    if (!autoAdvanceRunning || inFlightStep) return null;
+    const initialUrl = getEffectiveLocation().href;
+    if (awaitingNavigationFromUrl && initialUrl && initialUrl === awaitingNavigationFromUrl) {
+      return null;
+    }
+    if (awaitingNavigationFromUrl && initialUrl !== awaitingNavigationFromUrl) {
+      awaitingNavigationFromUrl = '';
+    }
+    if (lastCompletedUrl && initialUrl && lastCompletedUrl === initialUrl) {
       return null;
     }
 
-    isStepRunning = true;
+    inFlightStep = true;
+    stepEpoch += 1;
+    const myStepEpoch = stepEpoch;
     const startEpoch = sessionEpoch;
     try {
+      renderAutoPill('Auto-Advance: Loading...');
+      await waitForPageNotLoading(12000);
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch) {
+        return null;
+      }
+
+      const currentUrl = getEffectiveLocation().href;
+      if (lastCompletedUrl && currentUrl && lastCompletedUrl === currentUrl) {
+        return null;
+      }
+
       renderAutoPill('Auto-Advance: Working...');
       const settings = await readSettings();
       const res = await completeCurrentItem({ settings, fromAutoAdvance: true });
 
-      if (!autoAdvanceRunning || sessionEpoch !== startEpoch) {
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch) {
         return res;
       }
 
       if (res && res.skipNextClick) {
         scheduleTimer(() => {
-          if (autoAdvanceRunning && sessionEpoch === startEpoch) {
+          if (autoAdvanceRunning && sessionEpoch === startEpoch && stepEpoch === myStepEpoch && !inFlightStep) {
             void runAutoAdvanceStep();
           }
         }, 800);
@@ -2352,9 +3096,21 @@
         res.itemType === 'coach_dialogue' ||
         res.itemType === 'discussion';
       const isDisabledType = res.status === 'disabled_by_setting';
+      const isEnabledInFullAutopilot =
+        settings.autopilotMode === 'full_autopilot' && (
+          res.itemType === 'quiz_or_assignment' ||
+          (res.itemType === 'coach_dialogue' && settings.automateCoachDialogues) ||
+          (res.itemType === 'discussion' && settings.automateDiscussions) ||
+          (res.itemType === 'peer_assignment' && settings.automatePeerAssignments) ||
+          ((res.itemType === 'code_lab' || res.itemType === 'external_app') && settings.automateLabsAndLti)
+        );
+      const shouldPauseForAssignment =
+        !isEnabledInFullAutopilot &&
+        (isAssignmentOrQuiz || isDisabledType) &&
+        settings.pauseOnAssignments === true;
 
       if (!res.ok) {
-        if (res.pauseImmediately || ((isAssignmentOrQuiz || isDisabledType) && settings.pauseOnAssignments === true)) {
+        if (res.pauseImmediately || shouldPauseForAssignment) {
           lastCompletedUrl = currentUrl;
           await stopAutoAdvance(res.message || res.error || 'Auto-Advance paused.');
           return res;
@@ -2378,14 +3134,7 @@
       }
       await waitCancellable(delayMs);
 
-      if (!autoAdvanceRunning || sessionEpoch !== startEpoch) {
-        return res;
-      }
-
-      const nextBtn = findNextItemButton();
-      if (!nextBtn || isBlockedControl(nextBtn)) {
-        await reportFsmStep({ event: 'END_OF_COURSE', itemType: res.itemType, url: currentUrl });
-        await stopAutoAdvance('Reached end of module/course.');
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch) {
         return res;
       }
 
@@ -2395,17 +3144,28 @@
       };
 
       renderAutoPill('Auto-Advance: Advancing...');
-      clickNextItem(nextBtn);
-
-      const mounted = await waitForNextViewMounted(navSnapshot, 6500);
-      if (!autoAdvanceRunning || sessionEpoch !== startEpoch) {
+      awaitingNavigationFromUrl = navSnapshot.prevUrl || currentUrl;
+      const navResult = await findAndClickNextItem();
+      if (!navResult.ok) {
+        awaitingNavigationFromUrl = '';
+        await reportFsmStep({ event: 'END_OF_COURSE', itemType: res.itemType, url: currentUrl });
+        await stopAutoAdvance('Course completed! Reached the final item.');
         return res;
       }
 
-      lastObservedHref = getEffectiveLocation().href;
+      const mounted = await waitForNextViewMounted(navSnapshot, 8000);
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch) {
+        return res;
+      }
+
+      const newHref = getEffectiveLocation().href;
+      lastObservedHref = newHref;
+      if (newHref && newHref !== awaitingNavigationFromUrl) {
+        awaitingNavigationFromUrl = '';
+      }
       if (mounted) {
         scheduleTimer(() => {
-          if (autoAdvanceRunning && sessionEpoch === startEpoch) {
+          if (autoAdvanceRunning && sessionEpoch === startEpoch && stepEpoch === myStepEpoch && !inFlightStep) {
             void runAutoAdvanceStep();
           }
         }, 0);
@@ -2416,17 +3176,20 @@
       await stopAutoAdvance(msg);
       return { ok: false, status: 'failed', message: msg, error: msg };
     } finally {
-      isStepRunning = false;
+      inFlightStep = false;
     }
   }
 
   async function startAutoAdvance(options) {
     autoAdvanceRunning = true;
-    isStepRunning = false;
+    inFlightStep = false;
     lastCompletedUrl = '';
+    awaitingNavigationFromUrl = '';
+    lastCompletedMediaSrc = '';
     quizAttemptEnteredAt = 0;
     localRetriesByUrl = {};
     sessionEpoch += 1;
+    stepEpoch += 1;
     const startEpoch = sessionEpoch;
 
     await persistAutoAdvanceEnabled(true);
@@ -2468,9 +3231,11 @@
   async function stopAutoAdvance(reason, options) {
     const msg = reason || 'Auto-Advance stopped.';
     autoAdvanceRunning = false;
-    isStepRunning = false;
+    inFlightStep = false;
+    awaitingNavigationFromUrl = '';
     quizAttemptEnteredAt = 0;
     sessionEpoch += 1;
+    stepEpoch += 1;
     abortSubAgents();
     clearAllTimers();
     detachSpaWatcher();
@@ -2499,15 +3264,37 @@
   }
 
   async function resumeAutoAdvanceIfEnabled() {
+    if (autoAdvanceRunning) {
+      return { ok: true, resumed: false };
+    }
     const settings = await readSettings();
-    if (!settings.autoAdvanceEnabled || autoAdvanceRunning) {
+    let fsmSession = null;
+    try {
+      const stateRes = await sendRuntimeMessageSafe({ type: 'GET_AUTOPILOT_STATE' });
+      fsmSession = stateRes && stateRes.session ? stateRes.session : null;
+    } catch {
+      fsmSession = null;
+    }
+
+    const fsmActive = Boolean(
+      fsmSession && typeof fsmSession.state === 'string' && ACTIVE_FSM_STATES.has(fsmSession.state.toUpperCase())
+    );
+    if (!settings.autoAdvanceEnabled && !fsmActive) {
+      return { ok: true, resumed: false };
+    }
+    if (autoAdvanceRunning) {
       return { ok: true, resumed: false };
     }
 
     autoAdvanceRunning = true;
-    isStepRunning = false;
+    inFlightStep = false;
     lastCompletedUrl = '';
+    awaitingNavigationFromUrl = '';
+    if (fsmSession && Number.isFinite(fsmSession.itemEnteredAt) && /\/attempt(?:\/|$|\?)/i.test(getEffectiveLocation().pathname || '')) {
+      quizAttemptEnteredAt = fsmSession.itemEnteredAt;
+    }
     sessionEpoch += 1;
+    stepEpoch += 1;
     const startEpoch = sessionEpoch;
     renderAutoPill('Auto-Advance: Resuming...');
     attachSpaWatcher();
@@ -2515,12 +3302,13 @@
 
     scheduleTimer(() => {
       void (async () => {
-        await waitForViewReady(1500);
-        if (autoAdvanceRunning && sessionEpoch === startEpoch) {
+        await waitForPageNotLoading(12000);
+        await waitForViewReady(2000);
+        if (autoAdvanceRunning && sessionEpoch === startEpoch && !inFlightStep) {
           await runAutoAdvanceStep();
         }
       })();
-    }, 200);
+    }, 150);
 
     return { ok: true, resumed: true };
   }
@@ -2615,17 +3403,53 @@
     return null;
   }
 
+  async function waitForChildLabTabOrIframe(timeoutMs = 8000) {
+    const startEpoch = sessionEpoch;
+    const deadline = Date.now() + (Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 8000);
+    while (Date.now() <= deadline) {
+      if (sessionEpoch !== startEpoch) {
+        return { childTabId: null, iframeUrl: '', cancelled: true };
+      }
+      const postTarget = findExternalJupyterLabTargetInMain();
+      if (postTarget && postTarget.type === 'iframe' && postTarget.labUrl) {
+        return { childTabId: null, iframeUrl: postTarget.labUrl };
+      }
+      const labIframes = findVisibleElements(LAB_IFRAME_SELECTOR);
+      if (labIframes.length > 0) {
+        const src = (labIframes[0].getAttribute && labIframes[0].getAttribute('src')) || labIframes[0].src || '';
+        if (src) {
+          return { childTabId: null, iframeUrl: src };
+        }
+      }
+
+      const stateRes = await sendRuntimeMessageSafe({ type: 'GET_AUTOPILOT_STATE' });
+      if (!stateRes || !stateRes.session) {
+        return { childTabId: null, iframeUrl: '' };
+      }
+      if (typeof stateRes.session.childTabId === 'number') {
+        return { childTabId: stateRes.session.childTabId, iframeUrl: '' };
+      }
+      if (Date.now() >= deadline) break;
+      await waitCancellable(400);
+    }
+    return { childTabId: null, iframeUrl: '' };
+  }
+
   async function runComputerUseFallback(itemType, settings, opts = {}) {
     const startEpoch = sessionEpoch;
+    let launchedChildTabId = null;
     if (opts.clickLaunchButton) {
       const launchBtn = findLaunchAppButtonInMain();
       if (launchBtn && typeof launchBtn.click === 'function') {
         renderAutoPill('Autopilot: Launching external app...');
         launchBtn.click();
-        await waitCancellable(2000);
-        if (sessionEpoch !== startEpoch) {
+        const spawned = await waitForChildLabTabOrIframe(8000);
+        if (spawned.cancelled || sessionEpoch !== startEpoch) {
           const cancelMsg = 'Computer Use task cancelled.';
           return { ok: false, itemType, status: 'paused', message: cancelMsg, error: cancelMsg };
+        }
+        if (typeof spawned.childTabId === 'number') {
+          launchedChildTabId = spawned.childTabId;
         }
       }
     }
@@ -2636,11 +3460,16 @@
       : `Complete the active Coursera ${itemType === 'external_app' ? 'Launch App / LTI' : 'Lab'} assignment.`;
 
     renderAutoPill('Autopilot: Tier-3 Computer Use active...');
-    const cuRes = await sendRuntimeMessageSafe({
+    const cuPayload = {
       type: 'RUN_COMPUTER_USE_TASK',
       goal,
-      closeChildTabOnDone: true
-    });
+      closeChildTabOnDone: true,
+      autoRouteJupyter: true
+    };
+    if (launchedChildTabId !== null) {
+      cuPayload.tabId = launchedChildTabId;
+    }
+    const cuRes = await sendRuntimeMessageSafe(cuPayload);
 
     if (!cuRes) {
       if (opts.fallbackMessage) {
@@ -2651,7 +3480,7 @@
     }
 
     if (cuRes.permissionRequired === true) {
-      const permMsg = 'External app origin permission required — grant optional access in Options/Popup.';
+      const permMsg = 'Lab permission required — click Grant Lab Access in the popup.';
       notifyToast(permMsg, 'warning');
       await reportFsmStep({
         event: 'ERROR',
@@ -2710,8 +3539,9 @@
       };
     }
 
-    if (cuRes.ok === true && cuRes.completed === true) {
+    if (cuRes.ok === true && (cuRes.completed === true || cuRes.status === 'submitted' || cuRes.status === 'no_exercises')) {
       const okMsg = cuRes.summary || 'Completed via Tier-3 Computer Use.';
+      await waitCancellable(1000);
       await reportFsmStep({
         event: 'ITEM_COMPLETED',
         itemType,
@@ -2768,24 +3598,34 @@
     }
 
     let labUrl = target.labUrl || '';
+    let childTabId = null;
     if (target.type === 'button') {
       if (typeof target.el.click === 'function') {
         target.el.click();
       }
-      await waitCancellable(1800);
-      if (sessionEpoch !== startEpoch) {
+      const spawned = await waitForChildLabTabOrIframe(8000);
+      if (spawned.cancelled || sessionEpoch !== startEpoch) {
         const cancelMsg = 'External lab trigger cancelled.';
         return { ok: false, itemType: 'code_lab', status: 'paused', message: cancelMsg, error: cancelMsg };
       }
-      const postClickTarget = findExternalJupyterLabTargetInMain();
-      if (postClickTarget && postClickTarget.type === 'iframe' && postClickTarget.labUrl) {
-        labUrl = postClickTarget.labUrl;
+      if (spawned.iframeUrl) {
+        labUrl = spawned.iframeUrl;
+      }
+      if (typeof spawned.childTabId === 'number') {
+        childTabId = spawned.childTabId;
       }
     }
 
-    const payload = { type: 'RUN_JUPYTER_SOLVER' };
+    const payload = {
+      type: 'RUN_JUPYTER_SOLVER',
+      allowComputerUseFallback: true,
+      closeChildTabOnDone: true
+    };
     if (labUrl && /^https:/i.test(labUrl)) {
       payload.labUrl = labUrl;
+    }
+    if (childTabId !== null) {
+      payload.tabId = childTabId;
     }
 
     const solverRes = await sendRuntimeMessageSafe(payload);
@@ -2795,7 +3635,7 @@
     }
 
     if (solverRes.permissionRequired === true) {
-      const permMsg = 'Lab origin permission required — grant optional access in Options/Popup.';
+      const permMsg = 'Lab permission required — click Grant Lab Access in the popup.';
       notifyToast(permMsg, 'warning');
       await reportFsmStep({
         event: 'ERROR',
@@ -2814,15 +3654,16 @@
       };
     }
 
-    if (solverRes.ok === true && (solverRes.status === 'submitted' || solverRes.status === 'no_exercises')) {
+    if (solverRes.ok === true && (solverRes.status === 'submitted' || solverRes.status === 'no_exercises' || solverRes.completed === true)) {
       const okMsg = solverRes.status === 'no_exercises'
         ? 'JupyterLab notebook has no remaining exercises.'
-        : 'JupyterLab assignment solved and submitted.';
+        : (solverRes.summary || 'JupyterLab assignment solved and submitted.');
+      await waitCancellable(1000);
       await reportFsmStep({
         event: 'ITEM_COMPLETED',
         itemType: 'code_lab',
         url: getEffectiveLocation().href,
-        status: solverRes.status,
+        status: solverRes.status || 'completed',
         passed: true
       });
       return {
@@ -3277,13 +4118,16 @@
 
   function cleanup() {
     sessionEpoch += 1;
+    stepEpoch += 1;
     abortSubAgents();
     clearAllTimers();
     detachSpaWatcher();
     detachInVideoQuizObserver();
     autoAdvanceRunning = false;
-    isStepRunning = false;
+    inFlightStep = false;
     lastCompletedUrl = '';
+    awaitingNavigationFromUrl = '';
+    lastCompletedMediaSrc = '';
     quizAttemptEnteredAt = 0;
     localRetriesByUrl = {};
     handledInVideoOverlays = new WeakSet();
@@ -3298,13 +4142,19 @@
     getCurrentItemHeading,
     findCompletionButton,
     isItemCompleted,
+    isCurrentSidebarItemCompleted,
+    isPageCurrentlyLoading,
+    waitForPageNotLoading,
     findPlayableMedia,
     waitForPlayableMedia,
     findNextItemButton,
     clickNextItem,
+    findAndClickNextItem,
     waitForNextViewMounted,
     detectCurrentCourseItem,
     detectCurrentItemType: () => detectCurrentCourseItem().itemType,
+    detectQuizPhase,
+    waitForSubmissionEvaluation,
     getShareableLink,
     completeMediaElement,
     completeReadingOrSupplement,
@@ -3317,4 +4167,6 @@
     runAutoAdvanceStep,
     cleanup
   };
+
+  void resumeAutoAdvanceIfEnabled();
 })();

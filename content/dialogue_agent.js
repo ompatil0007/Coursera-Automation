@@ -130,18 +130,23 @@
 
   function isCoachDialoguePage() {
     if (typeof document === 'undefined' || typeof location === 'undefined') return false;
-    const main = getMainRoot();
-    if (!main || !isElementVisible(main)) return false;
     const url = location.href || '';
-    if (/\/dialogue(?:\/|$|\?)/i.test(url)) return true;
+    if (/\/(?:dialogue|coach)(?:\/|$|\?)/i.test(url)) return true;
+    const main = getMainRoot();
+    const searchRoot = main && isElementVisible(main) ? main : (document.body || null);
+    if (!searchRoot || !isElementVisible(searchRoot)) return false;
     const hasDialogueMarkers = Boolean(
-      main.querySelector(
+      searchRoot.querySelector(
         '[data-testid*="dialogue" i], [data-testid*="roleplay" i], [data-testid*="coach" i], [class*="dialogue" i]'
       )
     );
     if (hasDialogueMarkers) return true;
-    const buttons = Array.from(main.querySelectorAll('button, [role="button"]'));
-    return buttons.some((btn) => /use\s+text\s+chat|switch\s+to\s+text/i.test(getButtonLabel(btn)));
+    const buttons = Array.from(searchRoot.querySelectorAll('button, a, [role="button"]'));
+    return buttons.some((btn) =>
+      !isInsideNavOrSidebar(btn) &&
+      isElementVisible(btn) &&
+      /^(?:start|resume|continue|begin)\s+dialogue$|use\s+text\s+chat|switch\s+to\s+text/i.test(getButtonLabel(btn))
+    );
   }
 
   function isDiscussionPromptPage() {
@@ -157,7 +162,7 @@
 
   function findClickableByPattern(root, pattern) {
     if (!root) return null;
-    const candidates = Array.from(root.querySelectorAll('button, [role="button"], a[role="tab"], [role="tab"]'));
+    const candidates = Array.from(root.querySelectorAll('button, [role="button"], a[role="tab"], [role="tab"], a'));
     for (const el of candidates) {
       if (isInsideNavOrSidebar(el)) continue;
       if (!isElementVisible(el) || !isElementEnabled(el)) continue;
@@ -168,6 +173,18 @@
       }
     }
     return null;
+  }
+
+  function isDialogueLoading(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
+    const spinners = Array.from(
+      root.querySelectorAll('[role="progressbar"], .rc-Loading, [data-testid*="loading" i], [class*="Spinner" i], [class*="Skeleton" i]')
+    );
+    if (spinners.some((el) => !isInsideNavOrSidebar(el) && isElementVisible(el))) {
+      return true;
+    }
+    const text = cleanElText(root);
+    return /^loading\.{0,3}$/i.test(text);
   }
 
   function selectTextChatMode() {
@@ -324,7 +341,7 @@
       if (/\b0\s+of\b|\b0\/\d+/i.test(txt)) continue;
       if (
         /^(completed|activity completed|all tasks completed|milestone completed|role\s*play complete)/i.test(txt) ||
-        /\b(all tasks completed|all milestones completed|you['’]?ve completed|dialogue completed)\b/i.test(txt)
+        /\b(all tasks completed|all milestones completed|all scenarios?\s+(?:are\s+)?complete|you['’]?ve completed|dialogue completed)\b/i.test(txt)
       ) {
         return true;
       }
@@ -336,6 +353,10 @@
     return findClickableByPattern(main, /^mark\s+as\s+completed?$|^complete\s+item$/i);
   }
 
+  function findFinishDialogueButton(main) {
+    return findClickableByPattern(main, /^(?:finish(?:\s+dialogue)?|complete\s+dialogue|end\s+dialogue)$/i);
+  }
+
   function isDialogueCompleted() {
     const main = getMainRoot();
     if (!main) return false;
@@ -344,12 +365,66 @@
       markBtn.click();
       return true;
     }
-    if (hasCompletedBanner(main)) return true;
+    const bannerDone = hasCompletedBanner(main);
     const ctx = scrapeDialogueContext();
-    if (ctx.totalMilestones > 0 && ctx.completedCount === ctx.totalMilestones) {
+    const milestonesDone = ctx.totalMilestones > 0 && ctx.completedCount === ctx.totalMilestones;
+    if (bannerDone || milestonesDone) {
+      const finishBtn = findFinishDialogueButton(main);
+      if (finishBtn && typeof finishBtn.click === 'function') {
+        finishBtn.click();
+      }
+      return true;
+    }
+    const explicitCompleteBtn = findClickableByPattern(main, /^complete\s+dialogue$/i);
+    if (explicitCompleteBtn && typeof explicitCompleteBtn.click === 'function') {
+      explicitCompleteBtn.click();
       return true;
     }
     return false;
+  }
+
+  async function ensureDialogueStarted(main, options = {}) {
+    if (!main) return { ok: false };
+    if (findChatComposer(main)) {
+      return { ok: true, started: false };
+    }
+
+    const startPattern = /^(?:start|resume|continue|begin)\s+dialogue$/i;
+    const body = typeof document !== 'undefined' ? document.body : null;
+    const startBtn = findClickableByPattern(main, startPattern) || findClickableByPattern(body, startPattern);
+    if (!startBtn || typeof startBtn.click !== 'function') {
+      return { ok: true, started: false };
+    }
+
+    startBtn.click();
+    const waitLimit = typeof options.startWaitMs === 'number' && options.startWaitMs > 0 ? options.startWaitMs : 8000;
+    const deadline = Date.now() + waitLimit;
+
+    while (Date.now() < deadline) {
+      if (aborted) {
+        return { ok: false, aborted: true };
+      }
+      await sleepCancellable(250);
+      if (aborted) {
+        return { ok: false, aborted: true };
+      }
+      const activeMain = getMainRoot() || main;
+      if (isDialogueLoading(activeMain)) {
+        continue;
+      }
+      if (isDialogueCompleted()) {
+        return { ok: true, started: true, completed: true };
+      }
+      const switched = selectTextChatMode();
+      if (switched && switched.switched) {
+        await sleepCancellable(250);
+      }
+      if (findChatComposer(getMainRoot() || activeMain)) {
+        return { ok: true, started: true };
+      }
+    }
+
+    return { ok: true, started: true, timedOut: true };
   }
 
   function findChatComposer(main) {
@@ -525,12 +600,25 @@
     aborted = false;
     const maxTurns = clampTurns(options.maxTurns);
     const autoSend = options.autoSend === true;
-    const main = getMainRoot();
+    let main = getMainRoot();
     if (!main) {
       return { ok: false, error: 'No visible <main> container found on dialogue page.' };
     }
 
-    selectTextChatMode();
+    const startRes = await ensureDialogueStarted(main, options);
+    if (aborted || startRes.aborted) {
+      return { ok: false, aborted: true, status: 'aborted', turnsUsed: 0 };
+    }
+    if (startRes.completed) {
+      await sleepCancellable(350);
+      return { ok: true, status: 'completed', turnsUsed: 0 };
+    }
+
+    main = getMainRoot() || main;
+    const textSwitch = selectTextChatMode();
+    if (textSwitch && textSwitch.switched) {
+      await sleepCancellable(250);
+    }
     let turnsUsed = 0;
 
     for (let turn = 0; turn < maxTurns; turn++) {
@@ -539,11 +627,25 @@
       }
 
       if (isDialogueCompleted()) {
+        await sleepCancellable(350);
         return { ok: true, status: 'completed', turnsUsed };
       }
 
       const ctx = scrapeDialogueContext();
-      const composer = findChatComposer(main);
+      let composer = findChatComposer(main);
+      if (!composer) {
+        const waitComposerMs = typeof options.composerWaitMs === 'number' ? options.composerWaitMs : 1500;
+        const composerDeadline = Date.now() + waitComposerMs;
+        while (!composer && Date.now() < composerDeadline && !aborted) {
+          await sleepCancellable(250);
+          selectTextChatMode();
+          if (isDialogueCompleted()) {
+            await sleepCancellable(350);
+            return { ok: true, status: 'completed', turnsUsed };
+          }
+          composer = findChatComposer(getMainRoot() || main);
+        }
+      }
       if (!composer) {
         return {
           ok: false,
@@ -619,9 +721,28 @@
       if (aborted) {
         return { ok: false, aborted: true, status: 'aborted', turnsUsed };
       }
+      if (isDialogueCompleted()) {
+        await sleepCancellable(350);
+        return { ok: true, status: 'completed', turnsUsed };
+      }
+      const finishBtnAfterTurn = findFinishDialogueButton(main);
+      if (finishBtnAfterTurn && (hasCompletedBanner(main) || /finish|complete\s+dialogue|end\s+dialogue/i.test(getButtonLabel(finishBtnAfterTurn)))) {
+        const ctxAfter = scrapeDialogueContext();
+        if (ctxAfter.totalMilestones === 0 || ctxAfter.completedCount === ctxAfter.totalMilestones) {
+          finishBtnAfterTurn.click();
+          await sleepCancellable(450);
+          const markAfter = findMarkAsCompletedButton(main);
+          if (markAfter && typeof markAfter.click === 'function') {
+            markAfter.click();
+            await sleepCancellable(300);
+          }
+          return { ok: true, status: 'completed', turnsUsed };
+        }
+      }
     }
 
     if (isDialogueCompleted()) {
+      await sleepCancellable(350);
       return { ok: true, status: 'completed', turnsUsed };
     }
     return { ok: true, status: 'max_turns_reached', turnsUsed };
@@ -809,6 +930,7 @@
     isCoachDialoguePage,
     isDiscussionPromptPage,
     selectTextChatMode,
+    ensureDialogueStarted,
     scrapeDialogueContext,
     isDialogueCompleted,
     runCoachDialogue,

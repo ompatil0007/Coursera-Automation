@@ -61,6 +61,7 @@
   let settings = { ...DEFAULT_SETTINGS };
   let activeTabId = null;
   let autoAdvanceActive = false;
+  let lastSessionSnapshot = null;
 
   function getInitialTheme() {
     try {
@@ -139,6 +140,11 @@
 
   function updateAutopilotBadge(session) {
     if (!autopilotModeBadge) return;
+    if (session && typeof session === 'object') {
+      lastSessionSnapshot = session;
+    } else if (session === null) {
+      lastSessionSnapshot = null;
+    }
     const isFull = settings.autopilotMode === 'full_autopilot';
     const modeLabel = isFull ? 'Full Autopilot' : 'Co-Pilot';
     const fsmState = session && typeof session.state === 'string' ? session.state.toUpperCase() : '';
@@ -165,6 +171,61 @@
     }
     autopilotModeBadge.classList.toggle('is-autopilot', isFull);
     autopilotModeBadge.classList.toggle('is-running', isRunning);
+    autopilotModeBadge.title = 'Click to switch between Co-Pilot and Full Autopilot';
+  }
+
+  async function toggleAutopilotModeFromBadge() {
+    const nextMode = settings.autopilotMode === 'full_autopilot' ? 'copilot' : 'full_autopilot';
+    settings.autopilotMode = nextMode;
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === 'function') {
+      await chrome.storage.local.set({ autopilotMode: nextMode });
+    }
+
+    let syncedSession = lastSessionSnapshot ? { ...lastSessionSnapshot, mode: nextMode } : null;
+    try {
+      let targetTabId = activeTabId;
+      if (targetTabId === null && typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.query === 'function') {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab && typeof tab.id === 'number') {
+          targetTabId = tab.id;
+        }
+      }
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        const res = await chrome.runtime.sendMessage({
+          type: 'UPDATE_AUTOPILOT_MODE',
+          tabId: targetTabId,
+          mode: nextMode
+        });
+        if (res && res.session) {
+          syncedSession = res.session;
+        }
+      }
+    } catch {
+      // Ignore runtime sync failures in mocked/offline contexts
+    }
+
+    updateAutopilotBadge(syncedSession);
+    setStatus(
+      nextMode === 'full_autopilot'
+        ? 'Switched to Full Autopilot mode.'
+        : 'Switched to Co-Pilot mode.',
+      'info'
+    );
+  }
+
+  if (autopilotModeBadge) {
+    autopilotModeBadge.setAttribute('role', 'button');
+    autopilotModeBadge.setAttribute('tabindex', '0');
+    autopilotModeBadge.title = 'Click to switch between Co-Pilot and Full Autopilot';
+    autopilotModeBadge.addEventListener('click', () => {
+      void toggleAutopilotModeFromBadge();
+    });
+    autopilotModeBadge.addEventListener('keydown', (e) => {
+      if (e && (e.key === 'Enter' || e.key === ' ')) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        void toggleAutopilotModeFromBadge();
+      }
+    });
   }
 
   function updateAutoAdvanceUi(enabled) {

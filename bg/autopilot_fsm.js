@@ -209,45 +209,43 @@
 
     const answeredCount = answeredItems.length;
     const validScores = [];
-    let missingConfidence = false;
 
     for (const item of answeredItems) {
-      if (typeof item.confidence === 'number' && Number.isFinite(item.confidence)) {
+      if (item.confidence !== null && item.confidence !== undefined && typeof item.confidence === 'number' && Number.isFinite(item.confidence)) {
         const clamped = Math.min(1, Math.max(0, item.confidence));
         validScores.push(clamped);
-      } else {
-        missingConfidence = true;
       }
     }
 
     const avgConfidence = validScores.length > 0
       ? Math.round((validScores.reduce((sum, v) => sum + v, 0) / validScores.length) * 10000) / 10000
-      : 0;
+      : null;
 
     if (answeredCount < total) {
       return {
         pass: false,
         answeredCount,
-        avgConfidence,
+        avgConfidence: avgConfidence === null ? 0 : avgConfidence,
         reason: `Only ${answeredCount}/${total} questions answered.`
       };
     }
 
-    if (missingConfidence) {
+    const lowScore = validScores.find((v) => v < threshold);
+    if (lowScore !== undefined) {
       return {
         pass: false,
         answeredCount,
         avgConfidence,
-        reason: 'Model omitted confidence score on one or more answers; manual review required.'
+        reason: `Confidence ${lowScore.toFixed(2)} (avg ${avgConfidence.toFixed(2)}) is below threshold ${threshold.toFixed(2)}.`
       };
     }
 
-    if (avgConfidence < threshold) {
+    if (validScores.length === 0) {
       return {
-        pass: false,
+        pass: true,
         answeredCount,
-        avgConfidence,
-        reason: `Average confidence ${avgConfidence.toFixed(2)} is below threshold ${threshold.toFixed(2)}.`
+        avgConfidence: null,
+        reason: 'All questions answered (optional confidence score omitted).'
       };
     }
 

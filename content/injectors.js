@@ -772,9 +772,14 @@
               filledAny++;
             }
           }
-        } else if (typeof ans.textAnswer === 'string' && ans.textAnswer.trim() !== '' && elements[0]) {
-          setNativeValue(elements[0], ans.textAnswer.trim());
-          filledAny++;
+        } else {
+          const fallbackShort = typeof ans.textAnswer === 'string' && ans.textAnswer.trim() !== ''
+            ? ans.textAnswer.trim()
+            : (typeof ans.draftText === 'string' && ans.draftText.trim() !== '' ? ans.draftText.trim() : '');
+          if (fallbackShort && elements[0]) {
+            setNativeValue(elements[0], fallbackShort);
+            filledAny++;
+          }
         }
 
         if (filledAny > 0) {
@@ -865,7 +870,7 @@
         } else {
           skipped++;
         }
-      } else if (q.type === 'essay' || q.type === 'discussion') {
+      } else if (q.type === 'essay' || q.type === 'discussion' || q.type === 'rich_text' || q.type === 'ai_graded_essay') {
         const fallbackFieldText =
           Array.isArray(ans.fieldValues) && ans.fieldValues[0] && typeof ans.fieldValues[0].value === 'string'
             ? ans.fieldValues[0].value
@@ -875,6 +880,13 @@
           skipped++;
         } else {
           const canInsert = canInsertDraft(q);
+          if (options && options.autoInsertDrafts === true && canInsert) {
+            const insertRes = await insertDraftContent(q, content);
+            if (insertRes && insertRes.ok) {
+              applied++;
+              continue;
+            }
+          }
           draftItems.push(
             createDraftItem(
               q,

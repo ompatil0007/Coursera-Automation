@@ -139,6 +139,22 @@
         ? 'Full Autopilot active: submits only when confidence gate & min dwell time pass.'
         : 'Requires Full Autopilot mode above. Disabled in safe Co-Pilot mode.';
     }
+    if (pauseOnAssignmentsEl) {
+      pauseOnAssignmentsEl.disabled = isFull;
+      const pauseTooltip = isFull
+        ? 'Ignored in Full Autopilot so quizzes, dialogues & labs run continuously'
+        : '';
+      pauseOnAssignmentsEl.title = pauseTooltip;
+      const pauseWrap = typeof pauseOnAssignmentsEl.closest === 'function'
+        ? (pauseOnAssignmentsEl.closest('.field, .checkbox-row, .toggle-row, label') || pauseOnAssignmentsEl.parentElement)
+        : pauseOnAssignmentsEl.parentElement;
+      if (pauseWrap) {
+        if (pauseWrap.classList) {
+          pauseWrap.classList.toggle('is-disabled', isFull);
+        }
+        pauseWrap.title = pauseTooltip;
+      }
+    }
   }
 
   if (themeToggleBtn) {
