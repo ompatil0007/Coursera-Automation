@@ -438,6 +438,7 @@ function createMockDomEnv() {
   let perfEntries = [];
   const storageData = {};
   const navListeners = new Map();
+  const windowListeners = new Map();
   const activeObservers = new Set();
 
   let locHref = 'https://www.coursera.org/learn/ml/exam/mock-quiz?token=secret_query_token#secret-hash';
@@ -520,6 +521,20 @@ function createMockDomEnv() {
         for (const fn of list.slice()) fn(evt);
       }
     },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
+    },
+    dispatchEvent(evt) {
+      const list = windowListeners.get(evt && evt.type) || [];
+      for (const fn of list.slice()) fn(evt);
+    },
     MutationObserver: MockMutationObserver,
     scrollTo() {},
     Node: {
@@ -583,6 +598,7 @@ function createMockDomEnv() {
     listeners,
     storageData,
     navListeners,
+    windowListeners,
     activeObservers,
     setPerformanceEntries(entries) {
       perfEntries = Array.isArray(entries) ? entries.slice() : [];
@@ -2115,7 +2131,133 @@ const tests = [
     assert.strictEqual(stoppedByPill, true, 'Clicking pill Stop button must persist autoAdvanceEnabled=false');
     assert.strictEqual(document.getElementById('cqs-auto-pill'), null);
 
+    // ------------------------------------------------------------------
+    // G. Regression: hidden quiz containers, file:// hash routing, & hashchange cleanup
+    // ------------------------------------------------------------------
+    // 1. Hidden quiz containers alongside visible Reading Material MUST detect 'reading'
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/item/reading-dom-only';
+    const hiddenQuizAttr = document.createElement('div');
+    hiddenQuizAttr.setAttribute('data-testid', 'part-Submission_0');
+    hiddenQuizAttr.setAttribute('hidden', '');
+    const hiddenQuizRadio = document.createElement('input');
+    hiddenQuizRadio.type = 'radio';
+    hiddenQuizAttr.appendChild(hiddenQuizRadio);
+    document.body.appendChild(hiddenQuizAttr);
+
+    const hiddenQuizDisplayWrap = document.createElement('div');
+    hiddenQuizDisplayWrap.style.display = 'none';
+    const hiddenQuizInner = document.createElement('div');
+    hiddenQuizInner.setAttribute('data-testid', 'part-Submission_1');
+    const hiddenQuizCb = document.createElement('input');
+    hiddenQuizCb.type = 'checkbox';
+    hiddenQuizInner.appendChild(hiddenQuizCb);
+    hiddenQuizDisplayWrap.appendChild(hiddenQuizInner);
+    document.body.appendChild(hiddenQuizDisplayWrap);
+
+    const visibleReadingWrap = document.createElement('div');
+    visibleReadingWrap.className = 'rc-ReadingItem';
+    const visibleReadingMarkBtn = document.createElement('button');
+    visibleReadingMarkBtn.setAttribute('data-testid', 'mark-complete');
+    visibleReadingMarkBtn.textContent = 'Mark as completed';
+    visibleReadingWrap.appendChild(visibleReadingMarkBtn);
+    document.body.appendChild(visibleReadingWrap);
+
+    assert.strictEqual(
+      automator.detectCurrentCourseItem().itemType,
+      'reading',
+      'Hidden quiz containers must NEVER override visible Reading Material'
+    );
+    const hiddenQuizReadingRes = await automator.completeCurrentItem({
+      automateReadings: true,
+      automateVideosAudio: true,
+      automateUngradedPlugins: true
+    });
+    assert.strictEqual(hiddenQuizReadingRes.ok, true);
+    assert.strictEqual(hiddenQuizReadingRes.itemType, 'reading');
+    assert.strictEqual(visibleReadingMarkBtn.clicked, 1);
+
+    // 2. Hidden quiz container alongside visible <video> MUST detect 'video'
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/item/video-dom-only';
+    const hiddenQuizCqs = document.createElement('div');
+    hiddenQuizCqs.className = 'cqs-hidden';
+    const hiddenQuizCqsPart = document.createElement('div');
+    hiddenQuizCqsPart.setAttribute('data-testid', 'part-Submission_2');
+    const hiddenQuizCqsRadio = document.createElement('input');
+    hiddenQuizCqsRadio.type = 'radio';
+    hiddenQuizCqsPart.appendChild(hiddenQuizCqsRadio);
+    hiddenQuizCqs.appendChild(hiddenQuizCqsPart);
+    document.body.appendChild(hiddenQuizCqs);
+
+    const visibleVideo = document.createElement('video');
+    document.body.appendChild(visibleVideo);
+
+    assert.strictEqual(
+      automator.detectCurrentCourseItem().itemType,
+      'video',
+      'Hidden quiz container must NEVER override visible <video>'
+    );
+
+    // 3. Explicit /supplement/ route also returns 'reading' even if hidden quiz exists
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r99/notes';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'reading');
+
+    // 4. Chrome file:// virtual hash routing for course detection + GET_SHAREABLE_LINK (Strategies B & C)
+    clearDom();
+    env.window.location.href =
+      'file:///C:/Users/Demo/mock_course_items.html#/learn/demo-course/supplement/r1/regularization';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'reading');
+
+    env.window.location.href =
+      'file:///C:/Users/Demo/mock_course_items.html#/learn/demo-course/peer/abc12/final-project/submit';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'peer_assignment');
+
+    const peerDomEl = document.createElement('div');
+    peerDomEl.setAttribute('data-submission-id', 'SUB_LIVE_9981');
+    document.body.appendChild(peerDomEl);
+    const filePeerStratB = automator.getShareableLink();
+    assert.strictEqual(filePeerStratB.ok, true);
+    assert.strictEqual(filePeerStratB.submissionId, 'SUB_LIVE_9981');
+    assert.strictEqual(
+      filePeerStratB.url,
+      'https://www.coursera.org/learn/demo-course/peer/abc12/final-project/review/SUB_LIVE_9981'
+    );
+
+    // Hidden Strategy B node must be ignored; Strategy C fallback resolves SUB_PERF_7788
+    peerDomEl.setAttribute('hidden', '');
+    env.setPerformanceEntries([
+      { name: 'https://www.coursera.org/api/onDemandPeerComments?peerSubmissionId=demo~SUB_PERF_7788' }
+    ]);
+    const filePeerStratC = automator.getShareableLink();
+    assert.strictEqual(filePeerStratC.ok, true);
+    assert.strictEqual(filePeerStratC.submissionId, 'SUB_PERF_7788');
+
+    // Evil non-Coursera origin still rejected by getShareableLink()
+    env.window.location.href = 'https://evil.com/learn/demo-course/peer/abc12/final-project/submit';
+    assert.strictEqual(automator.getShareableLink().ok, false);
+
+    // 5. hashchange listener attaches on startAutoAdvance and detaches cleanly on __cqsCleanup
+    clearDom();
+    env.window.location.href =
+      'file:///C:/Users/Demo/mock_course_items.html#/learn/demo-course/supplement/r5/hash-test';
+    const hashMarkBtn = document.createElement('button');
+    hashMarkBtn.setAttribute('data-testid', 'mark-complete');
+    hashMarkBtn.textContent = 'Mark as completed';
+    document.body.appendChild(hashMarkBtn);
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    assert.strictEqual(
+      (env.windowListeners.get('hashchange') || []).length,
+      1,
+      'SPA watcher must register hashchange listener'
+    );
+
     env.window.__cqsCleanup();
+    assert.strictEqual(
+      (env.windowListeners.get('hashchange') || []).length,
+      0,
+      'Cleanup must remove hashchange listener'
+    );
   })
 ];
 

@@ -21,6 +21,7 @@
   const NEXT_ITEM_TEXT_RE = /^(?:go to next item|next item|next)$/i;
 
   const PEER_URL_RE = /^https:\/\/(?:www\.)?coursera\.org\/learn\/([^/?#]+)\/peer\/([^/?#]+)\/([^/?#]+)/i;
+  const PEER_PATH_RE = /^\/learn\/([^/?#]+)\/peer\/([^/?#]+)\/([^/?#]+)/i;
   const REVIEW_SEGMENT_RE = /\/review\/([A-Za-z0-9_-]+)/i;
   const LAB_IFRAME_SELECTOR = 'iframe[src*="labs.coursera.org"], iframe[src*="jupyter"], iframe[src*="vocareum"]';
   const UNGRADED_CONTAINER_SELECTOR = '[data-testid="ungraded-widget"], .rc-UngradedWidget, [data-testid="dialogue-item"], .rc-DialogueItem, [data-testid="ungraded-lti"]';
@@ -31,6 +32,7 @@
   let lastProcessedUrl = '';
   let lastObservedHref = '';
   let navListener = null;
+  let hashListener = null;
   let urlObserver = null;
   const pendingTimers = new Set();
 
@@ -138,12 +140,83 @@
     }
   }
 
-  function isElementVisible(el) {
+  function getEffectiveLocation() {
+    if (typeof window === 'undefined' || !window.location) {
+      return {
+        href: '',
+        pathname: '',
+        protocol: '',
+        hostname: '',
+        hash: '',
+        isVirtualFileRoute: false
+      };
+    }
+
+    const loc = window.location;
+    const rawHref = typeof loc.href === 'string' ? loc.href : '';
+    const rawHash = typeof loc.hash === 'string' ? loc.hash : '';
+    const rawPathname = typeof loc.pathname === 'string' ? loc.pathname : '';
+    let protocol = typeof loc.protocol === 'string' ? loc.protocol.toLowerCase() : '';
+    let hostname = typeof loc.hostname === 'string' ? loc.hostname.toLowerCase() : '';
+
+    if (!protocol && rawHref) {
+      const protoMatch = rawHref.match(/^([a-z0-9+.-]+:)/i);
+      if (protoMatch) protocol = protoMatch[1].toLowerCase();
+    }
+    if (!hostname && rawHref) {
+      const hostMatch = rawHref.match(/^[a-z0-9+.-]+:\/\/([^/:?#]+)/i);
+      if (hostMatch) hostname = hostMatch[1].toLowerCase();
+    }
+
+    if (protocol === 'file:' && rawHash.startsWith('#/learn/')) {
+      const virtualPart = rawHash.slice(1);
+      const qIdx = virtualPart.indexOf('?');
+      const hIdx = virtualPart.indexOf('#');
+      let endIdx = virtualPart.length;
+      if (qIdx !== -1) endIdx = Math.min(endIdx, qIdx);
+      if (hIdx !== -1) endIdx = Math.min(endIdx, hIdx);
+      return {
+        href: rawHref,
+        pathname: virtualPart.slice(0, endIdx),
+        protocol,
+        hostname,
+        hash: rawHash,
+        isVirtualFileRoute: true
+      };
+    }
+
+    return {
+      href: rawHref,
+      pathname: rawPathname,
+      protocol,
+      hostname,
+      hash: rawHash,
+      isVirtualFileRoute: false
+    };
+  }
+
+  function isVisibleNode(el) {
     if (!el) return false;
-    if (el.hasAttribute && el.hasAttribute('hidden')) return false;
+    if (el.hidden === true || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
     if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
-    if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"]')) return false;
-    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+    if (
+      el.classList &&
+      typeof el.classList.contains === 'function' &&
+      (el.classList.contains('hidden') || el.classList.contains('cqs-hidden'))
+    ) {
+      return false;
+    }
+    if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"], .hidden, .cqs-hidden')) {
+      return false;
+    }
+
+    let cur = el;
+    while (cur) {
+      if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) {
+        return false;
+      }
+      cur = cur.parentElement || (cur.parentNode && cur.parentNode.nodeType === 1 ? cur.parentNode : null);
+    }
 
     const win = (el.ownerDocument && el.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
     if (win && typeof win.getComputedStyle === 'function') {
@@ -153,17 +226,26 @@
       } catch {
         // Ignore computed style failures in synthetic DOMs
       }
+      if (typeof el.getBoundingClientRect === 'function') {
+        try {
+          const rect = el.getBoundingClientRect();
+          if (
+            rect &&
+            typeof rect.width === 'number' &&
+            typeof rect.height === 'number' &&
+            rect.width === 0 &&
+            rect.height === 0
+          ) {
+            return false;
+          }
+        } catch {
+          // Ignore layout failures in synthetic DOMs
+        }
+      }
     }
+
     if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
       return false;
-    }
-    if (typeof el.getBoundingClientRect === 'function') {
-      try {
-        const rect = el.getBoundingClientRect();
-        if (rect && rect.width === 0 && rect.height === 0) return false;
-      } catch {
-        // Ignore layout failures in synthetic DOMs
-      }
     }
     return true;
   }
@@ -172,7 +254,7 @@
     if (!el) return false;
     if (el.disabled === true || (el.hasAttribute && el.hasAttribute('disabled'))) return false;
     if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
-    return isElementVisible(el);
+    return isVisibleNode(el);
   }
 
   function isBlockedControl(el) {
@@ -186,7 +268,7 @@
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
       return [];
     }
-    return Array.from(document.querySelectorAll(selector)).filter(isElementVisible);
+    return Array.from(document.querySelectorAll(selector)).filter(isVisibleNode);
   }
 
   function findCompletionButton() {
@@ -228,15 +310,15 @@
       '[data-testid="mark-complete-completed"]'
     ];
     for (const sel of badgeSelectors) {
-      const el = document.querySelector(sel);
-      if (el && isElementVisible(el)) {
+      const candidates = Array.from(document.querySelectorAll(sel));
+      if (candidates.some(isVisibleNode)) {
         return true;
       }
     }
 
     const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
     for (const btn of buttons) {
-      if (!isElementVisible(btn)) continue;
+      if (!isVisibleNode(btn)) continue;
       const text = normalizeText(btn.textContent);
       const aria = normalizeText(btn.getAttribute ? btn.getAttribute('aria-label') : '');
       const isDisabled = btn.disabled === true ||
@@ -259,7 +341,7 @@
     }
     let containers = [];
     try {
-      containers = extractors.findQuestionContainers() || [];
+      containers = (extractors.findQuestionContainers() || []).filter(isVisibleNode);
     } catch {
       return false;
     }
@@ -277,7 +359,10 @@
         (container.matches && container.matches('[data-testid="discussion-prompt"], .rc-DiscussionPrompt')) ||
         (container.getAttribute && container.getAttribute('data-testid') === 'discussion-prompt');
       if (!isDiscussionContainer) return true;
-      return Boolean(container.querySelector && container.querySelector('input[type="radio"], input[type="checkbox"], select'));
+      const inputs = container.querySelectorAll
+        ? Array.from(container.querySelectorAll('input[type="radio"], input[type="checkbox"], select'))
+        : [];
+      return inputs.some(isVisibleNode);
     });
   }
 
@@ -286,8 +371,9 @@
    * Returns { itemType, isCompleted, details }.
    */
   function detectCurrentCourseItem() {
-    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
-    const pathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
+    const loc = getEffectiveLocation();
+    const href = loc.href;
+    const pathname = loc.pathname;
 
     const visibleVideos = findVisibleElements('video');
     const visibleAudios = findVisibleElements('audio');
@@ -304,19 +390,41 @@
       completedByBadge
     };
 
-    if (/\/(?:exam|quiz|assignment-submission|gradedLti)\//i.test(pathname) || hasQuizContainers(pathname)) {
-      return { itemType: 'quiz_or_assignment', isCompleted: completedByBadge, details };
-    }
-
+    // 1. Explicit URL route priority
     if (/\/peer\//i.test(pathname)) {
       return { itemType: 'peer_assignment', isCompleted: completedByBadge, details };
     }
 
-    if (/\/(?:ungradedLab|programming|notebook)\//i.test(pathname) || visibleLabIframes.length > 0) {
+    if (/\/(?:exam|quiz|assignment-submission|gradedLti)\//i.test(pathname)) {
+      return { itemType: 'quiz_or_assignment', isCompleted: completedByBadge, details };
+    }
+
+    if (/\/(?:ungradedLab|programming|notebook)\//i.test(pathname)) {
       return { itemType: 'code_lab', isCompleted: completedByBadge, details };
     }
 
-    if (/\/lecture\//i.test(pathname) || visibleVideos.length > 0) {
+    if (/\/lecture\//i.test(pathname)) {
+      return { itemType: 'video', isCompleted: completedByBadge, details };
+    }
+
+    if (/\/supplement\//i.test(pathname)) {
+      return { itemType: 'reading', isCompleted: completedByBadge, details };
+    }
+
+    if (/\/(?:ungradedWidget|ungradedLti|dialogue|discussionPrompt)\//i.test(pathname)) {
+      return { itemType: 'ungraded_plugin', isCompleted: completedByBadge, details };
+    }
+
+    // 2. DOM fallback detection (strictly visible elements only)
+    if (hasQuizContainers(pathname)) {
+      return { itemType: 'quiz_or_assignment', isCompleted: completedByBadge, details };
+    }
+
+    if (visibleLabIframes.length > 0) {
+      return { itemType: 'code_lab', isCompleted: completedByBadge, details };
+    }
+
+    if (visibleVideos.length > 0) {
       return { itemType: 'video', isCompleted: completedByBadge, details };
     }
 
@@ -324,18 +432,11 @@
       return { itemType: 'audio', isCompleted: completedByBadge, details };
     }
 
-    if (
-      /\/(?:ungradedWidget|ungradedLti|dialogue|discussionPrompt)\//i.test(pathname) ||
-      findVisibleElements(UNGRADED_CONTAINER_SELECTOR).length > 0
-    ) {
+    if (findVisibleElements(UNGRADED_CONTAINER_SELECTOR).length > 0) {
       return { itemType: 'ungraded_plugin', isCompleted: completedByBadge, details };
     }
 
-    if (
-      /\/supplement\//i.test(pathname) ||
-      findVisibleElements(READING_CONTAINER_SELECTOR).length > 0 ||
-      Boolean(completionBtn)
-    ) {
+    if (findVisibleElements(READING_CONTAINER_SELECTOR).length > 0 || Boolean(completionBtn)) {
       return { itemType: 'reading', isCompleted: completedByBadge, details };
     }
 
@@ -355,9 +456,18 @@
    * Generate direct peer-review URL from a Peer-Graded Assignment page.
    */
   function getShareableLink() {
-    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
-    const pathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
-    const urlMatch = href.match(PEER_URL_RE);
+    const loc = getEffectiveLocation();
+    const href = loc.href;
+    const pathname = loc.pathname;
+    const isLocalSandboxOrigin =
+      loc.isVirtualFileRoute ||
+      ((loc.protocol === 'http:' || loc.protocol === 'https:') &&
+        (loc.hostname === 'localhost' || loc.hostname === '127.0.0.1'));
+
+    let urlMatch = href.match(PEER_URL_RE);
+    if (!urlMatch && isLocalSandboxOrigin) {
+      urlMatch = pathname.match(PEER_PATH_RE);
+    }
 
     if (!urlMatch) {
       return {
@@ -377,9 +487,9 @@
       submissionId = pathMatch[1];
     }
 
-    // Strategy B: DOM scan for review links or submission ID attributes
+    // Strategy B: DOM scan for visible review links or submission ID attributes
     if (!submissionId && typeof document !== 'undefined') {
-      const links = Array.from(document.querySelectorAll('a[href*="/peer/"][href*="/review/"]'));
+      const links = Array.from(document.querySelectorAll('a[href*="/peer/"][href*="/review/"]')).filter(isVisibleNode);
       for (const link of links) {
         const linkHref = link.getAttribute ? link.getAttribute('href') || '' : '';
         const linkMatch = linkHref.match(REVIEW_SEGMENT_RE);
@@ -392,7 +502,7 @@
       if (!submissionId) {
         const attrEls = Array.from(
           document.querySelectorAll('[data-submission-id], [data-peer-submission-id]')
-        );
+        ).filter(isVisibleNode);
         for (const el of attrEls) {
           const raw = (el.getAttribute && (el.getAttribute('data-submission-id') || el.getAttribute('data-peer-submission-id'))) || '';
           const parsed = extractSubmissionToken(raw);
@@ -597,9 +707,7 @@
 
   function scrollPageToBottom() {
     if (typeof document !== 'undefined') {
-      const scrollTargets = Array.from(
-        document.querySelectorAll('.rc-ReadingItem, [data-testid="reading-item"], main, [role="main"]')
-      );
+      const scrollTargets = findVisibleElements('.rc-ReadingItem, [data-testid="reading-item"], main, [role="main"]');
       for (const el of scrollTargets) {
         try {
           if (el.scrollHeight > el.clientHeight) {
@@ -702,8 +810,8 @@
       }
 
       const primaryMedia = itemType === 'video'
-        ? (findVisibleElements('video')[0] || findVisibleElements('audio')[0] || (typeof document !== 'undefined' ? document.querySelector('video, audio') : null))
-        : (findVisibleElements('audio')[0] || (typeof document !== 'undefined' ? document.querySelector('audio') : null));
+        ? (findVisibleElements('video')[0] || findVisibleElements('audio')[0] || null)
+        : (findVisibleElements('audio')[0] || null);
 
       if (!primaryMedia) {
         const msg = 'No playable video or audio element found on this page.';
@@ -851,7 +959,7 @@
     if (findVisibleElements('video, audio').length > 0) return true;
     if (findCompletionButton()) return true;
     if (findVisibleElements(LAB_IFRAME_SELECTOR).length > 0) return true;
-    const pathname = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
+    const pathname = getEffectiveLocation().pathname;
     if (hasQuizContainers(pathname)) return true;
     if (/\/(?:peer|exam|quiz|assignment-submission|gradedLti)\//i.test(pathname)) return true;
     return false;
@@ -889,6 +997,19 @@
     }
     navListener = null;
 
+    if (
+      hashListener &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      try {
+        window.removeEventListener('hashchange', hashListener);
+      } catch {
+        // Ignore removal errors
+      }
+    }
+    hashListener = null;
+
     if (urlObserver && typeof urlObserver.disconnect === 'function') {
       urlObserver.disconnect();
     }
@@ -896,15 +1017,15 @@
   }
 
   function handleRouteChange() {
-    if (!autoAdvanceRunning || typeof window === 'undefined' || !window.location) return;
-    const nextHref = window.location.href;
+    if (!autoAdvanceRunning) return;
+    const nextHref = getEffectiveLocation().href;
     if (!nextHref || nextHref === lastObservedHref || nextHref === lastProcessedUrl) return;
     lastObservedHref = nextHref;
 
     void (async () => {
       await waitForViewReady(1500);
       if (!autoAdvanceRunning) return;
-      if (window.location.href === nextHref) {
+      if (getEffectiveLocation().href === nextHref) {
         await runAutoAdvanceStep();
       }
     })();
@@ -912,7 +1033,12 @@
 
   function attachSpaWatcher() {
     detachSpaWatcher();
-    lastObservedHref = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    lastObservedHref = getEffectiveLocation().href;
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      hashListener = () => handleRouteChange();
+      window.addEventListener('hashchange', hashListener);
+    }
 
     if (
       typeof window !== 'undefined' &&
@@ -928,7 +1054,8 @@
       const target = document.documentElement || document.body;
       if (!target) return;
       urlObserver = new MutationObserver(() => {
-        if (typeof window !== 'undefined' && window.location && window.location.href !== lastObservedHref) {
+        const currentHref = getEffectiveLocation().href;
+        if (currentHref && currentHref !== lastObservedHref) {
           handleRouteChange();
         }
       });
@@ -938,7 +1065,7 @@
 
   async function runAutoAdvanceStep() {
     if (!autoAdvanceRunning || isStepRunning) return null;
-    const currentUrl = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const currentUrl = getEffectiveLocation().href;
     if (lastProcessedUrl && currentUrl && lastProcessedUrl === currentUrl) {
       return null;
     }
