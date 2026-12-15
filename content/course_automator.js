@@ -1848,8 +1848,75 @@
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
     if (itemType === 'code_lab') {
-      const msg = 'Paused: Code Lab / Notebook detected. Complete manually.';
-      return { ok: false, itemType, status: 'paused', message: msg, error: msg };
+      if (isItemCompleted()) {
+        return { ok: true, itemType, status: 'already_completed', message: 'Code lab is already completed.' };
+      }
+      const embeddedInfo = findEmbeddedCodeEditorInMain();
+      if (!embeddedInfo.editorEl) {
+        const msg = 'Paused: Code Lab / Notebook detected. Complete manually.';
+        return { ok: false, itemType, status: 'paused', message: msg, error: msg };
+      }
+      if (settings.autopilotMode === 'full_autopilot') {
+        const loopRes = await runEmbeddedCodeLoop({
+          settings,
+          autoSubmit: Boolean(settings.autoSubmitQuizzes),
+          maxRetries: 3
+        });
+        await reportFsmStep({
+          event: loopRes && loopRes.ok && loopRes.status === 'submitted' ? 'CODE_COMPLETED' : 'ERROR',
+          itemType,
+          url: getEffectiveLocation().href,
+          status: loopRes && loopRes.status,
+          passed: Boolean(loopRes && loopRes.passed),
+          error: loopRes && !loopRes.ok ? (loopRes.error || loopRes.message) : undefined
+        });
+        if (!loopRes || !loopRes.ok) {
+          const errMsg = (loopRes && (loopRes.error || loopRes.message)) || 'Embedded code loop failed.';
+          return {
+            ...(loopRes || {}),
+            ok: false,
+            itemType,
+            status: 'paused',
+            pauseImmediately: true,
+            message: errMsg,
+            error: errMsg
+          };
+        }
+        if (loopRes.status === 'submitted') {
+          return {
+            ...loopRes,
+            ok: true,
+            itemType,
+            status: 'completed',
+            message: loopRes.message || 'Embedded code assignment submitted.'
+          };
+        }
+        const pauseMsg = loopRes.passed
+          ? 'Code passed tests; manual submit required before advancing.'
+          : 'Code drafted after self-debug attempts; review and submit manually.';
+        return {
+          ...loopRes,
+          ok: false,
+          itemType,
+          status: 'paused',
+          pauseImmediately: true,
+          message: pauseMsg,
+          error: pauseMsg
+        };
+      }
+      if (options && options.fromAutoAdvance) {
+        const msg = 'Paused: Code Lab requires Co-Pilot review.';
+        return { ok: false, itemType, status: 'paused', message: msg, error: msg };
+      }
+      const loopRes = await runEmbeddedCodeLoop({
+        settings,
+        autoSubmit: false,
+        maxRetries: 3
+      });
+      return {
+        ...loopRes,
+        itemType
+      };
     }
     if (itemType === 'unsupported') {
       const msg = 'Paused: No completable video, audio, reading, or plugin item detected on this page.';
@@ -2447,6 +2514,439 @@
     return { ok: true, resumed: true };
   }
 
+  function findEmbeddedCodeEditorInMain() {
+    if (typeof document === 'undefined') {
+      return { editorEl: null, editorType: '', isExternalLab: false };
+    }
+    const root = getMainContentRoot() || document;
+    if (!root || typeof root.querySelectorAll !== 'function') {
+      return { editorEl: null, editorType: '', isExternalLab: false };
+    }
+
+    const monaco = Array.from(root.querySelectorAll('.monaco-editor')).find(
+      (el) => !isInsideSidebarOrNav(el) && isVisibleNode(el)
+    ) || null;
+    if (monaco) {
+      return { editorEl: monaco, editorType: 'monaco', isExternalLab: false };
+    }
+
+    const codeMirror = Array.from(root.querySelectorAll('.CodeMirror, .cm-editor')).find(
+      (el) => !isInsideSidebarOrNav(el) && isVisibleNode(el)
+    ) || null;
+    if (codeMirror) {
+      return { editorEl: codeMirror, editorType: 'codemirror', isExternalLab: false };
+    }
+
+    const isProgrammingRoute = /\/programming\//i.test(getEffectiveLocation().pathname);
+    const codeTextareas = Array.from(root.querySelectorAll('textarea')).filter((el) => {
+      if (isInsideSidebarOrNav(el) || !isControlEnabled(el)) return false;
+      if (typeof el.closest === 'function' && el.closest('.monaco-editor, .CodeMirror, .cm-editor, .mq-editable-field')) {
+        return false;
+      }
+      if (isProgrammingRoute) return true;
+      return Boolean(
+        typeof el.closest === 'function' &&
+        el.closest('.rc-CodeBlock, [data-testid="code-block-container"], [data-testid*="code" i], [class*="code" i]')
+      );
+    });
+    if (codeTextareas.length > 0) {
+      return { editorEl: codeTextareas[0], editorType: 'textarea', isExternalLab: false };
+    }
+
+    const labIframes = Array.from(root.querySelectorAll(LAB_IFRAME_SELECTOR)).filter(
+      (el) => !isInsideSidebarOrNav(el) && isVisibleNode(el)
+    );
+    return { editorEl: null, editorType: '', isExternalLab: labIframes.length > 0 };
+  }
+
+  function scrapeEmbeddedCodeContext(root, editorEl) {
+    let instructions = '';
+    if (root && typeof root.querySelectorAll === 'function') {
+      const promptNodes = Array.from(
+        root.querySelectorAll('[data-testid="cml-viewer"], .rc-CML, [data-testid*="prompt" i], [data-testid*="instruction" i], [class*="instructions" i]')
+      ).filter((el) => !isInsideSidebarOrNav(el) && isVisibleNode(el) && el !== editorEl && !el.contains(editorEl) && (!editorEl || !editorEl.contains(el)));
+      if (promptNodes.length > 0) {
+        instructions = normalizeText(promptNodes.map((n) => n.textContent).join('\n'));
+      } else if (typeof root.cloneNode === 'function') {
+        const clone = root.cloneNode(true);
+        clone.querySelectorAll('nav, aside, button, textarea, .monaco-editor, .CodeMirror, .cm-editor, [role="log"]').forEach((n) => n.remove());
+        instructions = normalizeText(clone.textContent);
+      }
+    }
+    if (instructions.length > 6000) {
+      instructions = instructions.slice(0, 6000);
+    }
+
+    let starterCode = '';
+    if (editorEl) {
+      if (editorEl.tagName === 'TEXTAREA') {
+        starterCode = String(editorEl.value || '').trim();
+      } else if (typeof editorEl.querySelector === 'function') {
+        const codeNode = editorEl.querySelector('.view-lines, .CodeMirror-code, .cm-content');
+        starterCode = codeNode ? String(codeNode.textContent || '').trim() : '';
+      }
+    }
+
+    let languageHint = '';
+    if (root && typeof root.querySelectorAll === 'function') {
+      const langNode = Array.from(root.querySelectorAll('[data-language], [class*="language-"]')).find(
+        (el) => !isInsideSidebarOrNav(el)
+      );
+      if (langNode) {
+        languageHint = (langNode.getAttribute && langNode.getAttribute('data-language')) || '';
+        if (!languageHint) {
+          const match = String(langNode.className || '').match(/language-([a-z0-9_+-]+)/i);
+          if (match) languageHint = match[1];
+        }
+      }
+    }
+
+    return {
+      instructions: instructions || 'Complete the programming assignment.',
+      starterCode,
+      languageHint: normalizeText(languageHint)
+    };
+  }
+
+  function findEmbeddedRunButton(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    const prioritySelectors = [
+      'button[data-testid="run-code-button"]',
+      'button[data-testid="run-tests-button"]',
+      'button[data-testid="run-button"]'
+    ];
+    for (const sel of prioritySelectors) {
+      const candidates = Array.from(root.querySelectorAll(sel));
+      for (const btn of candidates) {
+        if (!isInsideSidebarOrNav(btn) && isControlEnabled(btn) && !isBlockedControl(btn)) {
+          return btn;
+        }
+      }
+    }
+    const runRegex = /^(?:run(?:\s+(?:code|tests?))?|execute|test\s+code|check\s+code)$/i;
+    const buttons = Array.from(root.querySelectorAll('button, [role="button"]'));
+    for (const btn of buttons) {
+      if (isInsideSidebarOrNav(btn) || !isControlEnabled(btn) || isBlockedControl(btn)) continue;
+      const text = normalizeText(btn.textContent);
+      const aria = normalizeText(btn.getAttribute ? btn.getAttribute('aria-label') : '');
+      if (runRegex.test(text) || runRegex.test(aria)) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function scrapeEmbeddedCodeOutput(root, editorEl) {
+    if (!root || typeof root.querySelectorAll !== 'function') return '';
+    const outputSelector = [
+      '[data-testid*="output" i]',
+      '[data-testid*="console" i]',
+      '[data-testid*="terminal" i]',
+      '[data-testid*="test-result" i]',
+      '[data-testid*="stderr" i]',
+      '[data-testid*="stdout" i]',
+      '[class*="output" i]',
+      '[class*="console" i]',
+      '[class*="testResult" i]',
+      '.rc-CodeOutput',
+      '[role="log"]',
+      'pre.output'
+    ].join(', ');
+    const nodes = Array.from(root.querySelectorAll(outputSelector)).filter((el) => {
+      if (isInsideSidebarOrNav(el) || !isVisibleNode(el)) return false;
+      if (editorEl && (el === editorEl || editorEl.contains(el))) return false;
+      if (typeof el.closest === 'function' && el.closest('.monaco-editor, .CodeMirror, .cm-editor')) return false;
+      return true;
+    });
+    const leafNodes = nodes.filter(
+      (el) => !nodes.some((other) => other !== el && typeof el.contains === 'function' && el.contains(other))
+    );
+    const joined = normalizeText(leafNodes.map((n) => n.textContent || '').filter(Boolean).join('\n'));
+    return joined.slice(0, 4000);
+  }
+
+  function evaluateCodeRunOutput(outputText) {
+    const raw = normalizeText(outputText);
+    if (!raw) {
+      return { passed: false, reason: 'No execution output observed.' };
+    }
+    const sanitized = raw.replace(/\b0\s+(?:errors?|failures?|failed)\b/gi, '');
+    const failureRe = /\b(?:traceback|syntaxerror|typeerror|nameerror|referenceerror|valueerror|keyerror|indexerror|attributeerror|indentationerror|assertionerror|runtimeerror|compile\s*error|error:|exception:|failed|failure|nonzero exit|did not pass)\b/i;
+    if (failureRe.test(sanitized)) {
+      return { passed: false, reason: 'Execution output contains error or test failure indicators.' };
+    }
+    const passRe = /\b(?:all\s+tests?\s+passed|tests?\s+passed|passed\s+all|100%\s*passed|success(?:ful(?:ly)?)?|accepted|all\s+checks\s+passed)\b/i;
+    if (passRe.test(raw)) {
+      return { passed: true, reason: 'Tests passed.' };
+    }
+    if (!/^(?:running|executing|compiling)\.{0,3}$/i.test(raw)) {
+      return { passed: true, reason: 'Execution completed without failure indicators.' };
+    }
+    return { passed: false, reason: 'Execution still running or status unclear.' };
+  }
+
+  function extractCodeFromAgentResponse(res) {
+    if (res && res.parsed && typeof res.parsed.code === 'string' && res.parsed.code.trim()) {
+      return res.parsed.code;
+    }
+    const text = res && typeof res.text === 'string' ? res.text.trim() : '';
+    if (!text) return '';
+    const fenced = text.match(/```(?:[a-z0-9_+-]+)?\s*\n([\s\S]*?)```/i);
+    if (fenced && fenced[1] && fenced[1].trim()) {
+      return fenced[1].trimEnd();
+    }
+    if (text.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed.code === 'string' && parsed.code.trim()) {
+          return parsed.code;
+        }
+      } catch {
+        // Ignore partial JSON parse error
+      }
+    }
+    return text;
+  }
+
+  async function injectCodeIntoEmbeddedEditor(editorEl, code, context) {
+    const syntheticQuestion = {
+      type: 'code_block',
+      prompt: context.instructions,
+      languageHint: context.languageHint,
+      starterCode: context.starterCode,
+      elements: [editorEl]
+    };
+
+    const injectors = window.CQS && window.CQS.injectors;
+    if (injectors && typeof injectors.insertDraftContent === 'function') {
+      const res = await injectors.insertDraftContent(syntheticQuestion, code);
+      if (res && res.ok) return true;
+    }
+
+    if (editorEl && editorEl.tagName === 'TEXTAREA') {
+      if (injectors && typeof injectors.setNativeValue === 'function') {
+        return Boolean(injectors.setNativeValue(editorEl, code));
+      }
+      editorEl.value = code;
+      editorEl.dispatchEvent(createSafeEvent(editorEl, 'input'));
+      editorEl.dispatchEvent(createSafeEvent(editorEl, 'change'));
+      return true;
+    }
+
+    return false;
+  }
+
+  async function runEmbeddedCodeLoop(options = {}) {
+    const startEpoch = sessionEpoch;
+    const settings = await readSettings(options);
+    const root = getMainContentRoot() || (typeof document !== 'undefined' ? document : null);
+    const found = findEmbeddedCodeEditorInMain();
+
+    if (!found.editorEl) {
+      const err = found.isExternalLab
+        ? 'External lab iframe requires Jupyter/CDP mode.'
+        : 'No in-page embedded code editor found.';
+      return {
+        ok: false,
+        itemType: 'code_lab',
+        status: 'paused',
+        passed: false,
+        attemptsUsed: 0,
+        isExternalLab: found.isExternalLab,
+        error: err
+      };
+    }
+
+    const context = scrapeEmbeddedCodeContext(root, found.editorEl);
+    const maxRetries = clampIntRange(options.maxRetries, 1, 3, 3);
+    const systemPrompt = 'You are an expert programming tutor. Output strictly valid JSON: {"code":"<complete runnable code>","language":"<language>","explanation":"<brief explanation>"}.';
+    const initialUserPrompt = [
+      'Solve the following Coursera embedded coding exercise.',
+      context.languageHint ? `Language: ${context.languageHint}` : '',
+      `Instructions:\n${context.instructions}`,
+      context.starterCode ? `Starter Code:\n${context.starterCode}` : ''
+    ].filter(Boolean).join('\n\n');
+
+    const initRes = await sendRuntimeMessageSafe({
+      type: 'GENERATE_AGENT_COMPLETION',
+      expectJson: true,
+      systemPrompt,
+      userPrompt: initialUserPrompt
+    });
+
+    if (!initRes || !initRes.ok) {
+      return {
+        ok: false,
+        itemType: 'code_lab',
+        status: 'paused',
+        passed: false,
+        attemptsUsed: 0,
+        error: (initRes && initRes.error) || 'Failed to generate initial solution code.'
+      };
+    }
+
+    let currentCode = extractCodeFromAgentResponse(initRes);
+    if (!currentCode || !currentCode.trim()) {
+      return {
+        ok: false,
+        itemType: 'code_lab',
+        status: 'paused',
+        passed: false,
+        attemptsUsed: 0,
+        error: 'Agent returned empty code solution.'
+      };
+    }
+
+    let passed = false;
+    let attemptsUsed = 0;
+    const runWaitTimeoutMs = Number.isFinite(options.runWaitMs) ? Math.max(100, options.runWaitMs) : 3000;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      if (sessionEpoch !== startEpoch) {
+        return {
+          ok: false,
+          itemType: 'code_lab',
+          status: 'paused',
+          passed: false,
+          attemptsUsed,
+          error: 'Embedded code loop cancelled.'
+        };
+      }
+
+      const injected = await injectCodeIntoEmbeddedEditor(found.editorEl, currentCode, context);
+      if (!injected) {
+        return {
+          ok: false,
+          itemType: 'code_lab',
+          status: 'paused',
+          passed: false,
+          attemptsUsed,
+          error: 'Failed to inject code into embedded editor.'
+        };
+      }
+
+      const runBtn = findEmbeddedRunButton(root);
+      if (!runBtn) {
+        attemptsUsed = attempt;
+        return {
+          ok: true,
+          itemType: 'code_lab',
+          status: 'drafted',
+          passed: false,
+          attemptsUsed,
+          message: 'Code injected (no Run button found for self-debug).'
+        };
+      }
+
+      const prevOutput = scrapeEmbeddedCodeOutput(root, found.editorEl);
+      if (typeof runBtn.click === 'function') {
+        runBtn.click();
+      }
+
+      const waitDeadline = Date.now() + runWaitTimeoutMs;
+      await waitCancellable(Math.min(350, runWaitTimeoutMs));
+      let outputText = scrapeEmbeddedCodeOutput(root, found.editorEl);
+      while (Date.now() < waitDeadline) {
+        if (sessionEpoch !== startEpoch) break;
+        const stillRunning = /^(?:running|executing|compiling)\.{0,3}$/i.test(outputText);
+        if (outputText && outputText !== prevOutput && !stillRunning) {
+          break;
+        }
+        await waitCancellable(250);
+        outputText = scrapeEmbeddedCodeOutput(root, found.editorEl);
+      }
+
+      attemptsUsed = attempt;
+      const evalRes = evaluateCodeRunOutput(outputText);
+      if (evalRes.passed) {
+        passed = true;
+        break;
+      }
+
+      if (attempt < maxRetries) {
+        const debugPrompt = [
+          'The previous code submission failed tests or raised an error. Fix the code and output strictly valid JSON: {"code":"...","language":"...","explanation":"..."}.',
+          context.languageHint ? `Language: ${context.languageHint}` : '',
+          `Instructions:\n${context.instructions}`,
+          `Previous Code:\n${currentCode}`,
+          `Execution Output / Errors:\n${outputText || 'No output returned.'}`
+        ].filter(Boolean).join('\n\n');
+
+        const patchRes = await sendRuntimeMessageSafe({
+          type: 'GENERATE_AGENT_COMPLETION',
+          expectJson: true,
+          systemPrompt,
+          userPrompt: debugPrompt
+        });
+
+        if (!patchRes || !patchRes.ok) {
+          break;
+        }
+        const patchedCode = extractCodeFromAgentResponse(patchRes);
+        if (!patchedCode || !patchedCode.trim()) {
+          break;
+        }
+        currentCode = patchedCode;
+      }
+    }
+
+    const canAutoSubmit =
+      options.autoSubmit === true &&
+      settings.autopilotMode === 'full_autopilot' &&
+      settings.autoSubmitQuizzes === true &&
+      passed === true;
+
+    if (canAutoSubmit) {
+      const honorBox = findHonorCodeCheckbox();
+      if (honorBox) {
+        const isChecked = Boolean(honorBox.checked) || (honorBox.getAttribute && honorBox.getAttribute('aria-checked') === 'true');
+        if (!isChecked && typeof honorBox.click === 'function') {
+          honorBox.click();
+          await waitCancellable(200);
+        }
+      }
+
+      const submitBtn = findQuizActionButton(QUIZ_SUBMIT_TEXT_RE, [
+        'button[data-testid="submit-button"]',
+        'button[data-testid="submit-code-button"]',
+        'button[data-testid="quiz-submit-button"]'
+      ]);
+      if (submitBtn) {
+        if (typeof submitBtn.click === 'function') {
+          submitBtn.click();
+        }
+        await waitCancellable(600);
+        if (typeof document !== 'undefined') {
+          const confirmBtn = Array.from(document.querySelectorAll('[role="dialog"] button, [data-testid*="confirm"] button'))
+            .find((b) => isControlEnabled(b) && /^(?:submit|confirm(?:\s+submit)?)$/i.test(normalizeText(b.textContent)));
+          if (confirmBtn && typeof confirmBtn.click === 'function') {
+            confirmBtn.click();
+            await waitCancellable(600);
+          }
+        }
+        return {
+          ok: true,
+          itemType: 'code_lab',
+          status: 'submitted',
+          passed: true,
+          attemptsUsed,
+          message: 'Code passed tests and was submitted.'
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      itemType: 'code_lab',
+      status: 'drafted',
+      passed,
+      attemptsUsed,
+      message: passed
+        ? 'Code passed tests and is ready for review.'
+        : 'Code drafted; review execution output before submitting.'
+    };
+  }
+
   function cleanup() {
     sessionEpoch += 1;
     abortSubAgents();
@@ -2481,6 +2981,7 @@
     completeMediaElement,
     completeReadingOrSupplement,
     completeCurrentItem,
+    runEmbeddedCodeLoop,
     startAutoAdvance,
     stopAutoAdvance,
     getAutoAdvanceStatus,

@@ -68,6 +68,7 @@
     '[data-slate-editor="true"]',
     '.monaco-editor',
     '.CodeMirror',
+    '.cm-editor',
     '.mq-editable-field',
     '[data-testid*="order"]',
     '[aria-roledescription="sortable"]',
@@ -183,6 +184,7 @@
       'textarea',
       '.monaco-editor',
       '.CodeMirror',
+      '.cm-editor',
       '[contenteditable]:not([contenteditable="false"])',
       '.ProseMirror',
       '.ql-editor',
@@ -433,7 +435,7 @@
     const monaco = Array.from(container.querySelectorAll('.monaco-editor')).find(
       (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
     ) || null;
-    const codeMirror = Array.from(container.querySelectorAll('.CodeMirror')).find(
+    const codeMirror = Array.from(container.querySelectorAll('.CodeMirror, .cm-editor')).find(
       (el) => isVisibleInteractiveControl(el) && !isInsideToolbar(el)
     ) || null;
     const labIframe = Array.from(
@@ -451,7 +453,7 @@
     if (!monaco && !codeMirror && !labIframe && !codeTextarea) return null;
 
     const isLab = Boolean(labIframe);
-    const codeEl = Array.from(container.querySelectorAll('pre code, pre, .CodeMirror-code, .view-lines')).find(
+    const codeEl = Array.from(container.querySelectorAll('pre code, pre, .CodeMirror-code, .cm-content, .view-lines')).find(
       (el) => !isInsideToolbar(el)
     );
     const starterCode = codeEl
@@ -690,6 +692,107 @@
     return null;
   }
 
+  function parsePositivePx(val) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+    if (typeof val !== 'string') return 0;
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.endsWith('%')) return 0;
+    const parsed = parseFloat(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+
+  function getVisualMediaDimensions(el) {
+    let width = 0;
+    let height = 0;
+
+    if (el && typeof el.getAttribute === 'function') {
+      width = parsePositivePx(el.getAttribute('width'));
+      height = parsePositivePx(el.getAttribute('height'));
+    }
+    if ((!width || !height) && el) {
+      if (typeof el.naturalWidth === 'number' && el.naturalWidth > 0) width = width || el.naturalWidth;
+      if (typeof el.naturalHeight === 'number' && el.naturalHeight > 0) height = height || el.naturalHeight;
+      if (typeof el.width === 'number' && el.width > 0) width = width || el.width;
+      if (typeof el.height === 'number' && el.height > 0) height = height || el.height;
+    }
+    if ((!width || !height) && el && typeof el.getBoundingClientRect === 'function') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          width = width || rect.width;
+          height = height || rect.height;
+        }
+      } catch {
+        // Ignore layout errors in synthetic DOMs
+      }
+    }
+    if ((!width || !height) && el && el.tagName && el.tagName.toLowerCase() === 'svg' && typeof el.getAttribute === 'function') {
+      const vb = el.getAttribute('viewBox') || '';
+      const parts = vb.trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3]) && parts[2] > 0 && parts[3] > 0) {
+        width = width || parts[2];
+        height = height || parts[3];
+      }
+    }
+    return { width, height };
+  }
+
+  function isTinyIconDimensions(dims) {
+    return Boolean(dims && dims.width > 0 && dims.height > 0 && dims.width <= 24 && dims.height <= 24);
+  }
+
+  function isHiddenOrIgnoredVisualNode(el) {
+    if (!el) return true;
+    if (el.hidden === true || (el.hasAttribute && el.hasAttribute('hidden'))) return true;
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return true;
+    if (isInsideToolbar(el)) return true;
+    if (typeof el.closest === 'function') {
+      if (el.closest('[hidden], [aria-hidden="true"], button, [role="button"], .mq-editable-field, .monaco-editor, .CodeMirror, .cm-editor')) {
+        return true;
+      }
+      if (el.closest(RICH_EDITOR_SELECTOR)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasVisualDiagramMedia(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') return false;
+
+    const images = Array.from(container.querySelectorAll('img'));
+    for (const img of images) {
+      if (isHiddenOrIgnoredVisualNode(img)) continue;
+      const dims = getVisualMediaDimensions(img);
+      if (isTinyIconDimensions(dims)) continue;
+      return true;
+    }
+
+    const canvases = Array.from(container.querySelectorAll('canvas'));
+    for (const canvas of canvases) {
+      if (isHiddenOrIgnoredVisualNode(canvas)) continue;
+      const dims = getVisualMediaDimensions(canvas);
+      if (isTinyIconDimensions(dims)) continue;
+      return true;
+    }
+
+    const svgs = Array.from(container.querySelectorAll('svg'));
+    for (const svg of svgs) {
+      if (isHiddenOrIgnoredVisualNode(svg)) continue;
+      const classAttr = svg.getAttribute ? (svg.getAttribute('class') || '') : '';
+      const testIdAttr = svg.getAttribute ? (svg.getAttribute('data-testid') || '') : '';
+      if (/\bicon\b|icon[-_]|[-_]icon/i.test(classAttr) || /\bicon\b|icon[-_]|[-_]icon/i.test(testIdAttr)) {
+        continue;
+      }
+      const dims = getVisualMediaDimensions(svg);
+      if (isTinyIconDimensions(dims)) continue;
+      return true;
+    }
+
+    return false;
+  }
+
   function extractQuestionsWithContainers() {
     const containers = findQuestionContainers();
     const questions = [];
@@ -699,6 +802,9 @@
       const extracted = extractContainerQuestion(container);
       if (!extracted) continue;
       extracted.questionIndex = questions.length;
+      if (hasVisualDiagramMedia(container)) {
+        extracted.hasVisualMedia = true;
+      }
       questions.push(extracted);
       extractedContainers.push(container);
     }
@@ -845,6 +951,9 @@
         type: q.type,
         prompt: q.prompt || ''
       };
+      if (q.hasVisualMedia) {
+        base.hasVisualMedia = true;
+      }
 
       if (q.type === 'single_choice' || q.type === 'multi_choice') {
         base.options = Array.isArray(q.options) ? q.options.slice() : [];
@@ -901,6 +1010,7 @@
   window.CQS.extractors = {
     findQuestionContainers,
     extractQuestions,
+    hasVisualDiagramMedia,
     serializeForBackground,
     buildDiagnosticSnapshot
   };

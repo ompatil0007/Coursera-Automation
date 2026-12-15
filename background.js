@@ -150,11 +150,21 @@ async function callGemini(apiKey, model, prompt, timeoutMs, options = {}) {
     generationConfig.maxOutputTokens = Math.round(options.maxTokens);
   }
 
+  const userParts = [{ text: prompt }];
+  if (typeof options.imageBase64 === 'string' && options.imageBase64.length > 0) {
+    userParts.push({
+      inline_data: {
+        mime_type: options.imageMimeType || 'image/png',
+        data: options.imageBase64
+      }
+    });
+  }
+
   const body = {
     contents: [
       {
         role: 'user',
-        parts: [{ text: prompt }]
+        parts: userParts
       }
     ],
     generationConfig
@@ -210,7 +220,7 @@ async function callGeminiWithFailover(keys, model, prompt, timeoutMs, options = 
   throw lastError || new Error('No Gemini API key configured.');
 }
 
-async function solveQuestions(questions, tabId) {
+async function solveQuestions(questions, tabId, windowId) {
   const settings = await getSettings();
   const provider = settings.llmProvider;
   const model = provider === 'groq' ? settings.groqModel : settings.geminiModel;
@@ -218,6 +228,7 @@ async function solveQuestions(questions, tabId) {
   const maxCharsPerBatch = settings.maxCharsPerBatch;
 
   const hasTabId = typeof tabId === 'number' && Number.isFinite(tabId);
+  const hasWindowId = typeof windowId === 'number' && Number.isFinite(windowId);
   if (hasTabId && autopilotFsm) {
     const activeSession = await autopilotFsm.getSession(tabId);
     if (activeSession && autopilotFsm.isSessionActive(activeSession) && activeSession.apiCallsUsed >= settings.maxApiCallsPerRun) {
@@ -251,6 +262,8 @@ async function solveQuestions(questions, tabId) {
   const mergedByIndex = new Map();
 
   const includeReasoning = Boolean(settings.includeReasoning);
+  let attemptedVisionCapture = false;
+  let capturedPngBase64 = '';
 
   for (const batch of batches) {
     if (hasTabId && autopilotFsm) {
@@ -261,10 +274,37 @@ async function solveQuestions(questions, tabId) {
       }
     }
 
-    const prompt = promptBuilder.buildQuizPrompt(batch, { includeReasoning });
+    const batchHasVisualMedia = Array.isArray(batch) && batch.some((q) => q && q.hasVisualMedia === true);
+    if (
+      batchHasVisualMedia &&
+      provider === 'gemini' &&
+      hasWindowId &&
+      !attemptedVisionCapture &&
+      chrome.tabs &&
+      typeof chrome.tabs.captureVisibleTab === 'function'
+    ) {
+      attemptedVisionCapture = true;
+      try {
+        const dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+        if (typeof dataUrl === 'string' && dataUrl.length > 0) {
+          capturedPngBase64 = dataUrl.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
+        }
+      } catch {
+        capturedPngBase64 = '';
+      }
+    }
+
+    let prompt = promptBuilder.buildQuizPrompt(batch, { includeReasoning });
+    const geminiOptions = {};
+    if (batchHasVisualMedia && provider === 'gemini' && capturedPngBase64) {
+      prompt += '\n\n[Visual Media Attached] Inspect any visible charts, diagrams, graphs, or math images in the attached screenshot when answering questions with hasVisualMedia.';
+      geminiOptions.imageBase64 = capturedPngBase64;
+      geminiOptions.imageMimeType = 'image/png';
+    }
+
     const parsed = provider === 'groq'
       ? await callGroq(settings.groqApiKey.trim(), model, prompt, timeoutMs)
-      : await callGeminiWithFailover(candidateGeminiKeys, model, prompt, timeoutMs);
+      : await callGeminiWithFailover(candidateGeminiKeys, model, prompt, timeoutMs, geminiOptions);
 
     const normalized = responseParser.validateAnswersPayload(parsed);
     for (const ans of normalized) {
@@ -507,6 +547,88 @@ async function handleStopAutopilot(message, sender) {
   return { ok: true, session, message: reason };
 }
 
+async function handleInjectMainWorldEditor(message, sender) {
+  const editorType = typeof message?.editorType === 'string' ? message.editorType : 'auto';
+  const codeOrText = typeof message?.codeOrText === 'string'
+    ? message.codeOrText
+    : String(message?.codeOrText ?? '');
+  const targetTabId = typeof message?.tabId === 'number' && Number.isFinite(message.tabId)
+    ? message.tabId
+    : (sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null);
+
+  if (targetTabId === null) {
+    return { ok: false, injected: false, editorType, error: 'No target tab ID available for MAIN-world injection.' };
+  }
+
+  let tabUrl = sender && sender.tab && typeof sender.tab.url === 'string' ? sender.tab.url : '';
+  if (!tabUrl && chrome.tabs && typeof chrome.tabs.get === 'function') {
+    try {
+      const tab = await chrome.tabs.get(targetTabId);
+      tabUrl = tab && typeof tab.url === 'string' ? tab.url : '';
+    } catch {
+      tabUrl = '';
+    }
+  }
+
+  if (tabUrl && !isCourseraUrl(tabUrl)) {
+    return {
+      ok: false,
+      injected: false,
+      editorType,
+      error: 'Refused MAIN-world editor injection outside Coursera HTTPS origin.'
+    };
+  }
+
+  const payload = {
+    editorType,
+    codeOrText
+  };
+  if (typeof message?.selector === 'string' && message.selector.trim()) {
+    payload.selector = message.selector.trim();
+  }
+  if (typeof message?.editorIndex === 'number' && Number.isInteger(message.editorIndex)) {
+    payload.editorIndex = message.editorIndex;
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: targetTabId },
+      world: 'MAIN',
+      files: ['content/main_world_bridge.js']
+    });
+
+    const execResults = await chrome.scripting.executeScript({
+      target: { tabId: targetTabId },
+      world: 'MAIN',
+      func: (p) => (
+        window.__CQS_MAIN_WORLD__ && typeof window.__CQS_MAIN_WORLD__.injectEditor === 'function'
+          ? window.__CQS_MAIN_WORLD__.injectEditor(p)
+          : { ok: false, injected: false, error: 'Main world bridge unavailable.' }
+      ),
+      args: [payload]
+    });
+
+    const res = Array.isArray(execResults) && execResults[0] ? execResults[0].result : null;
+    if (!res || typeof res !== 'object') {
+      return { ok: false, injected: false, editorType, error: 'Main world bridge returned empty result.' };
+    }
+    return {
+      ok: Boolean(res.ok),
+      injected: Boolean(res.injected),
+      editorType: res.editorType || editorType,
+      method: res.method || '',
+      ...(res.error ? { error: res.error } : {})
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      injected: false,
+      editorType,
+      error: err && err.message ? err.message : String(err)
+    };
+  }
+}
+
 async function handleFsmStepReport(message, sender) {
   const tab = await resolveTargetTab(message, sender);
   if (!tab || typeof tab.id !== 'number') {
@@ -574,9 +696,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'SOLVE_QUESTIONS') {
     const senderTabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
-    solveQuestions(message.questions || [], senderTabId)
+    const senderWindowId = sender && sender.tab && typeof sender.tab.windowId === 'number' ? sender.tab.windowId : undefined;
+    solveQuestions(message.questions || [], senderTabId, senderWindowId)
       .then((result) => sendResponse({ ok: true, ...result }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'INJECT_MAIN_WORLD_EDITOR') {
+    handleInjectMainWorldEditor(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({
+        ok: false,
+        injected: false,
+        editorType: message.editorType || 'auto',
+        error: err && err.message ? err.message : String(err)
+      }));
     return true;
   }
 

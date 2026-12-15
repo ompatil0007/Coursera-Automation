@@ -111,7 +111,7 @@
     };
   }
 
-  function handleInsertDraft(message) {
+  async function handleInsertDraft(message) {
     const injectors = window.CQS && window.CQS.injectors;
     if (!injectors) {
       return { ok: false, error: 'Extension modules not loaded.' };
@@ -132,13 +132,13 @@
       return { ok: false, error: err };
     }
 
-    const res = injectors.insertDraftContent(question, message.content);
-    if (res.ok) {
+    const res = await injectors.insertDraftContent(question, message.content);
+    if (res && res.ok) {
       showToast(`Inserted draft for item ${qIdx + 1}. Review before submitting.`, 'success');
       return { ok: true };
     }
 
-    const err = res.error || 'Failed to insert draft content.';
+    const err = (res && res.error) || 'Failed to insert draft content.';
     showToast(err, 'error');
     return { ok: false, error: err };
   }
@@ -182,12 +182,10 @@
     }
 
     if (message.type === 'INSERT_DRAFT') {
-      try {
-        sendResponse(handleInsertDraft(message));
-      } catch (err) {
-        sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to insert draft.' });
-      }
-      return false;
+      handleInsertDraft(message)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to insert draft.' }));
+      return true;
     }
 
     if (message.type === 'GET_LAST_DRAFTS') {
@@ -341,6 +339,30 @@
 
     if (message.type === 'RUN_PEER_AGENT') {
       return runModuleAgent('peerAgent', 'Peer Agent', message, sendResponse);
+    }
+
+    if (message.type === 'RUN_EMBEDDED_CODE_LOOP') {
+      (async () => {
+        const automator = window.CQS && window.CQS.automator;
+        if (!automator || typeof automator.runEmbeddedCodeLoop !== 'function') {
+          const err = 'Course Automator module not loaded.';
+          showToast(err, 'error');
+          sendResponse({ ok: false, status: 'failed', passed: false, attemptsUsed: 0, error: err });
+          return;
+        }
+        try {
+          const res = await automator.runEmbeddedCodeLoop(message);
+          const ok = Boolean(res && res.ok);
+          const toastMsg = (res && (res.message || res.error)) || (ok ? 'Embedded code loop finished.' : 'Embedded code loop did not complete.');
+          showToast(toastMsg, ok ? 'success' : 'error');
+          sendResponse(res && typeof res === 'object' ? res : { ok: false, status: 'failed', passed: false, attemptsUsed: 0, error: 'Invalid code loop response.' });
+        } catch (err) {
+          const errMsg = err && err.message ? err.message : 'Unexpected error running embedded code loop.';
+          showToast(errMsg, 'error');
+          sendResponse({ ok: false, status: 'failed', passed: false, attemptsUsed: 0, error: errMsg });
+        }
+      })();
+      return true;
     }
 
     if (message.type === 'EXPORT_ARCHIVE_VAULT') {

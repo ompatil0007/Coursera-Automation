@@ -288,13 +288,64 @@
     return { status: 'draft', content: formatted };
   }
 
-  function applyMath(question, answer) {
+  async function requestMainWorldInjection(editorType, codeOrText, extra = {}) {
+    if (
+      typeof chrome === 'undefined' ||
+      !chrome.runtime ||
+      typeof chrome.runtime.sendMessage !== 'function'
+    ) {
+      return { ok: false, injected: false, error: 'Runtime messaging unavailable.' };
+    }
+    try {
+      const response = await chrome.runtime.sendMessage({
+        type: 'INJECT_MAIN_WORLD_EDITOR',
+        editorType: editorType || 'auto',
+        codeOrText: typeof codeOrText === 'string' ? codeOrText : String(codeOrText ?? ''),
+        ...extra
+      });
+      if (response && typeof response === 'object') {
+        return response;
+      }
+      return { ok: false, injected: false, error: 'Empty response from background bridge.' };
+    } catch (err) {
+      return {
+        ok: false,
+        injected: false,
+        error: err && err.message ? err.message : 'MAIN-world injection failed.'
+      };
+    }
+  }
+
+  function getElementIndexInDocument(el, selector) {
+    const doc = (el && el.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+    if (!doc || typeof doc.querySelectorAll !== 'function') return 0;
+    try {
+      const nodes = Array.from(doc.querySelectorAll(selector));
+      const idx = nodes.indexOf(el);
+      return idx >= 0 ? idx : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function isCodeEditorElement(el) {
+    return Boolean(
+      el &&
+      el.classList &&
+      (el.classList.contains('monaco-editor') ||
+        el.classList.contains('CodeMirror') ||
+        el.classList.contains('cm-editor'))
+    );
+  }
+
+  async function applyMath(question, answer) {
     const fields = Array.isArray(question.fields) ? question.fields : [];
     const elements = Array.isArray(question.elements) ? question.elements : [];
+    const mqEl = elements.find((el) => el && el.classList && el.classList.contains('mq-editable-field')) || null;
     const hasCustomWidget =
       elements.length === 0 ||
       fields.some((f) => f && f.isCustomMathWidget) ||
-      elements.some((el) => el && el.classList && el.classList.contains('mq-editable-field'));
+      Boolean(mqEl);
 
     const fieldValues = Array.isArray(answer.fieldValues) ? answer.fieldValues : [];
     const mathText = normalizeText(
@@ -304,26 +355,40 @@
         ''
     );
 
-    if (hasCustomWidget) {
-      return { status: 'draft', content: mathText };
-    }
-
     let filled = 0;
-    if (fieldValues.length > 0) {
-      for (const fv of fieldValues) {
-        const el = elements[fv.fieldIndex];
-        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof fv.value === 'string' && fv.value.trim()) {
-          setNativeValue(el, fv.value.trim());
+    if (!hasCustomWidget) {
+      if (fieldValues.length > 0) {
+        for (const fv of fieldValues) {
+          const el = elements[fv.fieldIndex];
+          if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof fv.value === 'string' && fv.value.trim()) {
+            setNativeValue(el, fv.value.trim());
+            filled++;
+          }
+        }
+      } else if (mathText && elements[0] && (elements[0].tagName === 'INPUT' || elements[0].tagName === 'TEXTAREA')) {
+        setNativeValue(elements[0], mathText);
+        filled++;
+      }
+    } else {
+      for (const el of elements) {
+        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && mathText) {
+          setNativeValue(el, mathText);
           filled++;
+          break;
         }
       }
-    } else if (mathText && elements[0] && (elements[0].tagName === 'INPUT' || elements[0].tagName === 'TEXTAREA')) {
-      setNativeValue(elements[0], mathText);
-      filled++;
     }
 
     if (filled > 0) {
       return { status: 'applied' };
+    }
+
+    if (mqEl && mathText) {
+      const editorIndex = getElementIndexInDocument(mqEl, '.mq-editable-field');
+      const mwRes = await requestMainWorldInjection('mathquill', mathText, { editorIndex });
+      if (mwRes && mwRes.ok && mwRes.injected) {
+        return { status: 'applied' };
+      }
     }
 
     return { status: 'draft', content: mathText };
@@ -377,11 +442,13 @@
     if (question.type === 'lab') return false;
     const el = question.elements[0];
     if (!el || el.isConnected === false) return false;
+    if (el.tagName === 'IFRAME') return false;
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return true;
+    if (isCodeEditorElement(el)) return true;
     return isEditableElement(el);
   }
 
-  function insertDraftContent(question, text) {
+  async function insertDraftContent(question, text) {
     if (!question || !Array.isArray(question.elements) || question.elements.length === 0) {
       return { ok: false, error: 'Target editor no longer found on page.' };
     }
@@ -391,12 +458,7 @@
       return { ok: false, error: 'Target editor no longer found on page.' };
     }
 
-    const isComplexEditor =
-      question.type === 'lab' ||
-      el.tagName === 'IFRAME' ||
-      (el.classList && (el.classList.contains('monaco-editor') || el.classList.contains('CodeMirror')));
-
-    if (isComplexEditor) {
+    if (question.type === 'lab' || el.tagName === 'IFRAME') {
       return { ok: false, error: 'Editor requires manual paste. Use Copy instead.' };
     }
 
@@ -405,6 +467,24 @@
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
       setNativeValue(el, content);
       return { ok: true };
+    }
+
+    if (isCodeEditorElement(el) || (question.type === 'code_block' && !isEditableElement(el))) {
+      let editorType = 'auto';
+      let editorIndex = 0;
+      if (el.classList && el.classList.contains('monaco-editor')) {
+        editorType = 'monaco';
+        editorIndex = getElementIndexInDocument(el, '.monaco-editor');
+      } else if (el.classList && (el.classList.contains('CodeMirror') || el.classList.contains('cm-editor'))) {
+        editorType = 'codemirror';
+        editorIndex = getElementIndexInDocument(el, '.CodeMirror, .cm-editor');
+      }
+
+      const mwRes = await requestMainWorldInjection(editorType, content, { editorIndex });
+      if (mwRes && mwRes.ok && mwRes.injected) {
+        return { ok: true, method: mwRes.method };
+      }
+      return { ok: false, error: 'Editor requires manual paste. Use Copy instead.' };
     }
 
     if (!isEditableElement(el)) {
@@ -510,8 +590,20 @@
 
     el.dispatchEvent(createSafeEvent(win, 'change', true));
 
-    // Verify post-insert so rejected writes never report false success
+    // Verify post-insert; if isolated-world write failed, try MAIN-world richtext adapter
     if (!hasExpectedInsertedText(el, content)) {
+      const richSelector = '.ql-editor, .ProseMirror, [data-slate-editor="true"], [data-lexical-editor="true"], [contenteditable="true"]';
+      const docRef = el.ownerDocument || document;
+      const allRich = docRef && typeof docRef.querySelectorAll === 'function'
+        ? Array.from(docRef.querySelectorAll(richSelector)).filter(
+            (n) => !n.closest || !n.closest('.mq-editable-field, .monaco-editor, .CodeMirror, .cm-editor')
+          )
+        : [];
+      const idx = allRich.indexOf(el);
+      const mwRes = await requestMainWorldInjection('richtext', content, { editorIndex: idx >= 0 ? idx : 0 });
+      if (mwRes && mwRes.ok && mwRes.injected) {
+        return { ok: true, method: mwRes.method };
+      }
       return {
         ok: false,
         error: 'Rich-text editor requires manual paste. Click Copy and press Ctrl+V.'
@@ -682,7 +774,7 @@
           }
         }
       } else if (q.type === 'math') {
-        const res = applyMath(q, ans);
+        const res = await applyMath(q, ans);
         if (res.status === 'applied') {
           applied++;
         } else if (res.status === 'draft' && res.content) {
@@ -765,6 +857,7 @@
     applyOrdering,
     applyMath,
     insertDraftContent,
+    requestMainWorldInjection,
     applyAnswers
   };
 })();
