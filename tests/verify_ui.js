@@ -141,7 +141,7 @@ async function run() {
   const optionsHtmlIds = collectHtmlIds(optionsHtml);
   const optionsJsIds = collectJsGetElementByIds(optionsJs);
   const optionsDataTargets = collectDataTargets(optionsHtml);
-  assert.strictEqual(optionsJsIds.length, 16, 'Expected all 16 getElementById calls in options.js');
+  assert.strictEqual(optionsJsIds.length, 17, 'Expected all 17 getElementById calls in options.js');
   for (const id of optionsJsIds) {
     assert.ok(optionsHtmlIds.has(id), `options.js references missing id="${id}" in options.html`);
   }
@@ -150,6 +150,7 @@ async function run() {
   assert.ok(optionsHtmlIds.has('automateVideosAudio'), 'options.html must contain #automateVideosAudio');
   assert.ok(optionsHtmlIds.has('automateReadings'), 'options.html must contain #automateReadings');
   assert.ok(optionsHtmlIds.has('automateUngradedPlugins'), 'options.html must contain #automateUngradedPlugins');
+  assert.ok(optionsHtmlIds.has('pauseOnAssignments'), 'options.html must contain #pauseOnAssignments');
   for (const target of optionsDataTargets) {
     assert.ok(optionsHtmlIds.has(target), `options.html data-target="${target}" missing matching id`);
   }
@@ -697,6 +698,7 @@ async function run() {
   assert.strictEqual(Boolean(optionsElements.get('automateVideosAudio').checked), true);
   assert.strictEqual(Boolean(optionsElements.get('automateReadings').checked), true);
   assert.strictEqual(Boolean(optionsElements.get('automateUngradedPlugins').checked), true);
+  assert.strictEqual(Boolean(optionsElements.get('pauseOnAssignments').checked), false);
 
   // Out-of-range timeout rejected
   optionsElements.get('requestTimeoutMs').value = '100';
@@ -713,6 +715,12 @@ async function run() {
 
   // Valid save (including Course Automation settings, preserving existing autoAdvanceEnabled=true)
   optionsStorage.autoAdvanceEnabled = true;
+  optionsElements.get('defaultProvider').value = 'groq';
+  optionsElements.get('geminiKey').value = 'AIzaTestPrimaryKey123';
+  optionsElements.get('geminiBackupKey').value = 'AIzaTestBackupKey456';
+  optionsElements.get('geminiModel').value = 'gemini-3.5-flash';
+  optionsElements.get('groqKey').value = 'gsk_TestGroqKey789';
+  optionsElements.get('groqModel').value = 'openai/gpt-oss-120b';
   optionsElements.get('requestTimeoutMs').value = '45000';
   optionsElements.get('maxCharsPerBatch').value = '16000';
   optionsElements.get('includeReasoning').checked = true;
@@ -720,7 +728,14 @@ async function run() {
   optionsElements.get('automateVideosAudio').checked = false;
   optionsElements.get('automateReadings').checked = true;
   optionsElements.get('automateUngradedPlugins').checked = false;
+  optionsElements.get('pauseOnAssignments').checked = true;
   await optionsElements.get('saveBtn').trigger('click');
+  assert.strictEqual(optionsStorage.llmProvider, 'groq');
+  assert.strictEqual(optionsStorage.geminiApiKey, 'AIzaTestPrimaryKey123');
+  assert.strictEqual(optionsStorage.geminiBackupApiKey, 'AIzaTestBackupKey456');
+  assert.strictEqual(optionsStorage.geminiModel, 'gemini-3.5-flash');
+  assert.strictEqual(optionsStorage.groqApiKey, 'gsk_TestGroqKey789');
+  assert.strictEqual(optionsStorage.groqModel, 'openai/gpt-oss-120b');
   assert.strictEqual(optionsStorage.requestTimeoutMs, 45000);
   assert.strictEqual(optionsStorage.maxCharsPerBatch, 16000);
   assert.strictEqual(optionsStorage.includeReasoning, true);
@@ -728,6 +743,7 @@ async function run() {
   assert.strictEqual(optionsStorage.automateVideosAudio, false);
   assert.strictEqual(optionsStorage.automateReadings, true);
   assert.strictEqual(optionsStorage.automateUngradedPlugins, false);
+  assert.strictEqual(optionsStorage.pauseOnAssignments, true);
   assert.strictEqual(optionsStorage.autoAdvanceEnabled, true, 'Save must not overwrite runtime autoAdvanceEnabled');
 
   // Two-click inline reset: first click enters confirmation state & expires after 4000ms
@@ -744,18 +760,20 @@ async function run() {
   assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Reset to Defaults');
   assert.strictEqual(optionsStorage.requestTimeoutMs, 45000);
 
-  // First click + second click within 4s confirms reset
+  // First click + second click within 4s confirms reset across all 15 defaults
   await optionsElements.get('resetBtn').trigger('click');
   assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Click again to confirm reset');
   await optionsElements.get('resetBtn').trigger('click');
-  assert.strictEqual(optionsStorage.requestTimeoutMs, 30000);
-  assert.strictEqual(optionsStorage.maxCharsPerBatch, 14000);
-  assert.strictEqual(optionsStorage.includeReasoning, false);
-  assert.strictEqual(optionsStorage.autoAdvanceEnabled, false);
-  assert.strictEqual(optionsStorage.autoAdvanceDelayMs, 2000);
-  assert.strictEqual(optionsStorage.automateVideosAudio, true);
-  assert.strictEqual(optionsStorage.automateReadings, true);
-  assert.strictEqual(optionsStorage.automateUngradedPlugins, true);
+  assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 15);
+  for (const [k, v] of Object.entries(defaults.DEFAULT_SETTINGS)) {
+    assert.strictEqual(optionsStorage[k], v, `Reset must restore default for ${k}`);
+  }
+  assert.strictEqual(optionsElements.get('defaultProvider').value, 'gemini');
+  assert.strictEqual(optionsElements.get('geminiKey').value, '');
+  assert.strictEqual(optionsElements.get('geminiBackupKey').value, '');
+  assert.strictEqual(optionsElements.get('geminiModel').value, 'gemini-3.5-flash-lite');
+  assert.strictEqual(optionsElements.get('groqKey').value, '');
+  assert.strictEqual(optionsElements.get('groqModel').value, 'openai/gpt-oss-20b');
   assert.strictEqual(optionsElements.get('requestTimeoutMs').value, '30000');
   assert.strictEqual(optionsElements.get('maxCharsPerBatch').value, '14000');
   assert.strictEqual(optionsElements.get('includeReasoning').checked, false);
@@ -763,6 +781,7 @@ async function run() {
   assert.strictEqual(optionsElements.get('automateVideosAudio').checked, true);
   assert.strictEqual(optionsElements.get('automateReadings').checked, true);
   assert.strictEqual(optionsElements.get('automateUngradedPlugins').checked, true);
+  assert.strictEqual(optionsElements.get('pauseOnAssignments').checked, false);
   assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Reset to Defaults');
   assert.ok(optionsElements.get('status').classList.contains('success'));
   assert.strictEqual(optionsElements.get('status').textContent, 'Reset to default settings.');

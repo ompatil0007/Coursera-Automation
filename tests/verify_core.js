@@ -613,7 +613,7 @@ function createMockDomEnv() {
 // Test Suite
 // ============================================================================
 const tests = [
-  test('defaults.js preserves all 9 v4.1.1 keys + adds 5 v4.2.0 keys + clampAutoAdvanceDelay + validates API keys', () => {
+  test('defaults.js preserves all 9 v4.1.1 keys + adds 6 v4.2.0 keys + clampAutoAdvanceDelay + validates API keys', () => {
     const defaults = require(path.join(ROOT, 'defaults.js'));
     const expectedKeys = [
       'llmProvider',
@@ -629,9 +629,10 @@ const tests = [
       'autoAdvanceDelayMs',
       'automateVideosAudio',
       'automateReadings',
-      'automateUngradedPlugins'
+      'automateUngradedPlugins',
+      'pauseOnAssignments'
     ];
-    assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 14);
+    assert.strictEqual(Object.keys(defaults.DEFAULT_SETTINGS).length, 15);
     for (const k of expectedKeys) {
       assert.ok(Object.prototype.hasOwnProperty.call(defaults.DEFAULT_SETTINGS, k), `Missing key: ${k}`);
     }
@@ -644,6 +645,7 @@ const tests = [
     assert.strictEqual(defaults.DEFAULT_SETTINGS.automateVideosAudio, true);
     assert.strictEqual(defaults.DEFAULT_SETTINGS.automateReadings, true);
     assert.strictEqual(defaults.DEFAULT_SETTINGS.automateUngradedPlugins, true);
+    assert.strictEqual(defaults.DEFAULT_SETTINGS.pauseOnAssignments, false);
     assert.ok(Array.isArray(defaults.GROQ_MODELS) && defaults.GROQ_MODELS.length > 0);
     assert.ok(Array.isArray(defaults.GEMINI_MODELS) && defaults.GEMINI_MODELS.length > 0);
 
@@ -1016,6 +1018,7 @@ const tests = [
     assert.strictEqual(storageData.requestTimeoutMs, 30000);
     assert.strictEqual(storageData.autoAdvanceDelayMs, 2000);
     assert.strictEqual(storageData.automateVideosAudio, true);
+    assert.strictEqual(storageData.pauseOnAssignments, false);
 
     // 7. manifest.json v4.2.0 contract + chrome.commands.onCommand 5-file fallback
     const manifest = JSON.parse(readRepoFile('manifest.json'));
@@ -1971,19 +1974,20 @@ const tests = [
     assert.strictEqual(markBtn.clicked, 1);
     assert.ok(embeddedAudio.events.includes('ended'), 'Embedded audio must be completed first');
 
-    // 2. Returns already_completed when badge exists
+    // 2. Returns already_completed when badge exists (and no enabled Mark Complete button exists)
     clearDom();
     const doneBadge = document.createElement('span');
     doneBadge.setAttribute('data-testid', 'completed-icon');
     document.body.appendChild(doneBadge);
-    const extraMarkBtn = document.createElement('button');
-    extraMarkBtn.setAttribute('data-testid', 'mark-complete');
-    extraMarkBtn.textContent = 'Mark as completed';
-    document.body.appendChild(extraMarkBtn);
+    const disabledMarkBtn = document.createElement('button');
+    disabledMarkBtn.setAttribute('data-testid', 'mark-complete');
+    disabledMarkBtn.disabled = true;
+    disabledMarkBtn.textContent = 'Mark as completed';
+    document.body.appendChild(disabledMarkBtn);
     const alreadyRes = await automator.completeReadingOrSupplement('reading');
     assert.strictEqual(alreadyRes.ok, true);
     assert.strictEqual(alreadyRes.status, 'already_completed');
-    assert.strictEqual(extraMarkBtn.clicked || 0, 0);
+    assert.strictEqual(disabledMarkBtn.clicked || 0, 0);
 
     // 3. Safety Blocklist: REFUSES to click Submit, Honor Code, Start/Resume Assignment, Try Again, Reattempt
     clearDom();
@@ -2038,7 +2042,8 @@ const tests = [
       autoAdvanceDelayMs: 1000,
       automateVideosAudio: true,
       automateReadings: true,
-      automateUngradedPlugins: true
+      automateUngradedPlugins: true,
+      pauseOnAssignments: true
     });
     env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r1/intro';
     const rMarkBtn = document.createElement('button');
@@ -2258,6 +2263,220 @@ const tests = [
       0,
       'Cleanup must remove hashchange listener'
     );
+
+    // ------------------------------------------------------------------
+    // H. Regression: main-content scoping, delayed video metadata, & Auto-Advance assignment skipping
+    // ------------------------------------------------------------------
+    // 1. Sidebar <aside>/<nav> Completed badges must NOT trick completeReadingOrSupplement()
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r-sidebar/notes';
+
+    const asideSidebar = document.createElement('aside');
+    const asideCheck = document.createElement('span');
+    asideCheck.setAttribute('data-testid', 'completed-icon');
+    asideSidebar.appendChild(asideCheck);
+    const asideDoneBtn = document.createElement('button');
+    asideDoneBtn.setAttribute('data-testid', 'item-completed-badge');
+    asideDoneBtn.disabled = true;
+    asideDoneBtn.textContent = 'Completed';
+    asideSidebar.appendChild(asideDoneBtn);
+    document.body.appendChild(asideSidebar);
+
+    const navSidebar = document.createElement('nav');
+    navSidebar.setAttribute('aria-label', 'Course Outline');
+    const navCheck = document.createElement('span');
+    navCheck.setAttribute('data-testid', 'mark-complete-completed');
+    navCheck.textContent = 'Completed';
+    navSidebar.appendChild(navCheck);
+    const navDoneBtn = document.createElement('button');
+    navDoneBtn.setAttribute('data-testid', 'mark-complete-completed');
+    navDoneBtn.disabled = true;
+    navDoneBtn.textContent = 'Completed';
+    navSidebar.appendChild(navDoneBtn);
+    document.body.appendChild(navSidebar);
+
+    const mainRoot = document.createElement('main');
+    const mainReadingBox = document.createElement('div');
+    mainReadingBox.className = 'rc-ReadingItem';
+    const mainMarkBtn = document.createElement('button');
+    mainMarkBtn.setAttribute('data-testid', 'mark-complete');
+    mainMarkBtn.textContent = 'Mark as completed';
+    mainReadingBox.appendChild(mainMarkBtn);
+    mainRoot.appendChild(mainReadingBox);
+    document.body.appendChild(mainRoot);
+
+    assert.strictEqual(
+      automator.isItemCompleted(),
+      false,
+      'Completed badges inside <aside>/<nav> must NOT mark <main> Reading item as completed'
+    );
+    const mainReadingRes = await automator.completeReadingOrSupplement('reading');
+    assert.strictEqual(mainReadingRes.ok, true);
+    assert.strictEqual(mainReadingRes.status, 'completed');
+    assert.strictEqual(mainMarkBtn.clicked, 1, 'Visible Mark as completed button in <main> must be clicked');
+
+    mainReadingBox.removeChild(mainMarkBtn);
+    assert.strictEqual(
+      automator.isItemCompleted(),
+      false,
+      'Sidebar badges alone must still yield isItemCompleted() === false'
+    );
+
+    // 2. Delayed <video> metadata (readyState: 0 -> 1 after 400ms) is awaited cleanly by completeCurrentItem()
+    clearDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/lecture/v-delayed/intro';
+    const delayedMain = document.createElement('main');
+    const delayedVideo = document.createElement('video');
+    delayedVideo.readyState = 0;
+    delayedVideo.duration = NaN;
+    delayedVideo.muted = false;
+    let delayedPlayMuted = null;
+    delayedVideo.play = async () => {
+      delayedPlayMuted = delayedVideo.muted;
+    };
+    delayedMain.appendChild(delayedVideo);
+    document.body.appendChild(delayedMain);
+
+    setTimeout(() => {
+      delayedVideo.readyState = 1;
+      delayedVideo.duration = 60;
+      delayedVideo.dispatchEvent(new env.window.Event('loadedmetadata', { bubbles: true }));
+    }, 400);
+
+    const delayedVideoRes = await automator.completeCurrentItem({ automateVideosAudio: true });
+    assert.strictEqual(delayedVideoRes.ok, true, 'Delayed <video> metadata must resolve cleanly');
+    assert.strictEqual(delayedVideoRes.itemType, 'video');
+    assert.strictEqual(delayedVideoRes.status, 'completed');
+    assert.strictEqual(delayedPlayMuted, true, 'Delayed video must be muted during seek/play');
+    assert.strictEqual(delayedVideo.muted, false, 'Original muted=false must be restored');
+    assert.strictEqual(delayedVideo.currentTime, 60);
+    assert.ok(delayedVideo.events.includes('ended'));
+
+    // 3a. Auto-Advance with pauseOnAssignments: false (default) skips quiz_or_assignment & peer_assignment,
+    //     completes subsequent reading, and stops cleanly when no Next button remains (End of Course)
+    clearDom();
+    delete env.storageData.pauseOnAssignments;
+    Object.assign(env.storageData, {
+      autoAdvanceEnabled: false,
+      autoAdvanceDelayMs: 1000,
+      automateVideosAudio: true,
+      automateReadings: true,
+      automateUngradedPlugins: true
+    });
+
+    env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q-skip/quiz-1';
+    const skipMain1 = document.createElement('main');
+    const skipH1 = document.createElement('h1');
+    skipH1.textContent = 'Graded Quiz 1';
+    skipMain1.appendChild(skipH1);
+
+    const skipQuizPart = document.createElement('div');
+    skipQuizPart.setAttribute('data-testid', 'part-Submission_0');
+    const skipQuizRadio = document.createElement('input');
+    skipQuizRadio.type = 'radio';
+    skipQuizPart.appendChild(skipQuizRadio);
+    skipMain1.appendChild(skipQuizPart);
+
+    const skipQuizSubmit = document.createElement('button');
+    skipQuizSubmit.textContent = 'Submit Quiz';
+    skipMain1.appendChild(skipQuizSubmit);
+
+    let skipPeerSubmit = null;
+    let skipPeerNextBtn = null;
+    let skipFinalMarkBtn = null;
+
+    const skipQuizNextBtn = document.createElement('button');
+    skipQuizNextBtn.setAttribute('data-testid', 'next-item-button');
+    skipQuizNextBtn.textContent = 'Next';
+    skipQuizNextBtn.addEventListener('click', () => {
+      clearDom(true);
+      env.window.location.href = 'https://www.coursera.org/learn/ml/peer/p-skip/proj/submit';
+
+      const skipMain2 = document.createElement('main');
+      const skipH2 = document.createElement('h1');
+      skipH2.textContent = 'Peer Assignment 1';
+      skipMain2.appendChild(skipH2);
+
+      skipPeerSubmit = document.createElement('button');
+      skipPeerSubmit.textContent = 'Submit Assignment';
+      skipMain2.appendChild(skipPeerSubmit);
+
+      skipPeerNextBtn = document.createElement('button');
+      skipPeerNextBtn.setAttribute('data-testid', 'next-item-button');
+      skipPeerNextBtn.textContent = 'Next';
+      skipPeerNextBtn.addEventListener('click', () => {
+        clearDom(true);
+        env.window.location.href = 'https://www.coursera.org/learn/ml/supplement/r-final/summary';
+
+        const skipMain3 = document.createElement('main');
+        const skipH3 = document.createElement('h1');
+        skipH3.textContent = 'Final Reading';
+        skipMain3.appendChild(skipH3);
+
+        const skipReadDiv = document.createElement('div');
+        skipReadDiv.className = 'rc-ReadingItem';
+        skipFinalMarkBtn = document.createElement('button');
+        skipFinalMarkBtn.setAttribute('data-testid', 'mark-complete');
+        skipFinalMarkBtn.textContent = 'Mark as completed';
+        skipReadDiv.appendChild(skipFinalMarkBtn);
+        skipMain3.appendChild(skipReadDiv);
+        document.body.appendChild(skipMain3);
+
+        env.window.navigation.dispatchEvent(new env.window.Event('currententrychange'));
+      });
+      skipMain2.appendChild(skipPeerNextBtn);
+      document.body.appendChild(skipMain2);
+
+      env.window.navigation.dispatchEvent(new env.window.Event('currententrychange'));
+    });
+    skipMain1.appendChild(skipQuizNextBtn);
+    document.body.appendChild(skipMain1);
+
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    const skippedAndCompleted = await waitUntil(
+      () =>
+        env.storageData.autoAdvanceEnabled === false &&
+        Boolean(skipFinalMarkBtn && skipFinalMarkBtn.clicked === 1),
+      10000
+    );
+    assert.strictEqual(
+      skippedAndCompleted,
+      true,
+      'Auto-Advance with default pauseOnAssignments:false must skip quiz & peer assignment, complete reading, and stop at End of Course'
+    );
+    assert.strictEqual(skipQuizNextBtn.clicked, 1);
+    assert.strictEqual(skipQuizRadio.checked, false);
+    assert.strictEqual(skipQuizSubmit.clicked || 0, 0);
+    assert.strictEqual(skipPeerNextBtn && skipPeerNextBtn.clicked, 1);
+    assert.strictEqual((skipPeerSubmit && skipPeerSubmit.clicked) || 0, 0);
+    assert.strictEqual(skipFinalMarkBtn && skipFinalMarkBtn.clicked, 1);
+    assert.strictEqual(document.getElementById('cqs-auto-pill'), null);
+
+    // 3b. Auto-Advance with pauseOnAssignments: true pauses on quiz_or_assignment without clicking Next
+    clearDom();
+    env.storageData.pauseOnAssignments = true;
+    env.window.location.href = 'https://www.coursera.org/learn/ml/exam/q-pause/quiz-2';
+    const pauseMain = document.createElement('main');
+    const pauseH1 = document.createElement('h1');
+    pauseH1.textContent = 'Graded Quiz 2';
+    pauseMain.appendChild(pauseH1);
+    const pauseQuizPart = document.createElement('div');
+    pauseQuizPart.setAttribute('data-testid', 'part-Submission_0');
+    pauseMain.appendChild(pauseQuizPart);
+    const pauseNextBtn = document.createElement('button');
+    pauseNextBtn.setAttribute('data-testid', 'next-item-button');
+    pauseNextBtn.textContent = 'Next';
+    pauseMain.appendChild(pauseNextBtn);
+    document.body.appendChild(pauseMain);
+
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    const pausedWhenEnabled = await waitUntil(() => env.storageData.autoAdvanceEnabled === false, 2500);
+    assert.strictEqual(pausedWhenEnabled, true, 'Auto-Advance must pause on quiz_or_assignment when pauseOnAssignments: true');
+    assert.strictEqual(pauseNextBtn.clicked || 0, 0, 'Must NOT click Next when pauseOnAssignments: true');
+    assert.strictEqual(document.getElementById('cqs-auto-pill'), null);
+    const pauseStatus = await sendIpc({ type: 'GET_AUTO_ADVANCE_STATUS' });
+    assert.strictEqual(pauseStatus.enabled, false);
+    assert.strictEqual(pauseStatus.currentItemType, 'quiz_or_assignment');
   })
 ];
 

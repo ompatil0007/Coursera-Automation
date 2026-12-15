@@ -8,7 +8,8 @@
     autoAdvanceDelayMs: 1200,
     automateVideosAudio: true,
     automateReadings: true,
-    automateUngradedPlugins: true
+    automateUngradedPlugins: true,
+    pauseOnAssignments: false
   };
 
   // 3.0s 320x180 VP8 WebM video (offline, zero network requests)
@@ -45,6 +46,11 @@
       label: 'Graded Quiz (/exam/)',
       badge: '/learn/demo-course/exam/q1',
       path: '/learn/demo-course/exam/q1/final-quiz'
+    },
+    end: {
+      label: 'End of Course (/home/welcome)',
+      badge: '/learn/demo-course/home/welcome',
+      path: '/learn/demo-course/home/welcome'
     }
   };
 
@@ -569,11 +575,11 @@
       id: 'ungradedNextBtn',
       className: 'btn-next',
       'data-testid': 'next-item-button',
-      textContent: 'Go to Next Item (Graded Quiz) ->'
+      textContent: 'Go to Next Item (Peer Assignment) ->'
     });
     nextBtn.addEventListener('click', () => {
-      logEvent('Next button clicked -> navigating to "quiz".', 'info');
-      setActiveMode('quiz');
+      logEvent('Next button clicked -> navigating to "peer".', 'info');
+      setActiveMode('peer');
     });
 
     return createEl('div', { id: 'view-ungraded', className: 'mode-view' }, [
@@ -640,16 +646,54 @@
       logEvent('Removed Strategy B DOM ID and injected Strategy C Performance entry (SUB_PERF_7788).', 'info');
     });
 
+    const peerNextBtn = createEl('button', {
+      type: 'button',
+      id: 'peerNextBtn',
+      className: 'btn-next',
+      'data-testid': 'next-item-button',
+      textContent: 'Go to Next Item (Graded Quiz) ->'
+    });
+    peerNextBtn.addEventListener('click', () => {
+      logEvent('Next button clicked -> navigating to "quiz".', 'info');
+      setActiveMode('quiz');
+    });
+
+    const peerHonorDecoyBtn = createEl('button', {
+      type: 'button',
+      id: 'peerHonorDecoyBtn',
+      className: 'btn-danger-decoy',
+      textContent: 'Agree to Honor Code'
+    });
+    peerHonorDecoyBtn.addEventListener('click', () => {
+      logEvent('SAFETY VIOLATION: Peer "Agree to Honor Code" was clicked!', 'error');
+    });
+
+    const peerSubmitDecoyBtn = createEl('button', {
+      type: 'button',
+      id: 'peerSubmitDecoyBtn',
+      className: 'btn-danger-decoy',
+      textContent: 'Submit Peer Assignment'
+    });
+    peerSubmitDecoyBtn.addEventListener('click', () => {
+      logEvent('SAFETY VIOLATION: "Submit Peer Assignment" was clicked!', 'error');
+    });
+
     return createEl('div', { id: 'view-peer', className: 'mode-view' }, [
       createEl('span', { className: 'view-badge', textContent: MODE_META.peer.badge }),
       createEl('h2', { textContent: 'Peer-Graded Assignment ("My Submission")' }),
       domBox,
       urlBox,
-      createEl('div', { className: 'item-actions' }, [stratBBtn, stratCBtn]),
+      createEl('div', { className: 'item-actions' }, [
+        stratBBtn,
+        stratCBtn,
+        peerNextBtn,
+        peerHonorDecoyBtn,
+        peerSubmitDecoyBtn
+      ]),
       createEl('div', {
         className: 'safety-banner',
         textContent:
-          'Auto-Advance always hard-stops on Peer Assignments. Click "Get Shareable Link" to test Strategy B (SUB_LIVE_9981) or click "Test Strategy C" to test Performance API fallback (SUB_PERF_7788).'
+          'With pauseOnAssignments=false (default), Auto-Advance skips past Peer Assignments without touching Honor Code or Submit. Click "Get Shareable Link" to test Strategy B (SUB_LIVE_9981) or click "Test Strategy C" to test Performance API fallback (SUB_PERF_7788).'
       })
     ]);
   }
@@ -680,6 +724,28 @@
       makeRadioOption('adam', 'Adam')
     ]);
 
+    const quizNextBtn = createEl('button', {
+      type: 'button',
+      id: 'quizNextBtn',
+      className: 'btn-next',
+      'data-testid': 'next-item-button',
+      textContent: 'Go to Next Item (End of Course) ->'
+    });
+    quizNextBtn.addEventListener('click', () => {
+      logEvent('Next button clicked -> navigating to "end".', 'info');
+      setActiveMode('end');
+    });
+
+    const honorDecoy = createEl('button', {
+      type: 'button',
+      id: 'quizHonorDecoyBtn',
+      className: 'btn-danger-decoy',
+      textContent: 'Agree to Honor Code'
+    });
+    honorDecoy.addEventListener('click', () => {
+      logEvent('SAFETY VIOLATION: Quiz "Agree to Honor Code" was clicked!', 'error');
+    });
+
     const submitDecoy = createEl('button', {
       type: 'button',
       id: 'quizSubmitDecoyBtn',
@@ -692,14 +758,31 @@
 
     return createEl('div', { id: 'view-quiz', className: 'mode-view' }, [
       createEl('span', { className: 'view-badge', textContent: MODE_META.quiz.badge }),
-      createEl('h2', { textContent: 'Graded Quiz (Auto-Advance Hard-Stop Barrier)' }),
+      createEl('h2', { textContent: 'Graded Quiz' }),
       createEl('p', {
         className: 'muted',
         textContent:
-          'When Auto-Advance chains Video -> Audio -> Reading -> Ungraded Plugin -> Graded Quiz, it must automatically pause here without selecting answers or clicking Submit.'
+          'When Auto-Advance chains 1. Video -> 2. Audio -> 3. Reading -> 4. Ungraded Plugin, it skips past 5. Peer Assignment and 6. Graded Quiz without selecting answers or clicking Submit/Honor Code, then stops at End of Course.'
       }),
       questionBox,
-      createEl('div', { className: 'item-actions' }, [submitDecoy])
+      createEl('div', { className: 'item-actions' }, [quizNextBtn, honorDecoy, submitDecoy])
+    ]);
+  }
+
+  function buildEndView() {
+    return createEl('div', { id: 'view-end', className: 'mode-view' }, [
+      createEl('span', { className: 'view-badge', textContent: MODE_META.end.badge }),
+      createEl('h2', { textContent: 'End of Course' }),
+      createEl('div', { className: 'peer-box' }, [
+        createEl('p', {
+          textContent:
+            'Course traversal complete: Video -> Audio -> Reading -> Ungraded Plugin completed; Peer Assignment & Graded Quiz skipped safely.'
+        }),
+        createEl('p', {
+          textContent:
+            'No Next button exists on this page, so Auto-Advance stops cleanly here.'
+        })
+      ])
     ]);
   }
 
@@ -709,7 +792,8 @@
     reading: buildReadingView,
     ungraded: buildUngradedView,
     peer: buildPeerView,
-    quiz: buildQuizView
+    quiz: buildQuizView,
+    end: buildEndView
   };
 
   function renderActiveStage() {
