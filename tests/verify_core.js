@@ -4,8 +4,20 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const zlib = require('zlib');
 
 const ROOT = path.resolve(__dirname, '..');
+
+const CONTENT_SCRIPT_FILES = [
+  'content/dom_utils.js',
+  'content/extractors.js',
+  'content/injectors.js',
+  'content/dialogue_agent.js',
+  'content/peer_agent.js',
+  'content/archive_exporter.js',
+  'content/course_automator.js',
+  'content.js'
+];
 
 function readRepoFile(relPath) {
   return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
@@ -13,6 +25,15 @@ function readRepoFile(relPath) {
 
 function test(name, fn) {
   return { name, fn };
+}
+
+async function waitUntil(pred, timeoutMs) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (pred()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return pred();
 }
 
 // ============================================================================
@@ -279,6 +300,12 @@ function createMockDomEnv() {
       this._value = '';
       this.checked = false;
     }
+    get name() {
+      return this.getAttribute('name') || '';
+    }
+    set name(v) {
+      this.setAttribute('name', v);
+    }
     get type() {
       return (this.getAttribute('type') || 'text').toLowerCase();
     }
@@ -463,6 +490,11 @@ function createMockDomEnv() {
 
   const windowObj = {
     document,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Blob,
+    File,
     location: {
       get href() {
         return locHref;
@@ -581,9 +613,22 @@ function createMockDomEnv() {
             if (idx !== -1) listeners.splice(idx, 1);
           }
         },
-        async sendMessage(msg) {
-          if (runtimeHandler) return runtimeHandler(msg);
-          return { ok: false, error: 'No mock runtime handler' };
+        async sendMessage(msg, cb) {
+          const promise = runtimeHandler
+            ? Promise.resolve(runtimeHandler(msg))
+            : Promise.resolve({ ok: false, error: 'No mock runtime handler' });
+          if (typeof cb === 'function') {
+            promise.then(
+              (res) => cb(res),
+              (err) => {
+                windowObj.chrome.runtime.lastError = { message: err && err.message ? err.message : String(err) };
+                cb(undefined);
+                windowObj.chrome.runtime.lastError = null;
+              }
+            );
+            return undefined;
+          }
+          return promise;
         }
       }
     }
@@ -1197,15 +1242,9 @@ const tests = [
     assert.strictEqual(storageData.maxItemDelayMs, 6000);
     assert.strictEqual(storageData.maxApiCallsPerRun, 60);
 
-    // 7. manifest.json v5.0.0 contract + chrome.commands.onCommand 5-file fallback
+    // 7. manifest.json v5.0.0 contract + chrome.commands.onCommand 8-file fallback
     const manifest = JSON.parse(readRepoFile('manifest.json'));
-    const expectedContentScripts = [
-      'content/dom_utils.js',
-      'content/extractors.js',
-      'content/injectors.js',
-      'content/course_automator.js',
-      'content.js'
-    ];
+    const expectedContentScripts = CONTENT_SCRIPT_FILES.slice();
     assert.strictEqual(manifest.version, '5.0.0');
     assert.deepStrictEqual(manifest.content_scripts[0].js, expectedContentScripts);
     assert.deepStrictEqual(manifest.permissions, ['activeTab', 'storage', 'scripting', 'tabs', 'alarms']);
@@ -1530,6 +1569,108 @@ const tests = [
     assert.strictEqual(permDenyRes.ok, true);
     assert.strictEqual(permDenyRes.granted, false);
     assert.deepStrictEqual(Array.from(permissionRequests[1].origins), ['https://*/*']);
+
+    // 9f. GENERATE_AGENT_COMPLETION plain text, expectJson: true, Gemini selective failover & maxApiCallsPerRun budget cap
+    storageData.llmProvider = 'gemini';
+    storageData.geminiApiKey = 'AIzaPrimaryKey123';
+    storageData.geminiBackupApiKey = 'AIzaBackupKey456';
+    storageData.geminiModel = 'gemini-3.5-flash-lite';
+    storageData.maxApiCallsPerRun = 60;
+
+    // Plain text completion
+    let capturedAgentBody = null;
+    fetchImpl = async (_url, opts) => {
+      capturedAgentBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [{ content: { parts: [{ text: 'Thoughtful coach reply.' }] } }]
+          };
+        }
+      };
+    };
+    const agentTextRes = await sendBgMessage({
+      type: 'GENERATE_AGENT_COMPLETION',
+      systemPrompt: 'Act as a student.',
+      userPrompt: 'Respond to the coach.',
+      expectJson: false,
+      maxTokens: 250
+    });
+    assert.strictEqual(agentTextRes.ok, true);
+    assert.strictEqual(agentTextRes.text, 'Thoughtful coach reply.');
+    assert.strictEqual(agentTextRes.parsed, null);
+    assert.strictEqual(agentTextRes.provider, 'gemini');
+    assert.strictEqual(agentTextRes.model, 'gemini-3.5-flash-lite');
+    assert.strictEqual(capturedAgentBody.systemInstruction.parts[0].text, 'Act as a student.');
+    assert.strictEqual(capturedAgentBody.generationConfig.maxOutputTokens, 250);
+    assert.strictEqual(capturedAgentBody.generationConfig.responseMimeType, undefined);
+
+    // JSON completion + Gemini 429 failover to backup key
+    const agentFailoverUrls = [];
+    fetchImpl = async (url, opts) => {
+      agentFailoverUrls.push(url);
+      capturedAgentBody = JSON.parse(opts.body);
+      if (url.includes('AIzaPrimaryKey123')) {
+        return { ok: false, status: 429, async text() { return 'Rate limit'; } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [{ content: { parts: [{ text: '```json\n{"status":"ready","score":5}\n```' }] } }]
+          };
+        }
+      };
+    };
+    const agentJsonRes = await sendBgMessage({
+      type: 'GENERATE_AGENT_COMPLETION',
+      userPrompt: 'Return structured JSON.',
+      expectJson: true
+    });
+    assert.strictEqual(agentFailoverUrls.length, 2, 'GENERATE_AGENT_COMPLETION must fail over on HTTP 429');
+    assert.strictEqual(capturedAgentBody.generationConfig.responseMimeType, 'application/json');
+    assert.strictEqual(agentJsonRes.ok, true);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(agentJsonRes.parsed)), { status: 'ready', score: 5 });
+    assert.strictEqual(agentJsonRes.provider, 'gemini');
+    assert.strictEqual(agentJsonRes.model, 'gemini-3.5-flash-lite');
+
+    // Gemini HTTP 400 must fail fast without calling backup key
+    const agentFastFailUrls = [];
+    fetchImpl = async (url) => {
+      agentFastFailUrls.push(url);
+      return { ok: false, status: 400, async text() { return 'Invalid prompt'; } };
+    };
+    const agentBadReqRes = await sendBgMessage({
+      type: 'GENERATE_AGENT_COMPLETION',
+      userPrompt: 'Bad request test'
+    });
+    assert.strictEqual(agentBadReqRes.ok, false);
+    assert.strictEqual(agentFastFailUrls.length, 1, 'HTTP 400 must NOT fail over to backup key');
+
+    // Budget enforcement on active FSM session: blocks once maxApiCallsPerRun is reached
+    storageData.maxApiCallsPerRun = 10;
+    await sendBgMessage({ type: 'START_AUTOPILOT', mode: 'full_autopilot', tabId: 77 });
+    const agentSess = await fsm.getSession(77);
+    agentSess.apiCallsUsed = 10;
+    await fsm.saveSession(agentSess);
+
+    let agentBudgetFetchCalls = 0;
+    fetchImpl = async () => {
+      agentBudgetFetchCalls++;
+      return { ok: true, status: 200, async json() { return {}; } };
+    };
+    const agentBudgetRes = await sendBgMessage({
+      type: 'GENERATE_AGENT_COMPLETION',
+      userPrompt: 'Should be blocked by budget.',
+      tabId: 77
+    });
+    assert.strictEqual(agentBudgetRes.ok, false);
+    assert.strictEqual(agentBudgetRes.budgetExceeded, true);
+    assert.strictEqual(agentBudgetFetchCalls, 0, 'Budget-exhausted GENERATE_AGENT_COMPLETION must make 0 fetch calls');
+    assert.strictEqual((await fsm.getSession(77)).state, 'PAUSED');
   }),
 
   test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener and clearing Auto-Advance pill/observers without clobbering storage', async () => {
@@ -1539,13 +1680,7 @@ const tests = [
     env.window.navigation = null;
     vm.createContext(env.window);
 
-    const files = [
-      'content/dom_utils.js',
-      'content/extractors.js',
-      'content/injectors.js',
-      'content/course_automator.js',
-      'content.js'
-    ];
+    const files = CONTENT_SCRIPT_FILES;
 
     // Inject pass 1
     for (const f of files) {
@@ -1553,6 +1688,10 @@ const tests = [
     }
     assert.strictEqual(env.listeners.length, 1);
     assert.strictEqual(typeof env.window.__cqsCleanup, 'function');
+    assert.ok(env.window.CQS.dialogueAgent, 'dialogueAgent must be registered');
+    assert.ok(env.window.CQS.peerAgent, 'peerAgent must be registered');
+    assert.ok(env.window.CQS.archiveExporter, 'archiveExporter must be registered');
+    assert.ok(env.window.CQS.automator, 'automator must be registered');
 
     // Start Auto-Advance via IPC so #cqs-auto-pill, observer, and storage.autoAdvanceEnabled are active
     const setRes = await new Promise((resolve) => {
@@ -1589,13 +1728,7 @@ const tests = [
     const { document } = env;
     vm.createContext(env.window);
 
-    for (const f of [
-      'content/dom_utils.js',
-      'content/extractors.js',
-      'content/injectors.js',
-      'content/course_automator.js',
-      'content.js'
-    ]) {
+    for (const f of CONTENT_SCRIPT_FILES) {
       vm.runInContext(readRepoFile(f), env.window, { filename: f });
     }
 
@@ -1949,7 +2082,7 @@ const tests = [
     const { document } = env;
     vm.createContext(env.window);
 
-    for (const f of ['content/dom_utils.js', 'content/extractors.js', 'content/injectors.js', 'content.js']) {
+    for (const f of CONTENT_SCRIPT_FILES) {
       vm.runInContext(readRepoFile(f), env.window, { filename: f });
     }
 
@@ -2205,13 +2338,7 @@ const tests = [
     const { document } = env;
     vm.createContext(env.window);
 
-    const files = [
-      'content/dom_utils.js',
-      'content/extractors.js',
-      'content/injectors.js',
-      'content/course_automator.js',
-      'content.js'
-    ];
+    const files = CONTENT_SCRIPT_FILES;
     for (const f of files) {
       vm.runInContext(readRepoFile(f), env.window, { filename: f });
     }
@@ -2505,15 +2632,6 @@ const tests = [
     assert.strictEqual(midStatus.currentItemType, 'reading');
 
     // Wait for reading completion (400ms) + delay (1000ms) + SPA navigation & quiz pause (~500ms)
-    const waitUntil = async (pred, timeoutMs) => {
-      const start = Date.now();
-      while (Date.now() - start < timeoutMs) {
-        if (pred()) return true;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      return pred();
-    };
-
     const pausedAtQuiz = await waitUntil(
       () => env.storageData.autoAdvanceEnabled === false && nextBtn.clicked === 1,
       4000
@@ -3252,6 +3370,764 @@ const tests = [
     automator.cleanup();
     assert.strictEqual(env.activeObservers.size, 0, 'cleanup() must disconnect in-video quiz observer');
     assert.strictEqual(document.getElementById('cqs-auto-pill'), null, 'cleanup() must remove Auto-Advance pill');
+  }),
+
+  test('Section J: Phase 2 Agents (dialogue_agent, peer_agent, archive_exporter) + course_automator & content.js integration', async () => {
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+
+    // Provide DataTransfer supporting both file uploads (items.add/files) and clipboard drafts
+    env.window.DataTransfer = class MockDataTransfer {
+      constructor() {
+        const fileList = [];
+        this.files = fileList;
+        this.items = {
+          add(file) {
+            fileList.push(file);
+          }
+        };
+        this.data = new Map();
+      }
+      setData(t, v) {
+        this.data.set(t, v);
+      }
+      getData(t) {
+        return this.data.get(t) || '';
+      }
+    };
+
+    for (const f of CONTENT_SCRIPT_FILES) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+
+    const { dialogueAgent, peerAgent, archiveExporter, automator } = env.window.CQS;
+    const listener = env.listeners[0];
+    assert.ok(dialogueAgent, 'window.CQS.dialogueAgent must be registered');
+    assert.ok(peerAgent, 'window.CQS.peerAgent must be registered');
+    assert.ok(archiveExporter, 'window.CQS.archiveExporter must be registered');
+    assert.ok(automator, 'window.CQS.automator must be registered');
+
+    function sendIpc(msg) {
+      return new Promise((resolve) => {
+        let settled = false;
+        const isAsync = listener(msg, null, (res) => {
+          settled = true;
+          resolve(res);
+        });
+        if (!isAsync && !settled) {
+          resolve({ ok: false, error: 'Listener did not respond' });
+        }
+      });
+    }
+
+    function resetDom() {
+      for (const ch of document.body.childNodes.slice()) {
+        document.body.removeChild(ch);
+      }
+      env.setPerformanceEntries([]);
+    }
+
+    // ------------------------------------------------------------------
+    // J1. content/dialogue_agent.js — detection, text chat switch, Co-Pilot vs Full Autopilot, maxTurns, abort/cleanup, discussion
+    // ------------------------------------------------------------------
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/dialogue/d1/roleplay';
+    assert.strictEqual(dialogueAgent.isCoachDialoguePage(), false, 'No <main> must return false');
+
+    const dlgMain = document.createElement('main');
+    const dlgHeading = document.createElement('h1');
+    dlgHeading.textContent = 'Stakeholder Role-Play';
+    dlgMain.appendChild(dlgHeading);
+
+    const textModeBtn = document.createElement('button');
+    textModeBtn.textContent = 'Use text chat';
+    dlgMain.appendChild(textModeBtn);
+
+    const logBox = document.createElement('div');
+    logBox.setAttribute('role', 'log');
+    const coachMsg1 = document.createElement('div');
+    coachMsg1.setAttribute('data-testid', 'coach-message-1');
+    coachMsg1.textContent = 'Coach: What metric matters most here?';
+    logBox.appendChild(coachMsg1);
+    dlgMain.appendChild(logBox);
+
+    const chatInput = document.createElement('textarea');
+    chatInput.setAttribute('placeholder', 'Type your response');
+    dlgMain.appendChild(chatInput);
+
+    const sendBtn = document.createElement('button');
+    sendBtn.textContent = 'Send';
+    dlgMain.appendChild(sendBtn);
+    document.body.appendChild(dlgMain);
+
+    assert.strictEqual(dialogueAgent.isCoachDialoguePage(), true);
+    assert.strictEqual(dialogueAgent.isDiscussionPromptPage(), false);
+
+    // Co-Pilot mode (autoSend: false): switches to text chat, drafts reply, never clicks Send
+    let agentCallCount = 0;
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        agentCallCount++;
+        return { ok: true, text: `Turn ${agentCallCount}: Focus on recall for safety-critical predictions.` };
+      }
+      return { ok: false };
+    });
+
+    const copilotDlgRes = await dialogueAgent.runCoachDialogue({ autoSend: false });
+    assert.strictEqual(copilotDlgRes.ok, true);
+    assert.strictEqual(copilotDlgRes.status, 'drafted');
+    assert.strictEqual(textModeBtn.clicked, 1, 'selectTextChatMode() must click Use text chat button');
+    assert.ok(chatInput.value.includes('Turn 1:'));
+    assert.strictEqual(sendBtn.clicked || 0, 0, 'Co-Pilot must NEVER click Send');
+
+    // Full Autopilot mode (autoSend: true): paced multi-turn completion via MutationObserver
+    let sendTurnCounter = 0;
+    sendBtn.addEventListener('click', () => {
+      sendTurnCounter++;
+      setTimeout(() => {
+        if (sendTurnCounter === 1) {
+          const coachMsg2 = document.createElement('div');
+          coachMsg2.setAttribute('data-testid', 'coach-message-2');
+          coachMsg2.textContent = 'Coach: Good, now explain precision tradeoff.';
+          logBox.appendChild(coachMsg2);
+        } else {
+          const doneBanner = document.createElement('div');
+          doneBanner.setAttribute('role', 'status');
+          doneBanner.textContent = 'All tasks completed';
+          dlgMain.appendChild(doneBanner);
+        }
+        for (const obs of Array.from(env.activeObservers)) {
+          obs.cb([]);
+        }
+      }, 10);
+    });
+
+    const autoDlgRes = await dialogueAgent.runCoachDialogue({
+      autoSend: true,
+      maxTurns: 5,
+      paceDelayMs: 0,
+      replyTimeoutMs: 500
+    });
+    assert.strictEqual(autoDlgRes.ok, true);
+    assert.strictEqual(autoDlgRes.status, 'completed');
+    assert.strictEqual(autoDlgRes.turnsUsed, 2);
+    assert.strictEqual(sendBtn.clicked, 2);
+
+    // maxTurns enforcement when completion banner never appears
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/dialogue/d2/practice';
+    const maxMain = document.createElement('main');
+    const maxInput = document.createElement('textarea');
+    const maxSend = document.createElement('button');
+    maxSend.textContent = 'Send';
+    const maxLog = document.createElement('div');
+    maxSend.addEventListener('click', () => {
+      setTimeout(() => {
+        const reply = document.createElement('div');
+        reply.setAttribute('data-testid', 'coach-message-next');
+        reply.textContent = 'Coach: Continue.';
+        maxLog.appendChild(reply);
+        for (const obs of Array.from(env.activeObservers)) {
+          obs.cb([]);
+        }
+      }, 10);
+    });
+    maxMain.appendChild(maxLog);
+    maxMain.appendChild(maxInput);
+    maxMain.appendChild(maxSend);
+    document.body.appendChild(maxMain);
+
+    const maxTurnsRes = await dialogueAgent.runCoachDialogue({
+      autoSend: true,
+      maxTurns: 2,
+      paceDelayMs: 0,
+      replyTimeoutMs: 500
+    });
+    assert.strictEqual(maxTurnsRes.ok, true);
+    assert.strictEqual(maxTurnsRes.status, 'max_turns_reached');
+    assert.strictEqual(maxTurnsRes.turnsUsed, 2);
+
+    // abort() / cleanup() cancels active run cleanly
+    env.setRuntimeHandler(
+      () => new Promise((resolve) => setTimeout(() => resolve({ ok: true, text: 'Late reply' }), 25))
+    );
+    const abortedPromise = dialogueAgent.runCoachDialogue({ autoSend: true, maxTurns: 3, paceDelayMs: 0 });
+    await new Promise((r) => setTimeout(r, 5));
+    dialogueAgent.abort();
+    const abortedRes = await abortedPromise;
+    assert.strictEqual(abortedRes.ok, false);
+    assert.strictEqual(abortedRes.aborted, true);
+    assert.strictEqual(abortedRes.status, 'aborted');
+    dialogueAgent.cleanup();
+    assert.strictEqual(env.activeObservers.size, 0);
+
+    // Discussion Prompt: Mark as completed (no composer) -> completed
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/discussionPrompt/disc1/reflect';
+    const discMarkMain = document.createElement('main');
+    const discPromptP = document.createElement('p');
+    discPromptP.textContent = 'Reflect on overfitting in real-world deployments.';
+    const discMarkBtn = document.createElement('button');
+    discMarkBtn.textContent = 'Mark as completed';
+    discMarkMain.appendChild(discPromptP);
+    discMarkMain.appendChild(discMarkBtn);
+    document.body.appendChild(discMarkMain);
+
+    assert.strictEqual(dialogueAgent.isDiscussionPromptPage(), true);
+    const discMarkRes = await dialogueAgent.runDiscussionPrompt({ autoPost: false });
+    assert.strictEqual(discMarkRes.ok, true);
+    assert.strictEqual(discMarkRes.status, 'completed');
+    assert.strictEqual(discMarkBtn.clicked, 1);
+
+    // Discussion Prompt: composer present -> autoPost: false drafts without clicking Post; autoPost: true posts
+    resetDom();
+    const discPostMain = document.createElement('main');
+    const discH1 = document.createElement('h1');
+    discH1.textContent = 'Ethics Discussion';
+    const discP = document.createElement('p');
+    discP.textContent = 'Discuss dataset bias mitigation strategies in production.';
+    const discTextarea = document.createElement('textarea');
+    const discPostBtn = document.createElement('button');
+    discPostBtn.textContent = 'Post';
+    discPostMain.appendChild(discH1);
+    discPostMain.appendChild(discP);
+    discPostMain.appendChild(discTextarea);
+    discPostMain.appendChild(discPostBtn);
+    document.body.appendChild(discPostMain);
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, text: 'Stratified auditing and representative sampling reduce dataset bias.' };
+      }
+      return { ok: false };
+    });
+
+    const discDraftRes = await dialogueAgent.runDiscussionPrompt({ autoPost: false });
+    assert.strictEqual(discDraftRes.ok, true);
+    assert.strictEqual(discDraftRes.status, 'drafted');
+    assert.ok(discTextarea.value.includes('Stratified auditing'));
+    assert.strictEqual(discPostBtn.clicked || 0, 0, 'autoPost: false must NOT click Post');
+
+    const discAutoPostRes = await dialogueAgent.runDiscussionPrompt({
+      autoPost: true,
+      paceDelayMs: 0,
+      postConfirmDelayMs: 0
+    });
+    assert.strictEqual(discAutoPostRes.ok, true);
+    assert.strictEqual(discAutoPostRes.status, 'posted');
+    assert.strictEqual(discPostBtn.clicked, 1, 'autoPost: true must click Post');
+
+    // ------------------------------------------------------------------
+    // J2. content/peer_agent.js — getCleanUrl, attachments, submission & review flows
+    // ------------------------------------------------------------------
+    const dirtyUrl =
+      'http://www.coursera.org/learn/ml/peer/item1/proj?tab=review&submissionId=42&utm_source=mail&utm_medium=cpc&fbclid=fb1&gclid=g1&trk=t1&trkCampaign=c1&ref=home&source=share';
+    const cleanedUrl = peerAgent.getCleanUrl(dirtyUrl);
+    assert.strictEqual(
+      cleanedUrl,
+      'https://www.coursera.org/learn/ml/peer/item1/proj?tab=review&submissionId=42',
+      'getCleanUrl() must upgrade to HTTPS, strip tracking params, and preserve functional params'
+    );
+
+    // generateAttachmentFile() for .txt, .md, .py, and pure-JS .pdf
+    const txtFile = peerAgent.generateAttachmentFile({ filename: 'notes.txt', content: 'Plain text notes' });
+    assert.strictEqual(txtFile.name, 'notes.txt');
+    assert.ok(txtFile.type.includes('text/plain'));
+    assert.strictEqual(await txtFile.text(), 'Plain text notes');
+
+    const mdFile = peerAgent.generateAttachmentFile({ filename: 'summary.md', content: '# Summary\nDone' });
+    assert.strictEqual(mdFile.name, 'summary.md');
+    assert.ok(mdFile.type.includes('text/markdown'));
+    assert.strictEqual(await mdFile.text(), '# Summary\nDone');
+
+    const pyFile = peerAgent.generateAttachmentFile({ filename: 'solution.py', content: 'def solve():\n    return 42\n' });
+    assert.strictEqual(pyFile.name, 'solution.py');
+    assert.ok(pyFile.type.includes('python'));
+    assert.ok((await pyFile.text()).includes('return 42'));
+
+    const pdfFile = peerAgent.generateAttachmentFile({ filename: 'report.pdf', content: 'Coursera Capstone Report (ASCII)' });
+    assert.strictEqual(pdfFile.name, 'report.pdf');
+    assert.strictEqual(pdfFile.type, 'application/pdf');
+    const pdfRaw = Buffer.from(await pdfFile.arrayBuffer()).toString('latin1');
+    assert.ok(pdfRaw.startsWith('%PDF-1.4\n'), 'PDF must start with %PDF-1.4');
+    assert.ok(pdfRaw.includes('\nxref\n'), 'PDF must contain xref table');
+    assert.ok(pdfRaw.includes('\ntrailer\n'), 'PDF must contain trailer');
+    assert.ok(pdfRaw.includes('\nstartxref\n'), 'PDF must contain startxref');
+    assert.ok(pdfRaw.endsWith('%%EOF'), 'PDF must end with %%EOF');
+
+    // attachFileToInput() populates input.files and dispatches input + change
+    const attachInput = document.createElement('input');
+    attachInput.type = 'file';
+    const attachRes = peerAgent.attachFileToInput(attachInput, pdfFile);
+    assert.strictEqual(attachRes.ok, true);
+    assert.strictEqual(attachInput.files.length, 1);
+    assert.strictEqual(attachInput.files[0].name, 'report.pdf');
+    assert.ok(attachInput.events.includes('input'), 'attachFileToInput must dispatch input event');
+    assert.ok(attachInput.events.includes('change'), 'attachFileToInput must dispatch change event');
+
+    // runPeerSubmission(): Co-Pilot (autoSubmit: false) drafts vs Full Autopilot (autoSubmit: true) submits
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/p1/capstone/submit?utm_source=email';
+    const peerSubMain = document.createElement('main');
+    const peerTitle = document.createElement('h1');
+    peerTitle.textContent = 'Capstone Peer Submission';
+    const peerPromptInput = document.createElement('textarea');
+    peerPromptInput.setAttribute('aria-label', 'Project Summary');
+    const peerFileInput = document.createElement('input');
+    peerFileInput.type = 'file';
+    peerFileInput.setAttribute('accept', '.pdf');
+    const honorCb = document.createElement('input');
+    honorCb.type = 'checkbox';
+    honorCb.setAttribute('aria-label', 'Honor Code agreement');
+    const honorName = document.createElement('input');
+    honorName.type = 'text';
+    honorName.setAttribute('aria-label', 'Type your full name for Honor Code');
+    const peerSubmitBtn = document.createElement('button');
+    peerSubmitBtn.textContent = 'Submit';
+    peerSubMain.appendChild(peerTitle);
+    peerSubMain.appendChild(peerPromptInput);
+    peerSubMain.appendChild(peerFileInput);
+    peerSubMain.appendChild(honorCb);
+    peerSubMain.appendChild(honorName);
+    peerSubMain.appendChild(peerSubmitBtn);
+    document.body.appendChild(peerSubMain);
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return {
+          ok: true,
+          parsed: {
+            textResponses: [{ fieldIndex: 0, value: 'End-to-end ML pipeline analysis.' }],
+            attachments: [{ fileIndex: 0, filename: 'capstone.pdf', extension: '.pdf', content: 'Capstone findings.' }]
+          }
+        };
+      }
+      return { ok: false };
+    });
+
+    const peerDraftRes = await peerAgent.runPeerSubmission({ autoSubmit: false });
+    assert.strictEqual(peerDraftRes.ok, true);
+    assert.strictEqual(peerDraftRes.status, 'drafted');
+    assert.strictEqual(peerDraftRes.filledTextCount, 1);
+    assert.deepStrictEqual(Array.from(peerDraftRes.attachedFiles), ['capstone.pdf']);
+    assert.strictEqual(peerPromptInput.value, 'End-to-end ML pipeline analysis.');
+    assert.strictEqual(peerFileInput.files.length, 1);
+    assert.strictEqual(honorCb.checked, false, 'autoSubmit: false must NOT check Honor Code');
+    assert.strictEqual(peerSubmitBtn.clicked || 0, 0, 'autoSubmit: false must NOT click Submit');
+    assert.ok(!peerDraftRes.shareUrl.includes('utm_source'), 'shareUrl must be cleaned');
+
+    const peerAutoSubmitRes = await peerAgent.runPeerSubmission({
+      autoSubmit: true,
+      paceDelayMs: 0,
+      confirmDelayMs: 0,
+      learnerName: 'Ada Lovelace'
+    });
+    assert.strictEqual(peerAutoSubmitRes.ok, true);
+    assert.strictEqual(peerAutoSubmitRes.status, 'submitted');
+    assert.strictEqual(honorCb.checked, true, 'autoSubmit: true must check Honor Code');
+    assert.strictEqual(honorName.value, 'Ada Lovelace');
+    assert.strictEqual(peerSubmitBtn.clicked, 1, 'autoSubmit: true must click Submit');
+
+    // runPeerReviews(): rubric radios + feedback box (drafted vs submitted)
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/p1/capstone/give-feedback';
+    const revMain = document.createElement('main');
+    const subArticle = document.createElement('article');
+    subArticle.textContent = 'Peer submission explains cross-validation clearly.';
+    const fieldset = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = 'Clarity of explanation';
+    fieldset.appendChild(legend);
+    const revRadios = ['Needs work', 'Good', 'Excellent'].map((lblText, idx) => {
+      const r = document.createElement('input');
+      r.type = 'radio';
+      r.name = 'criterion_0';
+      r.setAttribute('aria-label', lblText);
+      r.value = String(idx);
+      fieldset.appendChild(r);
+      return r;
+    });
+    const revFeedback = document.createElement('textarea');
+    revFeedback.setAttribute('aria-label', 'Constructive feedback');
+    const revSubmitBtn = document.createElement('button');
+    revSubmitBtn.textContent = 'Submit review';
+    revMain.appendChild(subArticle);
+    revMain.appendChild(fieldset);
+    revMain.appendChild(revFeedback);
+    revMain.appendChild(revSubmitBtn);
+    document.body.appendChild(revMain);
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return {
+          ok: true,
+          parsed: {
+            selections: [{ criterionIndex: 0, optionIndex: 2 }],
+            feedbacks: [{ fieldIndex: 0, text: 'Well-structured cross-validation explanation.' }]
+          }
+        };
+      }
+      return { ok: false };
+    });
+
+    const revDraftRes = await peerAgent.runPeerReviews({ autoSubmit: false });
+    assert.strictEqual(revDraftRes.ok, true);
+    assert.strictEqual(revDraftRes.status, 'drafted');
+    assert.strictEqual(revRadios[2].checked, true);
+    assert.strictEqual(revFeedback.value, 'Well-structured cross-validation explanation.');
+    assert.strictEqual(revSubmitBtn.clicked || 0, 0);
+
+    const revAutoRes = await peerAgent.runPeerReviews({
+      autoSubmit: true,
+      reviewCount: 1,
+      paceDelayMs: 0
+    });
+    assert.strictEqual(revAutoRes.ok, true);
+    assert.strictEqual(revAutoRes.status, 'completed');
+    assert.strictEqual(revAutoRes.reviewsCompleted, 1);
+    assert.strictEqual(revSubmitBtn.clicked, 1);
+
+    // ------------------------------------------------------------------
+    // J3. content/archive_exporter.js — STORE ZIP binary format, CRC-32, DOM scraping & exportArchiveVault()
+    // ------------------------------------------------------------------
+    const utf8Text = 'Coursera Archive café 🚀\nLine 2';
+    const zipBlob = archiveExporter.buildZipBlob([
+      { name: 'notes/readme.txt', content: utf8Text }
+    ]);
+    const zipBuf = Buffer.from(await zipBlob.arrayBuffer());
+
+    // Local File Header (PK\x03\x04)
+    assert.strictEqual(zipBuf.readUInt32LE(0), 0x04034b50, 'ZIP must start with PK\\x03\\x04 local header');
+    assert.strictEqual(zipBuf.readUInt16LE(8), 0, 'ZIP compression method must be 0 (STORE)');
+    const expectedCrc = zlib.crc32(Buffer.from(utf8Text, 'utf8')) >>> 0;
+    const expectedBytes = Buffer.from(utf8Text, 'utf8');
+    assert.strictEqual(zipBuf.readUInt32LE(14), expectedCrc, 'Local header CRC-32 must match UTF-8 bytes');
+    assert.strictEqual(zipBuf.readUInt32LE(18), expectedBytes.length, 'Compressed size must match UTF-8 byte length');
+    assert.strictEqual(zipBuf.readUInt32LE(22), expectedBytes.length, 'Uncompressed size must match UTF-8 byte length');
+    const nameLen = zipBuf.readUInt16LE(26);
+    assert.strictEqual(zipBuf.subarray(30, 30 + nameLen).toString('utf8'), 'notes/readme.txt');
+    const dataStart = 30 + nameLen;
+    assert.strictEqual(zipBuf.subarray(dataStart, dataStart + expectedBytes.length).toString('utf8'), utf8Text);
+
+    // Central Directory Header (PK\x01\x02)
+    const cdOffset = dataStart + expectedBytes.length;
+    assert.strictEqual(zipBuf.readUInt32LE(cdOffset), 0x02014b50, 'Central directory must have PK\\x01\\x02 signature');
+    assert.strictEqual(zipBuf.readUInt32LE(cdOffset + 16), expectedCrc, 'Central dir CRC-32 must match');
+    assert.strictEqual(zipBuf.readUInt32LE(cdOffset + 42), 0, 'Central dir local header offset must be 0');
+
+    // End of Central Directory (PK\x05\x06)
+    const eocdOffset = zipBuf.length - 22;
+    assert.strictEqual(zipBuf.readUInt32LE(eocdOffset), 0x06054b50, 'EOCD must have PK\\x05\\x06 signature');
+    assert.strictEqual(zipBuf.readUInt16LE(eocdOffset + 8), 1, 'EOCD disk entry count must be 1');
+    assert.strictEqual(zipBuf.readUInt16LE(eocdOffset + 10), 1, 'EOCD total entry count must be 1');
+    assert.strictEqual(zipBuf.readUInt32LE(eocdOffset + 16), cdOffset, 'EOCD central dir offset must match');
+
+    // collectCourseArtifacts() & exportArchiveVault()
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/deep-learning/lecture/lec1/intro?utm_source=nav';
+    document.title = 'Intro Lecture - Coursera';
+    const navOutline = document.createElement('nav');
+    navOutline.setAttribute('aria-label', 'Course Outline');
+    const modH2 = document.createElement('h2');
+    modH2.textContent = 'Module 1: Foundations';
+    const itemA = document.createElement('a');
+    itemA.textContent = 'Intro Lecture';
+    navOutline.appendChild(modH2);
+    navOutline.appendChild(itemA);
+    document.body.appendChild(navOutline);
+
+    const artMain = document.createElement('main');
+    const artH1 = document.createElement('h1');
+    artH1.textContent = 'Neural Networks Overview';
+    const artP = document.createElement('p');
+    artP.textContent = 'Backpropagation computes gradients efficiently.';
+    const artLink = document.createElement('a');
+    artLink.setAttribute('href', 'https://example.org/paper?utm_campaign=ml&id=7');
+    artLink.textContent = 'Reference Paper';
+    artMain.appendChild(artH1);
+    artMain.appendChild(artP);
+    artMain.appendChild(artLink);
+    document.body.appendChild(artMain);
+
+    const artifacts = archiveExporter.collectCourseArtifacts();
+    assert.deepStrictEqual(
+      Array.from(artifacts, (a) => a.name),
+      ['00_metadata.json', '01_course_outline.md', '02_current_item_notes.md', '03_resources_links.md']
+    );
+    const metaParsed = JSON.parse(artifacts[0].content);
+    assert.strictEqual(metaParsed.url, 'https://www.coursera.org/learn/deep-learning/lecture/lec1/intro');
+    assert.strictEqual(metaParsed.itemType, 'lecture');
+    assert.ok(artifacts[1].content.includes('Module 1: Foundations'));
+    assert.ok(artifacts[2].content.includes('Backpropagation computes gradients efficiently.'));
+    assert.ok(artifacts[3].content.includes('https://example.org/paper?id=7'));
+
+    const dryExportRes = archiveExporter.exportArchiveVault({ dryRun: true });
+    assert.strictEqual(dryExportRes.ok, true);
+    assert.ok(dryExportRes.filename.startsWith('coursera-archive-deep-learning-'));
+    assert.ok(dryExportRes.filename.endsWith('.zip'));
+    assert.strictEqual(dryExportRes.fileCount, 4);
+    assert.ok(dryExportRes.byteLength > 200);
+
+    // Non-dryRun export exercises createObjectURL + anchor download + cleanup() revokeObjectURL
+    const origCreateObjectURL = env.window.URL.createObjectURL;
+    const origRevokeObjectURL = env.window.URL.revokeObjectURL;
+    let createdBlobUrls = 0;
+    let revokedBlobUrls = 0;
+    env.window.URL.createObjectURL = () => {
+      createdBlobUrls++;
+      return `blob:mock-${createdBlobUrls}`;
+    };
+    env.window.URL.revokeObjectURL = () => {
+      revokedBlobUrls++;
+    };
+    const realExportRes = archiveExporter.exportArchiveVault();
+    assert.strictEqual(realExportRes.ok, true);
+    assert.strictEqual(createdBlobUrls, 1);
+    archiveExporter.cleanup();
+    assert.strictEqual(revokedBlobUrls, 1);
+    env.window.URL.createObjectURL = origCreateObjectURL;
+    env.window.URL.revokeObjectURL = origRevokeObjectURL;
+
+    // ------------------------------------------------------------------
+    // J4. course_automator.js + content.js Phase 2 integration
+    // ------------------------------------------------------------------
+    // Item classification: /dialogue/ -> coach_dialogue, /discussionPrompt/ -> discussion
+    resetDom();
+    const clsMain = document.createElement('main');
+    document.body.appendChild(clsMain);
+    env.window.location.href = 'https://www.coursera.org/learn/ml/dialogue/d9/coach';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'coach_dialogue');
+    env.window.location.href = 'https://www.coursera.org/learn/ml/discussionPrompt/dp9/forum';
+    assert.strictEqual(automator.detectCurrentCourseItem().itemType, 'discussion');
+
+    // getShareableLink() strips tracking params via peerAgent.getCleanUrl
+    env.window.location.href =
+      'https://www.coursera.org/learn/ml/peer/p1/proj/review/SUB_CLEAN?utm_source=share&fbclid=abc';
+    const cleanShareRes = automator.getShareableLink();
+    assert.strictEqual(cleanShareRes.ok, true);
+    assert.strictEqual(cleanShareRes.url, 'https://www.coursera.org/learn/ml/peer/p1/proj/review/SUB_CLEAN');
+
+    // content.js IPC handlers: RUN_DIALOGUE_AGENT, RUN_PEER_AGENT, EXPORT_ARCHIVE_VAULT
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/dialogue/d3/coach';
+    const ipcDlgMain = document.createElement('main');
+    const ipcDlgInput = document.createElement('textarea');
+    const ipcDlgSend = document.createElement('button');
+    ipcDlgSend.textContent = 'Send';
+    ipcDlgMain.appendChild(ipcDlgInput);
+    ipcDlgMain.appendChild(ipcDlgSend);
+    document.body.appendChild(ipcDlgMain);
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, text: 'IPC dialogue draft.' };
+      }
+      return { ok: true };
+    });
+    const ipcDlgRes = await sendIpc({ type: 'RUN_DIALOGUE_AGENT', itemType: 'coach_dialogue', autoSend: false });
+    assert.strictEqual(ipcDlgRes.ok, true);
+    assert.strictEqual(ipcDlgRes.status, 'drafted');
+    assert.strictEqual(ipcDlgSend.clicked || 0, 0);
+
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/p3/proj/submit';
+    const ipcPeerMain = document.createElement('main');
+    const ipcPeerTa = document.createElement('textarea');
+    const ipcPeerSubmit = document.createElement('button');
+    ipcPeerSubmit.textContent = 'Submit';
+    ipcPeerMain.appendChild(ipcPeerTa);
+    ipcPeerMain.appendChild(ipcPeerSubmit);
+    document.body.appendChild(ipcPeerMain);
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, parsed: { textResponses: [{ fieldIndex: 0, value: 'IPC peer draft.' }] } };
+      }
+      return { ok: true };
+    });
+    const ipcPeerRes = await sendIpc({ type: 'RUN_PEER_AGENT', mode: 'submit', autoSubmit: false });
+    assert.strictEqual(ipcPeerRes.ok, true);
+    assert.strictEqual(ipcPeerRes.status, 'drafted');
+    assert.strictEqual(ipcPeerSubmit.clicked || 0, 0);
+
+    const ipcArchiveRes = await sendIpc({ type: 'EXPORT_ARCHIVE_VAULT', dryRun: true });
+    assert.strictEqual(ipcArchiveRes.ok, true);
+    assert.strictEqual(ipcArchiveRes.fileCount, 4);
+    assert.ok(ipcArchiveRes.byteLength > 0);
+    archiveExporter.cleanup();
+
+    // Co-Pilot vs Full Autopilot delegation in completeCurrentItem() / runAutoAdvanceStep()
+    // 1) Co-Pilot mode never auto-sends coach_dialogue, never auto-posts discussion, never auto-submits peer_assignment
+    Object.assign(env.storageData, {
+      autopilotMode: 'copilot',
+      automateCoachDialogues: true,
+      automateDiscussions: true,
+      automatePeerAssignments: true,
+      pauseOnAssignments: true,
+      autoAdvanceEnabled: false
+    });
+
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/dialogue/d4/coach';
+    const cpDlgMain = document.createElement('main');
+    const cpDlgTa = document.createElement('textarea');
+    const cpDlgSend = document.createElement('button');
+    cpDlgSend.textContent = 'Send';
+    cpDlgMain.appendChild(cpDlgTa);
+    cpDlgMain.appendChild(cpDlgSend);
+    document.body.appendChild(cpDlgMain);
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, text: 'Co-Pilot dialogue draft.' };
+      }
+      return { ok: true };
+    });
+
+    const cpDlgComplete = await automator.completeCurrentItem();
+    assert.strictEqual(cpDlgComplete.ok, true);
+    assert.strictEqual(cpDlgComplete.status, 'drafted');
+    assert.strictEqual(cpDlgSend.clicked || 0, 0, 'Co-Pilot completeCurrentItem must never click Send');
+
+    const cpDlgAutoStep = await automator.completeCurrentItem({ fromAutoAdvance: true });
+    assert.strictEqual(cpDlgAutoStep.ok, false);
+    assert.strictEqual(cpDlgAutoStep.status, 'paused');
+    assert.strictEqual(cpDlgSend.clicked || 0, 0, 'Co-Pilot Auto-Advance must pause without sending');
+
+    // Co-Pilot Auto-Advance via runAutoAdvanceStep() pauses on coach_dialogue without sending
+    await sendIpc({ type: 'SET_AUTO_ADVANCE', enabled: true });
+    const pausedStep = await waitUntil(() => env.storageData.autoAdvanceEnabled === false, 2000);
+    assert.strictEqual(pausedStep, true, 'Co-Pilot runAutoAdvanceStep() must pause on coach_dialogue');
+    assert.strictEqual(cpDlgSend.clicked || 0, 0, 'Co-Pilot runAutoAdvanceStep() must NEVER click Send');
+
+    // Co-Pilot discussion & peer_assignment
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/discussionPrompt/dp4/forum';
+    const cpDiscMain = document.createElement('main');
+    const cpDiscTa = document.createElement('textarea');
+    const cpDiscPost = document.createElement('button');
+    cpDiscPost.textContent = 'Post';
+    cpDiscMain.appendChild(cpDiscTa);
+    cpDiscMain.appendChild(cpDiscPost);
+    document.body.appendChild(cpDiscMain);
+
+    const cpDiscComplete = await automator.completeCurrentItem();
+    assert.strictEqual(cpDiscComplete.ok, true);
+    assert.strictEqual(cpDiscComplete.status, 'drafted');
+    assert.strictEqual(cpDiscPost.clicked || 0, 0, 'Co-Pilot completeCurrentItem must never click Post');
+
+    const cpDiscAutoStep = await automator.completeCurrentItem({ fromAutoAdvance: true });
+    assert.strictEqual(cpDiscAutoStep.ok, false);
+    assert.strictEqual(cpDiscAutoStep.status, 'paused');
+    assert.strictEqual(cpDiscPost.clicked || 0, 0);
+
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/p4/proj/submit';
+    const cpPeerMain = document.createElement('main');
+    const cpPeerTa = document.createElement('textarea');
+    const cpPeerSubmit = document.createElement('button');
+    cpPeerSubmit.textContent = 'Submit';
+    cpPeerMain.appendChild(cpPeerTa);
+    cpPeerMain.appendChild(cpPeerSubmit);
+    document.body.appendChild(cpPeerMain);
+
+    const cpPeerComplete = await automator.completeCurrentItem();
+    assert.strictEqual(cpPeerComplete.ok, false);
+    assert.strictEqual(cpPeerComplete.status, 'paused');
+    assert.strictEqual(cpPeerSubmit.clicked || 0, 0, 'Co-Pilot must NEVER submit peer_assignment');
+
+    // 2) Full Autopilot mode delegates with autoSend/autoPost/autoSubmit = true and reports FSM_STEP_REPORT
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateCoachDialogues: true,
+      automateDiscussions: true,
+      automatePeerAssignments: true
+    });
+
+    const fsmEvents = [];
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'FSM_STEP_REPORT' && msg.report) {
+        fsmEvents.push(msg.report.event);
+        return { ok: true, nextAction: 'ADVANCE_NEXT' };
+      }
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return {
+          ok: true,
+          text: 'Autopilot phase 2 response.',
+          parsed: { textResponses: [{ fieldIndex: 0, value: 'Autopilot peer response.' }] }
+        };
+      }
+      return { ok: true };
+    });
+
+    // Full Autopilot coach_dialogue
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/dialogue/d5/coach';
+    const faDlgMain = document.createElement('main');
+    const faDlgTa = document.createElement('textarea');
+    const faDlgSend = document.createElement('button');
+    faDlgSend.textContent = 'Send';
+    faDlgSend.addEventListener('click', () => {
+      setTimeout(() => {
+        const done = document.createElement('div');
+        done.setAttribute('role', 'status');
+        done.textContent = 'Dialogue completed';
+        faDlgMain.appendChild(done);
+        for (const obs of Array.from(env.activeObservers)) {
+          obs.cb([]);
+        }
+      }, 10);
+    });
+    faDlgMain.appendChild(faDlgTa);
+    faDlgMain.appendChild(faDlgSend);
+    document.body.appendChild(faDlgMain);
+
+    const faDlgRes = await automator.completeCurrentItem();
+    assert.strictEqual(faDlgRes.ok, true);
+    assert.strictEqual(faDlgRes.status, 'completed');
+    assert.strictEqual(faDlgSend.clicked, 1);
+
+    // Full Autopilot discussion
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/discussionPrompt/dp5/forum';
+    const faDiscMain = document.createElement('main');
+    const faDiscTa = document.createElement('textarea');
+    const faDiscPost = document.createElement('button');
+    faDiscPost.textContent = 'Post';
+    faDiscMain.appendChild(faDiscTa);
+    faDiscMain.appendChild(faDiscPost);
+    document.body.appendChild(faDiscMain);
+
+    const faDiscRes = await automator.completeCurrentItem();
+    assert.strictEqual(faDiscRes.ok, true);
+    assert.strictEqual(faDiscRes.status, 'posted');
+    assert.strictEqual(faDiscPost.clicked, 1);
+
+    // Full Autopilot peer_assignment
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/ml/peer/p5/proj/submit';
+    const faPeerMain = document.createElement('main');
+    const faPeerTa = document.createElement('textarea');
+    const faPeerSubmit = document.createElement('button');
+    faPeerSubmit.textContent = 'Submit';
+    faPeerMain.appendChild(faPeerTa);
+    faPeerMain.appendChild(faPeerSubmit);
+    document.body.appendChild(faPeerMain);
+
+    const faPeerRes = await automator.completeCurrentItem();
+    assert.strictEqual(faPeerRes.ok, true);
+    assert.strictEqual(faPeerRes.status, 'submitted');
+    assert.strictEqual(faPeerSubmit.clicked, 1);
+
+    assert.ok(fsmEvents.includes('DIALOGUE_COMPLETED'), 'Full Autopilot must report DIALOGUE_COMPLETED');
+    assert.ok(fsmEvents.includes('DISCUSSION_COMPLETED'), 'Full Autopilot must report DISCUSSION_COMPLETED');
+    assert.ok(fsmEvents.includes('PEER_COMPLETED'), 'Full Autopilot must report PEER_COMPLETED');
+
+    automator.cleanup();
+    dialogueAgent.cleanup();
+    peerAgent.cleanup();
+    archiveExporter.cleanup();
   })
 ];
 

@@ -156,7 +156,7 @@ async function run() {
   }
   console.log(`PASS: All ${optionsJsIds.length} DOM IDs and ${optionsDataTargets.length} data-target attributes exist in options.html.`);
 
-  // 2. Verify Forbidden Patterns Scan across all 14 extension JS and HTML files
+  // 2. Verify Forbidden Patterns Scan across all 17 extension JS and HTML files
   const scanFiles = [
     'defaults.js',
     'background.js',
@@ -166,6 +166,9 @@ async function run() {
     'content/dom_utils.js',
     'content/extractors.js',
     'content/injectors.js',
+    'content/dialogue_agent.js',
+    'content/peer_agent.js',
+    'content/archive_exporter.js',
     'content/course_automator.js',
     'content.js',
     'popup.js',
@@ -173,6 +176,7 @@ async function run() {
     'popup.html',
     'options.html'
   ];
+  assert.strictEqual(scanFiles.length, 17, 'Expected 17 runtime JS/HTML files in security scan');
   const forbidden = [
     { name: '.innerHTML', re: /\.innerHTML\b/ },
     { name: '.outerHTML', re: /\.outerHTML\b/ },
@@ -376,13 +380,28 @@ async function run() {
 
   const { isCourseraUrl, CONTENT_SCRIPT_FILES } = popupContext.window.CQS_POPUP;
 
-  // Check exact match with manifest.json content_scripts[0].js
+  // Check exact 8-file load order match with manifest.json content_scripts[0].js
+  const expectedContentScriptFiles = [
+    'content/dom_utils.js',
+    'content/extractors.js',
+    'content/injectors.js',
+    'content/dialogue_agent.js',
+    'content/peer_agent.js',
+    'content/archive_exporter.js',
+    'content/course_automator.js',
+    'content.js'
+  ];
+  assert.deepStrictEqual(
+    manifest.content_scripts[0].js,
+    expectedContentScriptFiles,
+    'manifest.json content_scripts[0].js must match 8-file load order'
+  );
   assert.deepStrictEqual(
     Array.from(CONTENT_SCRIPT_FILES),
-    manifest.content_scripts[0].js,
-    'popup.js CONTENT_SCRIPT_FILES must match manifest.json content_scripts[0].js'
+    expectedContentScriptFiles,
+    'popup.js CONTENT_SCRIPT_FILES must match 8-file load order'
   );
-  console.log('PASS: popup.js fallback executeScript files match manifest.json in exact order.');
+  console.log('PASS: popup.js fallback executeScript 8-file list matches manifest.json in exact order.');
 
   // Check isCourseraUrl()
   assert.strictEqual(isCourseraUrl('https://www.coursera.org/learn/ml/exam/1'), true);
@@ -444,16 +463,18 @@ async function run() {
   assert.strictEqual(popupElements.get('statusBox').textContent, 'Copied DOM diagnostics (2 detected, 1 unmatched).');
   console.log('PASS: popup.js multi-file fallback, draft card rendering, reasoning, diagnostics, Insert, and Clear work.');
 
-  // Trigger Course Tools buttons (#completeItemBtn, #toggleAutoAdvanceBtn, #shareableLinkBtn) with 5-file fallback injection
+  // Trigger Course Tools buttons (#completeItemBtn, #toggleAutoAdvanceBtn, #shareableLinkBtn) with 8-file fallback injection
   injectedFiles = null;
   await popupElements.get('completeItemBtn').trigger('click');
-  assert.deepStrictEqual(Array.from(injectedFiles), manifest.content_scripts[0].js);
+  assert.strictEqual(injectedFiles.length, 8);
+  assert.deepStrictEqual(Array.from(injectedFiles), expectedContentScriptFiles);
   assert.strictEqual(popupElements.get('statusBox').textContent, 'Marked item as completed.');
   assert.ok(popupElements.get('statusBox').classList.contains('success'));
 
   injectedFiles = null;
   await popupElements.get('toggleAutoAdvanceBtn').trigger('click');
-  assert.deepStrictEqual(Array.from(injectedFiles), manifest.content_scripts[0].js);
+  assert.strictEqual(injectedFiles.length, 8);
+  assert.deepStrictEqual(Array.from(injectedFiles), expectedContentScriptFiles);
   assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').textContent, 'Auto-Advance: ON');
   assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').getAttribute('aria-pressed'), 'true');
   assert.strictEqual(popupElements.get('toggleAutoAdvanceBtn').classList.contains('btn-auto-active'), true);
@@ -468,11 +489,12 @@ async function run() {
   injectedFiles = null;
   copiedTexts = [];
   await popupElements.get('shareableLinkBtn').trigger('click');
-  assert.deepStrictEqual(Array.from(injectedFiles), manifest.content_scripts[0].js);
+  assert.strictEqual(injectedFiles.length, 8);
+  assert.deepStrictEqual(Array.from(injectedFiles), expectedContentScriptFiles);
   assert.deepStrictEqual(copiedTexts, ['https://www.coursera.org/learn/ml/peer/abc/proj/review/SUB_999']);
   assert.ok(popupElements.get('statusBox').textContent.includes('Copied Shareable Link'));
   assert.ok(popupElements.get('statusBox').classList.contains('success'));
-  console.log('PASS: popup.js Course Tools (Complete Item, Auto-Advance toggle, Shareable Link) work with 5-file fallback.');
+  console.log('PASS: popup.js Course Tools (Complete Item, Auto-Advance toggle, Shareable Link) work with 8-file fallback.');
 
   // 3a-2. Verify manual Complete Item -> Solve This Quiz handoff vs Peer Assignment pause
   await popupElements.get('clearDraftsBtn').trigger('click');
