@@ -143,6 +143,30 @@
     return { ok: false, error: err };
   }
 
+  function runModuleAgent(agentKey, label, message, sendResponse) {
+    (async () => {
+      const agent = window.CQS && window.CQS[agentKey];
+      if (!agent || typeof agent.run !== 'function') {
+        const err = `${label} module not loaded.`;
+        showToast(err, 'error');
+        sendResponse({ ok: false, error: err });
+        return;
+      }
+      try {
+        const res = await agent.run(message);
+        const ok = Boolean(res && res.ok);
+        const toastMsg = (res && (res.message || res.error)) || (ok ? `${label} finished.` : `${label} did not complete.`);
+        showToast(toastMsg, ok ? 'success' : 'error');
+        sendResponse(res && typeof res === 'object' ? res : { ok: false, error: `Invalid ${label} response.` });
+      } catch (err) {
+        const errMsg = err && err.message ? err.message : `Unexpected error running ${label}.`;
+        showToast(errMsg, 'error');
+        sendResponse({ ok: false, error: errMsg });
+      }
+    })();
+    return true;
+  }
+
   function handleMessage(message, _sender, sendResponse) {
     if (!message || !message.type) return false;
 
@@ -311,6 +335,51 @@
       return false;
     }
 
+    if (message.type === 'RUN_DIALOGUE_AGENT') {
+      return runModuleAgent('dialogueAgent', 'Dialogue Agent', message, sendResponse);
+    }
+
+    if (message.type === 'RUN_PEER_AGENT') {
+      return runModuleAgent('peerAgent', 'Peer Agent', message, sendResponse);
+    }
+
+    if (message.type === 'EXPORT_ARCHIVE_VAULT') {
+      (async () => {
+        const archiveExporter = window.CQS && window.CQS.archiveExporter;
+        if (!archiveExporter || typeof archiveExporter.exportArchiveVault !== 'function') {
+          const err = 'Archive Exporter module not loaded.';
+          showToast(err, 'error');
+          sendResponse({ ok: false, error: err });
+          return;
+        }
+        try {
+          const res = await archiveExporter.exportArchiveVault(message);
+          if (!res || res.ok === false) {
+            const errMsg = (res && (res.error || res.message)) || 'Failed to export archive vault.';
+            showToast(errMsg, 'error');
+            sendResponse({ ok: false, error: errMsg });
+            return;
+          }
+          const filename = res.filename || '';
+          const fileCount = typeof res.fileCount === 'number' ? res.fileCount : 0;
+          const byteLength = typeof res.byteLength === 'number' ? res.byteLength : 0;
+          const successMsg = res.message || `Exported ${fileCount} file(s) to ${filename || 'archive vault'}.`;
+          showToast(successMsg, 'success');
+          sendResponse({
+            ok: true,
+            filename,
+            fileCount,
+            byteLength
+          });
+        } catch (err) {
+          const errMsg = err && err.message ? err.message : 'Unexpected error exporting archive vault.';
+          showToast(errMsg, 'error');
+          sendResponse({ ok: false, error: errMsg });
+        }
+      })();
+      return true;
+    }
+
     return false;
   }
 
@@ -323,9 +392,10 @@
       clearTimeout(window.__cqsToastTimer);
       window.__cqsToastTimer = null;
     }
-    if (window.CQS && window.CQS.automator && typeof window.CQS.automator.cleanup === 'function') {
-      window.CQS.automator.cleanup();
-    }
+    window.CQS?.dialogueAgent?.cleanup?.();
+    window.CQS?.peerAgent?.cleanup?.();
+    window.CQS?.archiveExporter?.cleanup?.();
+    window.CQS?.automator?.cleanup?.();
     chrome.runtime.onMessage.removeListener(handleMessage);
   };
 

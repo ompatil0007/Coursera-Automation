@@ -678,7 +678,16 @@
       return { itemType: 'reading', isCompleted: completedByBadge, details };
     }
 
-    if (/\/(?:ungradedWidget|ungradedLti|dialogue|discussionPrompt)\//i.test(pathname)) {
+    const dialogueAgent = window.CQS && window.CQS.dialogueAgent;
+    if (/\/dialogue\//i.test(pathname) || (dialogueAgent && typeof dialogueAgent.isCoachDialoguePage === 'function' && dialogueAgent.isCoachDialoguePage())) {
+      return { itemType: 'coach_dialogue', isCompleted: completedByBadge, details };
+    }
+
+    if (/\/discussionPrompt\//i.test(pathname) || (dialogueAgent && typeof dialogueAgent.isDiscussionPromptPage === 'function' && dialogueAgent.isDiscussionPromptPage())) {
+      return { itemType: 'discussion', isCompleted: completedByBadge, details };
+    }
+
+    if (/\/(?:ungradedWidget|ungradedLti)\//i.test(pathname)) {
       return { itemType: 'ungraded_plugin', isCompleted: completedByBadge, details };
     }
 
@@ -826,9 +835,15 @@
       };
     }
 
+    const rawUrl = `https://www.coursera.org/learn/${courseSlug}/peer/${itemId}/${itemSlug}/review/${submissionId}`;
+    const peerAgent = window.CQS && window.CQS.peerAgent;
+    const url = (peerAgent && typeof peerAgent.getCleanUrl === 'function')
+      ? (peerAgent.getCleanUrl(rawUrl) || rawUrl)
+      : rawUrl;
+
     return {
       ok: true,
-      url: `https://www.coursera.org/learn/${courseSlug}/peer/${itemId}/${itemSlug}/review/${submissionId}`,
+      url,
       submissionId
     };
   }
@@ -1646,7 +1661,190 @@
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
     if (itemType === 'peer_assignment') {
+      if (settings.autopilotMode === 'full_autopilot' && settings.automatePeerAssignments === true) {
+        const peerAgent = window.CQS && window.CQS.peerAgent;
+        if (!peerAgent || typeof peerAgent.run !== 'function') {
+          const err = 'Peer Agent module not loaded.';
+          return { ok: false, itemType, status: 'paused', pauseImmediately: true, message: err, error: err };
+        }
+        const res = await peerAgent.run({ mode: 'auto', autoSubmit: true });
+        await reportFsmStep({
+          event: res && res.ok ? 'PEER_COMPLETED' : 'ERROR',
+          itemType,
+          url: getEffectiveLocation().href,
+          status: res && res.status,
+          error: res && !res.ok ? (res.error || res.message) : undefined
+        });
+        if (!res || !res.ok) {
+          const msg = (res && (res.message || res.error)) || 'Paused: Peer-Graded Assignment could not be completed automatically.';
+          return {
+            ...(res || {}),
+            ok: false,
+            itemType,
+            status: (res && res.status) || 'paused',
+            pauseImmediately: Boolean(res && res.pauseImmediately),
+            message: msg,
+            error: (res && res.error) || msg
+          };
+        }
+        return {
+          ...res,
+          ok: true,
+          itemType,
+          status: res.status || 'completed',
+          message: res.message || 'Peer-Graded Assignment completed.'
+        };
+      }
       const msg = 'Paused: Peer-Graded Assignment detected. Review and submit manually.';
+      return { ok: false, itemType, status: 'paused', message: msg, error: msg };
+    }
+    if (itemType === 'coach_dialogue') {
+      if (isItemCompleted()) {
+        return { ok: true, itemType, status: 'already_completed', message: 'Coach dialogue is already completed.' };
+      }
+      const dialogueAgent = window.CQS && window.CQS.dialogueAgent;
+      if (settings.autopilotMode === 'full_autopilot' && settings.automateCoachDialogues === true) {
+        if (!dialogueAgent || typeof dialogueAgent.run !== 'function') {
+          const err = 'Dialogue Agent module not loaded.';
+          return { ok: false, itemType, status: 'paused', pauseImmediately: true, message: err, error: err };
+        }
+        const res = await dialogueAgent.run({ itemType: 'coach_dialogue', autoSend: true, maxTurns: 12 });
+        await reportFsmStep({
+          event: res && res.ok ? 'DIALOGUE_COMPLETED' : 'ERROR',
+          itemType,
+          url: getEffectiveLocation().href,
+          status: res && res.status,
+          error: res && !res.ok ? (res.error || res.message) : undefined
+        });
+        if (!res || !res.ok) {
+          const msg = (res && (res.message || res.error)) || 'Coach dialogue paused.';
+          return {
+            ...(res || {}),
+            ok: false,
+            itemType,
+            status: (res && res.status) || 'paused',
+            pauseImmediately: Boolean(res && res.pauseImmediately),
+            message: msg,
+            error: (res && res.error) || msg
+          };
+        }
+        return {
+          ...res,
+          ok: true,
+          itemType,
+          status: res.status || 'completed',
+          message: res.message || 'Coach dialogue completed.'
+        };
+      }
+      if (options && options.fromAutoAdvance) {
+        const msg = settings.automateCoachDialogues
+          ? 'Coach dialogue requires Co-Pilot review.'
+          : 'Coach dialogue automation is disabled in Settings.';
+        return {
+          ok: false,
+          itemType,
+          status: settings.automateCoachDialogues ? 'paused' : 'disabled_by_setting',
+          message: msg,
+          error: msg
+        };
+      }
+      const btn = findCompletionButton();
+      if (btn && !isBlockedControl(btn)) {
+        if (typeof btn.click === 'function') {
+          btn.click();
+        }
+        await waitCancellable(400);
+        return { ok: true, itemType, status: 'completed', message: 'Marked coach dialogue as completed.' };
+      }
+      if (dialogueAgent && typeof dialogueAgent.run === 'function') {
+        const res = await dialogueAgent.run({ itemType: 'coach_dialogue', autoSend: false });
+        const ok = Boolean(res && res.ok);
+        const msg = (res && (res.message || res.error)) || (ok ? 'Drafted coach dialogue reply. Review and send manually.' : 'Paused: Coach Dialogue detected.');
+        return {
+          ...(res || {}),
+          ok,
+          itemType,
+          status: (res && res.status) || (ok ? 'drafted' : 'paused'),
+          message: msg,
+          ...(!ok ? { error: (res && res.error) || msg } : {})
+        };
+      }
+      const msg = 'Paused: Coach Dialogue detected. Review and reply manually.';
+      return { ok: false, itemType, status: 'paused', message: msg, error: msg };
+    }
+    if (itemType === 'discussion') {
+      if (isItemCompleted()) {
+        return { ok: true, itemType, status: 'already_completed', message: 'Discussion is already completed.' };
+      }
+      const dialogueAgent = window.CQS && window.CQS.dialogueAgent;
+      if (settings.autopilotMode === 'full_autopilot' && settings.automateDiscussions === true) {
+        if (!dialogueAgent || typeof dialogueAgent.run !== 'function') {
+          const err = 'Dialogue Agent module not loaded.';
+          return { ok: false, itemType, status: 'paused', pauseImmediately: true, message: err, error: err };
+        }
+        const res = await dialogueAgent.run({ itemType: 'discussion', autoPost: true });
+        await reportFsmStep({
+          event: res && res.ok ? 'DISCUSSION_COMPLETED' : 'ERROR',
+          itemType,
+          url: getEffectiveLocation().href,
+          status: res && res.status,
+          error: res && !res.ok ? (res.error || res.message) : undefined
+        });
+        if (!res || !res.ok) {
+          const msg = (res && (res.message || res.error)) || 'Discussion paused.';
+          return {
+            ...(res || {}),
+            ok: false,
+            itemType,
+            status: (res && res.status) || 'paused',
+            pauseImmediately: Boolean(res && res.pauseImmediately),
+            message: msg,
+            error: (res && res.error) || msg
+          };
+        }
+        return {
+          ...res,
+          ok: true,
+          itemType,
+          status: res.status || 'completed',
+          message: res.message || 'Discussion completed.'
+        };
+      }
+      const mainRoot = getMainContentRoot();
+      const mainCompleteBtn = mainRoot ? findEnabledCompletionInRoot(mainRoot) : findCompletionButton();
+      if (mainCompleteBtn && !isBlockedControl(mainCompleteBtn)) {
+        if (typeof mainCompleteBtn.click === 'function') {
+          mainCompleteBtn.click();
+        }
+        await waitCancellable(400);
+        return { ok: true, itemType, status: 'completed', message: 'Marked discussion as completed.' };
+      }
+      if (options && options.fromAutoAdvance) {
+        const msg = settings.automateDiscussions
+          ? 'Discussion requires a post — review before posting.'
+          : 'Discussion automation is disabled in Settings.';
+        return {
+          ok: false,
+          itemType,
+          status: settings.automateDiscussions ? 'paused' : 'disabled_by_setting',
+          message: msg,
+          error: msg
+        };
+      }
+      if (dialogueAgent && typeof dialogueAgent.run === 'function') {
+        const res = await dialogueAgent.run({ itemType: 'discussion', autoPost: false });
+        const ok = Boolean(res && res.ok);
+        const msg = (res && (res.message || res.error)) || (ok ? 'Drafted discussion reply. Review and post manually.' : 'Paused: Discussion prompt detected.');
+        return {
+          ...(res || {}),
+          ok,
+          itemType,
+          status: (res && res.status) || (ok ? 'drafted' : 'paused'),
+          message: msg,
+          ...(!ok ? { error: (res && res.error) || msg } : {})
+        };
+      }
+      const msg = 'Paused: Discussion prompt detected. Draft and post manually.';
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
     if (itemType === 'code_lab') {
@@ -1838,6 +2036,16 @@
     return false;
   }
 
+  function hasVisibleComposerInMain() {
+    if (typeof document === 'undefined') return false;
+    const root = getMainContentRoot() || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
+    const candidates = Array.from(
+      root.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input[type="text"]')
+    );
+    return candidates.some((el) => !isInsideSidebarOrNav(el) && isControlEnabled(el));
+  }
+
   function isViewContentReadyForSnapshot(navSnapshot, itemType) {
     if (itemType === 'video' || itemType === 'audio') {
       const mediaEl = findPlayableMedia(itemType);
@@ -1848,6 +2056,13 @@
       const headingChanged = !prevTitle || (Boolean(getCurrentItemHeading()) && getCurrentItemHeading() !== prevTitle);
       const hasCompletionState = Boolean(findCompletionButton()) || isItemCompleted();
       return headingChanged && hasCompletionState;
+    }
+    if (itemType === 'coach_dialogue' || itemType === 'discussion') {
+      const prevTitle = navSnapshot && navSnapshot.prevTitle ? navSnapshot.prevTitle : '';
+      const currentTitle = getCurrentItemHeading();
+      const headingChanged = !prevTitle || !currentTitle || currentTitle !== prevTitle;
+      const hasUiReady = hasVisibleComposerInMain() || Boolean(findCompletionButton()) || isItemCompleted();
+      return headingChanged && hasUiReady;
     }
     return false;
   }
@@ -1885,7 +2100,12 @@
       }
 
       if (isViewContentReadyForSnapshot(navSnapshot, itemType)) {
-        if (itemType === 'reading' || itemType === 'ungraded_plugin') {
+        if (
+          itemType === 'reading' ||
+          itemType === 'ungraded_plugin' ||
+          itemType === 'coach_dialogue' ||
+          itemType === 'discussion'
+        ) {
           await waitCancellable(600);
           if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
             return false;
@@ -1906,7 +2126,9 @@
     if (typeof document === 'undefined') return false;
     if (findPlayableMedia()) return true;
     if (findCompletionButton()) return true;
+    if (isItemCompleted()) return true;
     if (findVisibleElements(LAB_IFRAME_SELECTOR).length > 0) return true;
+    if (hasVisibleComposerInMain()) return true;
     const pathname = getEffectiveLocation().pathname;
     if (hasQuizContainers(pathname)) return true;
     if (/\/(?:peer|exam|quiz|assignment-submission|gradedLti)\//i.test(pathname)) return true;
@@ -2029,7 +2251,7 @@
     try {
       renderAutoPill('Auto-Advance: Working...');
       const settings = await readSettings();
-      const res = await completeCurrentItem({ settings });
+      const res = await completeCurrentItem({ settings, fromAutoAdvance: true });
 
       if (!autoAdvanceRunning || sessionEpoch !== startEpoch) {
         return res;
@@ -2048,7 +2270,9 @@
         res.itemType === 'quiz_or_assignment' ||
         res.itemType === 'peer_assignment' ||
         res.itemType === 'code_lab' ||
-        res.itemType === 'external_app';
+        res.itemType === 'external_app' ||
+        res.itemType === 'coach_dialogue' ||
+        res.itemType === 'discussion';
       const isDisabledType = res.status === 'disabled_by_setting';
 
       if (!res.ok) {
@@ -2150,12 +2374,26 @@
     return { ok: true, enabled: true, message: 'Auto-Advance started.' };
   }
 
+  function abortSubAgents() {
+    try {
+      window.CQS?.dialogueAgent?.abort?.();
+    } catch {
+      // Ignore abort errors during teardown
+    }
+    try {
+      window.CQS?.peerAgent?.abort?.();
+    } catch {
+      // Ignore abort errors during teardown
+    }
+  }
+
   async function stopAutoAdvance(reason, options) {
     const msg = reason || 'Auto-Advance stopped.';
     autoAdvanceRunning = false;
     isStepRunning = false;
     quizAttemptEnteredAt = 0;
     sessionEpoch += 1;
+    abortSubAgents();
     clearAllTimers();
     detachSpaWatcher();
     detachInVideoQuizObserver();
@@ -2211,6 +2449,7 @@
 
   function cleanup() {
     sessionEpoch += 1;
+    abortSubAgents();
     clearAllTimers();
     detachSpaWatcher();
     detachInVideoQuizObserver();

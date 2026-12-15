@@ -10,6 +10,9 @@ const CONTENT_SCRIPT_FILES = [
   'content/dom_utils.js',
   'content/extractors.js',
   'content/injectors.js',
+  'content/dialogue_agent.js',
+  'content/peer_agent.js',
+  'content/archive_exporter.js',
   'content/course_automator.js',
   'content.js'
 ];
