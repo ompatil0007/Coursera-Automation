@@ -178,6 +178,7 @@ async function run() {
 
   let injectedFiles = null;
   let sentTabMessages = [];
+  let solveAttempts = 0;
   let popupStorage = { ...defaults.DEFAULT_SETTINGS };
 
   const popupContext = {
@@ -224,10 +225,17 @@ async function run() {
         },
         async sendMessage(tabId, msg) {
           sentTabMessages.push({ tabId, msg });
-          if (msg.type === 'SOLVE_CURRENT_QUIZ' && sentTabMessages.length === 1) {
-            throw new Error('Receiving end does not exist');
+          if (msg.type === 'GET_LAST_DRAFTS') {
+            return { ok: true, draftItems: [] };
+          }
+          if (msg.type === 'CLEAR_DRAFTS') {
+            return { ok: true };
           }
           if (msg.type === 'SOLVE_CURRENT_QUIZ') {
+            solveAttempts++;
+            if (solveAttempts === 1) {
+              throw new Error('Receiving end does not exist');
+            }
             return {
               ok: true,
               applied: 4,
@@ -324,16 +332,142 @@ async function run() {
   await popupElements.get('clearDraftsBtn').trigger('click');
   assert.strictEqual(popupElements.get('draftsPanel').classList.contains('show'), false);
   assert.strictEqual(popupElements.get('draftsList').children.length, 0);
+  assert.ok(
+    sentTabMessages.some((m) => m.tabId === 101 && m.msg.type === 'CLEAR_DRAFTS'),
+    'Clicking Clear must send CLEAR_DRAFTS to activeTabId'
+  );
   console.log('PASS: popup.js multi-file fallback, draft card rendering, Insert, and Clear work.');
 
-  // 4. Verify options.js numeric validation, save, and reset
+  // 3b. Verify popup.js restores drafts on reopen without injecting scripts
+  const reopenElements = new Map();
+  for (const id of popupHtmlIds) {
+    reopenElements.set(id, createFakeElement(id.includes('Select') ? 'select' : 'div'));
+  }
+  const reopenSegGemini = createFakeElement('button');
+  reopenSegGemini.dataset.provider = 'gemini';
+  const reopenSegGroq = createFakeElement('button');
+  reopenSegGroq.dataset.provider = 'groq';
+
+  let reopenInjected = false;
+  const reopenMessages = [];
+  const reopenContext = {
+    URL,
+    CourseraSolverDefaults: defaults,
+    setTimeout,
+    clearTimeout,
+    navigator: { clipboard: { async writeText() {} } },
+    document: {
+      body: createFakeElement('body'),
+      getElementById(id) {
+        return reopenElements.get(id) || null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '.seg-btn[data-provider]') return [reopenSegGemini, reopenSegGroq];
+        return [];
+      },
+      createElement(tag) {
+        return createFakeElement(tag);
+      }
+    },
+    chrome: {
+      storage: {
+        local: {
+          async get(keys) {
+            const out = {};
+            for (const k of keys) {
+              if (Object.prototype.hasOwnProperty.call(popupStorage, k)) out[k] = popupStorage[k];
+            }
+            return out;
+          },
+          async set(obj) {
+            Object.assign(popupStorage, obj);
+          }
+        }
+      },
+      tabs: {
+        async query() {
+          return [{ id: 202, url: 'https://www.coursera.org/learn/ml/exam/xyz' }];
+        },
+        async sendMessage(tabId, msg) {
+          reopenMessages.push({ tabId, msg });
+          if (msg.type === 'GET_LAST_DRAFTS') {
+            return {
+              ok: true,
+              draftItems: [
+                {
+                  questionIndex: 2,
+                  type: 'essay',
+                  promptPreview: 'Restored essay prompt',
+                  note: 'Review draft and click Insert or Copy.',
+                  content: 'Restored essay content',
+                  canInsert: true
+                }
+              ]
+            };
+          }
+          if (msg.type === 'INSERT_DRAFT' || msg.type === 'CLEAR_DRAFTS') {
+            return { ok: true };
+          }
+          return { ok: false };
+        }
+      },
+      scripting: {
+        async executeScript() {
+          reopenInjected = true;
+        }
+      },
+      runtime: {
+        async sendMessage() {
+          return { ok: true, message: 'OK' };
+        },
+        openOptionsPage() {}
+      }
+    }
+  };
+  reopenContext.window = reopenContext;
+  vm.createContext(reopenContext);
+  vm.runInContext(popupJs, reopenContext, { filename: 'popup.js' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(reopenInjected, false, 'Passive popup open must NOT inject content scripts');
+  assert.strictEqual(reopenElements.get('draftsPanel').classList.contains('show'), true);
+  assert.strictEqual(reopenElements.get('draftsTitle').textContent, 'Drafts & Manual Review (1)');
+  assert.strictEqual(reopenElements.get('draftsList').children.length, 1);
+
+  const restoredCard = reopenElements.get('draftsList').children[0];
+  const restoredActions = restoredCard.children[restoredCard.children.length - 1];
+  await restoredActions.children[1].trigger('click');
+  assert.ok(
+    reopenMessages.some((m) => m.tabId === 202 && m.msg.type === 'INSERT_DRAFT' && m.msg.questionIndex === 2),
+    'Insert on restored draft must target restored activeTabId'
+  );
+  await reopenElements.get('clearDraftsBtn').trigger('click');
+  assert.ok(
+    reopenMessages.some((m) => m.tabId === 202 && m.msg.type === 'CLEAR_DRAFTS'),
+    'Clear on restored draft must send CLEAR_DRAFTS'
+  );
+  console.log('PASS: popup.js restores drafts on reopen without script injection and clears them cleanly.');
+
+  // 4. Verify options.js numeric validation, save, and two-click inline reset
   const optionsElements = new Map();
   for (const id of optionsHtmlIds) {
     optionsElements.set(id, createFakeElement(id.includes('Model') || id.includes('Provider') ? 'select' : 'input'));
   }
+  optionsElements.get('resetBtn').textContent = 'Reset to Defaults';
   let optionsStorage = { ...defaults.DEFAULT_SETTINGS };
+  let scheduledTimers = new Map();
+  let nextTimerId = 1;
+
   const optionsContext = {
     CourseraSolverDefaults: defaults,
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      scheduledTimers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      scheduledTimers.delete(id);
+    },
     document: {
       getElementById(id) {
         return optionsElements.get(id) || null;
@@ -362,7 +496,7 @@ async function run() {
       }
     }
   };
-  optionsContext.window = { confirm: () => true };
+  optionsContext.window = optionsContext;
   vm.createContext(optionsContext);
   vm.runInContext(optionsJs, optionsContext, { filename: 'options.js' });
   await new Promise((r) => setTimeout(r, 10));
@@ -382,13 +516,32 @@ async function run() {
   assert.strictEqual(optionsStorage.requestTimeoutMs, 45000);
   assert.strictEqual(optionsStorage.maxCharsPerBatch, 16000);
 
-  // Reset restores defaults
+  // Two-click inline reset: first click enters confirmation state & expires after 4000ms
+  await optionsElements.get('resetBtn').trigger('click');
+  assert.strictEqual(optionsStorage.requestTimeoutMs, 45000, 'First click must not reset immediately');
+  assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Click again to confirm reset');
+  assert.ok(optionsElements.get('status').classList.contains('warning'));
+  assert.strictEqual(scheduledTimers.size, 1);
+  const [timerEntry] = Array.from(scheduledTimers.values());
+  assert.strictEqual(timerEntry.delay, 4000);
+
+  // Simulate 4-second timeout expiry
+  timerEntry.fn();
+  assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Reset to Defaults');
+  assert.strictEqual(optionsStorage.requestTimeoutMs, 45000);
+
+  // First click + second click within 4s confirms reset
+  await optionsElements.get('resetBtn').trigger('click');
+  assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Click again to confirm reset');
   await optionsElements.get('resetBtn').trigger('click');
   assert.strictEqual(optionsStorage.requestTimeoutMs, 30000);
   assert.strictEqual(optionsStorage.maxCharsPerBatch, 14000);
   assert.strictEqual(optionsElements.get('requestTimeoutMs').value, '30000');
   assert.strictEqual(optionsElements.get('maxCharsPerBatch').value, '14000');
-  console.log('PASS: options.js loads, validates, saves, and resets requestTimeoutMs & maxCharsPerBatch.');
+  assert.strictEqual(optionsElements.get('resetBtn').textContent, 'Reset to Defaults');
+  assert.ok(optionsElements.get('status').classList.contains('success'));
+  assert.strictEqual(optionsElements.get('status').textContent, 'Reset to default settings.');
+  console.log('PASS: options.js loads, validates, saves, and performs two-click inline reset.');
 }
 
 run().catch((err) => {

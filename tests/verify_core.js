@@ -1113,6 +1113,26 @@ const tests = [
     assert.strictEqual(ariaRes.draftItems.length, 1);
     assert.strictEqual(ariaRes.draftItems[0].type, 'dropdown');
     assert.strictEqual(ariaRes.draftItems[0].content, 'Choice: Alpha');
+
+    // Verify GET_LAST_DRAFTS and CLEAR_DRAFTS persistence IPC
+    let draftsRes = null;
+    listener({ type: 'GET_LAST_DRAFTS' }, null, (r) => {
+      draftsRes = r;
+    });
+    assert.strictEqual(draftsRes.ok, true);
+    assert.strictEqual(draftsRes.draftItems.length, 5, 'GET_LAST_DRAFTS should return last solved drafts');
+
+    let clearRes = null;
+    listener({ type: 'CLEAR_DRAFTS' }, null, (r) => {
+      clearRes = r;
+    });
+    assert.strictEqual(clearRes.ok, true);
+
+    listener({ type: 'GET_LAST_DRAFTS' }, null, (r) => {
+      draftsRes = r;
+    });
+    assert.strictEqual(draftsRes.ok, true);
+    assert.strictEqual(draftsRes.draftItems.length, 0, 'CLEAR_DRAFTS must clear stored drafts');
   })
 ];
 

@@ -6,6 +6,7 @@
   }
 
   let lastExtractedQuestions = [];
+  let lastDraftItems = [];
 
   function showToast(text, type = 'info') {
     let toast = document.getElementById('cqs-toast');
@@ -55,6 +56,7 @@
   }
 
   async function solveCurrentQuiz() {
+    lastDraftItems = [];
     const extractors = window.CQS && window.CQS.extractors;
     const injectors = window.CQS && window.CQS.injectors;
 
@@ -87,7 +89,8 @@
     }
 
     const result = await injectors.applyAnswers(questions, response.answers || []);
-    const draftCount = result.draftItems.length;
+    lastDraftItems = Array.isArray(result.draftItems) ? result.draftItems : [];
+    const draftCount = lastDraftItems.length;
     const batchCount = response.batchCount || 1;
 
     const summary = draftCount > 0
@@ -104,7 +107,7 @@
       provider: response.provider,
       model: response.model,
       batchCount,
-      draftItems: result.draftItems
+      draftItems: lastDraftItems
     };
   }
 
@@ -160,6 +163,17 @@
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to insert draft.' });
       }
+      return false;
+    }
+
+    if (message.type === 'GET_LAST_DRAFTS') {
+      sendResponse({ ok: true, draftItems: lastDraftItems });
+      return false;
+    }
+
+    if (message.type === 'CLEAR_DRAFTS') {
+      lastDraftItems = [];
+      sendResponse({ ok: true });
       return false;
     }
 

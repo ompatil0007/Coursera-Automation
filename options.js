@@ -18,6 +18,19 @@
   const resetBtn = document.getElementById('resetBtn');
   const statusEl = document.getElementById('status');
 
+  const DEFAULT_RESET_BTN_TEXT = resetBtn.textContent || 'Reset to Defaults';
+  let confirmResetPending = false;
+  let resetConfirmTimer = null;
+
+  function clearResetConfirmation() {
+    confirmResetPending = false;
+    if (resetConfirmTimer !== null) {
+      clearTimeout(resetConfirmTimer);
+      resetConfirmTimer = null;
+    }
+    resetBtn.textContent = DEFAULT_RESET_BTN_TEXT;
+  }
+
   function showStatus(msg, type = 'success') {
     statusEl.textContent = msg;
     statusEl.className = `status show ${type}`;
@@ -70,6 +83,7 @@
   }
 
   saveBtn.addEventListener('click', async () => {
+    clearResetConfirmation();
     const geminiKey = geminiKeyEl.value.trim();
     const geminiBackupKey = geminiBackupKeyEl.value.trim();
     const groqKey = groqKeyEl.value.trim();
@@ -133,10 +147,20 @@
   });
 
   resetBtn.addEventListener('click', async () => {
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      const confirmed = window.confirm('Reset all settings (including API keys) to defaults?');
-      if (!confirmed) return;
+    if (!confirmResetPending) {
+      confirmResetPending = true;
+      resetBtn.textContent = 'Click again to confirm reset';
+      showStatus(
+        'Warning: Click again within 4 seconds to reset all settings and API keys to defaults.',
+        'warning'
+      );
+      resetConfirmTimer = setTimeout(() => {
+        clearResetConfirmation();
+      }, 4000);
+      return;
     }
+
+    clearResetConfirmation();
     await chrome.storage.local.set({ ...DEFAULT_SETTINGS });
     await load();
     showStatus('Reset to default settings.', 'success');

@@ -361,8 +361,15 @@
     runKeyTest(testBackupKeyBtn, 'gemini', backupApiKeyInputEl);
   });
 
-  clearDraftsBtn.addEventListener('click', () => {
+  clearDraftsBtn.addEventListener('click', async () => {
     renderDraftItems([]);
+    if (activeTabId !== null) {
+      try {
+        await chrome.tabs.sendMessage(activeTabId, { type: 'CLEAR_DRAFTS' });
+      } catch {
+        // Silent no-op if tab is closed or content script is unavailable
+      }
+    }
   });
 
   solveQuizBtn.addEventListener('click', async () => {
@@ -416,10 +423,31 @@
     chrome.runtime.openOptionsPage();
   });
 
+  async function restoreLastDrafts() {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || typeof tab.id !== 'number' || !isCourseraUrl(tab.url)) {
+        return;
+      }
+      const res = await chrome.tabs.sendMessage(tab.id, { type: 'GET_LAST_DRAFTS' });
+      if (res?.ok && Array.isArray(res.draftItems) && res.draftItems.length > 0) {
+        activeTabId = tab.id;
+        renderDraftItems(res.draftItems);
+      }
+    } catch {
+      // Silent no-op: do not inject scripts on passive popup open
+    }
+  }
+
+  async function init() {
+    await loadSettings();
+    await restoreLastDrafts();
+  }
+
   window.CQS_POPUP = {
     isCourseraUrl,
     CONTENT_SCRIPT_FILES
   };
 
-  loadSettings();
+  init();
 })();
