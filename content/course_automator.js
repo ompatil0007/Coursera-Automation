@@ -370,7 +370,11 @@
   }
 
   function isVisibleNode(el) {
-    if (!el) return false;
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    if (domUtils && typeof domUtils.isElementVisible === 'function') {
+      return domUtils.isElementVisible(el);
+    }
+    if (!el || el.nodeType !== 1 || el.isConnected === false) return false;
     if (el.hidden === true || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
     if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
     if (
@@ -385,7 +389,7 @@
     }
 
     let cur = el;
-    while (cur) {
+    while (cur && cur.nodeType === 1) {
       if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) {
         return false;
       }
@@ -393,33 +397,34 @@
     }
 
     const win = (el.ownerDocument && el.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
+    let cs = null;
     if (win && typeof win.getComputedStyle === 'function') {
       try {
-        const cs = win.getComputedStyle(el);
+        cs = win.getComputedStyle(el);
         if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
       } catch {
         // Ignore computed style failures in synthetic DOMs
       }
-      if (typeof el.getBoundingClientRect === 'function') {
-        try {
-          const rect = el.getBoundingClientRect();
-          if (
-            rect &&
-            typeof rect.width === 'number' &&
-            typeof rect.height === 'number' &&
-            rect.width === 0 &&
-            rect.height === 0
-          ) {
-            return false;
-          }
-        } catch {
-          // Ignore layout failures in synthetic DOMs
-        }
-      }
     }
-
-    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
-      return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && typeof rect.width === 'number' && typeof rect.height === 'number' && (rect.width <= 0 || rect.height <= 0)) {
+          const allZeros =
+            rect.width === 0 &&
+            rect.height === 0 &&
+            (!rect.top || rect.top === 0) &&
+            (!rect.left || rect.left === 0) &&
+            (!rect.right || rect.right === 0) &&
+            (!rect.bottom || rect.bottom === 0);
+          const explicitZero =
+            (el.style && (el.style.width === '0px' || el.style.height === '0px')) ||
+            (cs && (cs.width === '0px' || cs.height === '0px'));
+          if (!allZeros || explicitZero) return false;
+        }
+      } catch {
+        // Ignore layout failures in synthetic DOMs
+      }
     }
     return true;
   }
@@ -440,8 +445,18 @@
 
   function getMainContentRoot() {
     if (typeof document === 'undefined') return null;
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    if (domUtils && typeof domUtils.getCourseMainContainer === 'function') {
+      return domUtils.getCourseMainContainer(document);
+    }
     if (typeof document.querySelector === 'function') {
-      return document.querySelector('main, [role="main"], #main-content, .rc-ItemLayout') || document.body || null;
+      return (
+        document.querySelector(
+          'main, [role="main"], [data-testid="item-page-content"], .item-page-content, .rc-ItemBox, [class*="ItemPageContent" i], [class*="item-page" i], #main-content, #rendered-content, .rc-ItemLayout'
+        ) ||
+        document.body ||
+        null
+      );
     }
     return document.body || null;
   }
@@ -475,10 +490,8 @@
 
   function isPageCurrentlyLoading() {
     if (typeof document === 'undefined') return false;
-    const workspace = typeof document.querySelector === 'function'
-      ? document.querySelector('main, [role="main"], #main-content, .rc-ItemLayout')
-      : null;
-    const root = workspace || document.body;
+    const root = getMainContentRoot() || document.body;
+    const workspace = root && root !== document.body ? root : null;
     if (!root || typeof root.querySelectorAll !== 'function') return false;
 
     const hasReadyVideo = Array.from(root.querySelectorAll('video')).some(
@@ -634,38 +647,75 @@
 
     const active = findActiveSidebarEntry();
     if (!active || !active.link) return false;
-    const row = (typeof active.link.closest === 'function' &&
-      active.link.closest('li, [role="listitem"], [data-testid*="item" i], [class*="NavItem" i]')) ||
-      active.link.parentElement ||
-      active.link;
+    let row = typeof active.link.closest === 'function'
+      ? active.link.closest('li, [role="listitem"], [class*="NavItem" i]')
+      : null;
+    if (!row && typeof active.link.closest === 'function') {
+      const candidateItem = active.link.closest('[data-testid*="item" i]');
+      const candidateTid = normalizeText(candidateItem && candidateItem.getAttribute ? candidateItem.getAttribute('data-testid') : '');
+      if (candidateItem && !/list|module|outline|section|sidebar/i.test(candidateTid)) {
+        row = candidateItem;
+      }
+    }
+    row = row || active.link.parentElement || active.link;
 
-    const ariaNodes = [active.link, row, ...(row.querySelectorAll ? Array.from(row.querySelectorAll('[aria-label], [data-testid], [data-e2e], svg')) : [])];
+    const incompleteLabelRe = /\b(?:incomplete|not\s+complete(?:d)?|uncompleted|in\s+progress|not\s+started)\b/i;
+    const incompleteIdRe = /(?:incomplete|not[-_\s]?complete|uncompleted|in[-_\s]?progress|not[-_\s]?started)/i;
+    const completedLabelRe = /\bcompleted\b/i;
+    const completedIdRe = /(?:^|[-_\s])completed(?:$|[-_\s])|\bcompleted\b|checkmark|completed-icon/i;
+
+    const ariaNodes = [
+      active.link,
+      row,
+      ...(row.querySelectorAll ? Array.from(row.querySelectorAll('[aria-label], [title], [data-testid], [data-e2e], svg')) : [])
+    ];
     for (const node of ariaNodes) {
       if (!node) continue;
       const aria = normalizeText(node.getAttribute ? node.getAttribute('aria-label') : '');
-      if (aria && /\bcompleted?\b/i.test(aria) && !/\b(?:not|in)\s*completed?\b/i.test(aria)) {
-        return true;
-      }
+      const title = normalizeText(node.getAttribute ? node.getAttribute('title') : '');
       const tid = normalizeText(node.getAttribute ? node.getAttribute('data-testid') : '');
       const e2e = normalizeText(node.getAttribute ? node.getAttribute('data-e2e') : '');
-      if ((/complete/i.test(tid) || /complete/i.test(e2e)) && !/incomplete/i.test(tid) && !/incomplete/i.test(e2e)) {
+
+      if (aria && !incompleteLabelRe.test(aria) && completedLabelRe.test(aria)) {
+        return true;
+      }
+      if (title && !incompleteLabelRe.test(title) && completedLabelRe.test(title)) {
+        return true;
+      }
+      if (tid && !incompleteIdRe.test(tid) && completedIdRe.test(tid)) {
+        return true;
+      }
+      if (e2e && !incompleteIdRe.test(e2e) && completedIdRe.test(e2e)) {
         return true;
       }
       if (node.tagName && node.tagName.toLowerCase() === 'svg') {
         const cls = String(node.getAttribute ? (node.getAttribute('class') || '') : '');
         const styleAttr = String(node.getAttribute ? (node.getAttribute('style') || '') : '');
         const fillAttr = String(node.getAttribute ? (node.getAttribute('fill') || '') : '');
-        if (/complete|check/i.test(cls) && !/incomplete/i.test(cls)) {
-          return true;
-        }
-        if (/#188038|#00a651|#1d7c50|green/i.test(`${styleAttr} ${fillAttr}`)) {
-          return true;
+        const hasIncompleteMarker =
+          incompleteLabelRe.test(aria) ||
+          incompleteLabelRe.test(title) ||
+          incompleteIdRe.test(tid) ||
+          incompleteIdRe.test(e2e) ||
+          incompleteIdRe.test(cls);
+        if (!hasIncompleteMarker) {
+          if (!/\b(?:empty|outline|unfilled)\b/i.test(cls) &&
+              (/\bcompleted\b|checkmark|completed-icon|check-circle-fill/i.test(cls))) {
+            return true;
+          }
+          if (/#188038|#00a651|#1d7c50|green/i.test(`${styleAttr} ${fillAttr}`)) {
+            return true;
+          }
         }
       }
     }
 
     const rowText = normalizeText(row.textContent);
-    if (/\bGrade:\s*100%/i.test(rowText)) {
+    if (
+      !incompleteLabelRe.test(rowText) &&
+      !/\b(?:failed|did\s+not\s+pass)\b/i.test(rowText) &&
+      (/Grade:\s*(?!0(?:\.0+)?%)\d+(?:\.\d+)?%/i.test(rowText) || /(?:^|\b)100%(?!\w)|\bPassed\b/i.test(rowText))
+    ) {
       return true;
     }
     return false;
@@ -856,10 +906,10 @@
     return current !== prevSrc;
   }
 
-  async function waitForPlayableMedia(preferType, maxWaitMs = 6000, waitOptions = {}) {
+  async function waitForPlayableMedia(preferType, maxWaitMs = 10000, waitOptions = {}) {
     const startEpoch = sessionEpoch;
     const startedWhileRunning = autoAdvanceRunning;
-    const timeoutMs = Number.isFinite(maxWaitMs) ? Math.max(0, maxWaitMs) : 6000;
+    const timeoutMs = Number.isFinite(maxWaitMs) ? Math.max(0, maxWaitMs) : 10000;
     const prevSrc = typeof waitOptions.prevSrc === 'string' ? waitOptions.prevSrc : '';
     const freshDeadline = Date.now() + Math.min(3000, timeoutMs);
 
@@ -1224,14 +1274,14 @@
    * Complete a <video> or <audio> element by muting, seeking near end, and falling back to muted 16x playback if needed.
    */
   async function completeMediaElement(mediaEl, preferType, options) {
-    const resolvedEl = mediaEl || await waitForPlayableMedia(preferType || 'video', 6000) || findPlayableMedia(preferType || 'video');
+    const resolvedEl = mediaEl || await waitForPlayableMedia(preferType || 'video', 10000) || findPlayableMedia(preferType || 'video');
     if (!resolvedEl) {
       const msg = 'No playable video or audio element found on this page.';
       return { ok: false, itemType: preferType || 'video', status: 'failed', message: msg, error: msg };
     }
 
     const mediaType = resolvedEl.tagName ? resolvedEl.tagName.toLowerCase() : (preferType || 'video');
-    const ready = await waitForMediaMetadata(resolvedEl, 6000);
+    const ready = await waitForMediaMetadata(resolvedEl, 10000);
     if (!ready || !Number.isFinite(resolvedEl.duration) || resolvedEl.duration <= 0) {
       const msg = 'Media metadata not loaded yet. Press play once and retry.';
       return { ok: false, itemType: mediaType, status: 'failed', message: msg, error: msg };
@@ -1385,7 +1435,13 @@
 
   function scrollPageToBottom() {
     if (typeof document !== 'undefined') {
-      const scrollTargets = findVisibleElements('.rc-ReadingItem, [data-testid="reading-item"], main, [role="main"]');
+      const mainRoot = getMainContentRoot();
+      const selectorTargets = findVisibleElements(
+        '.rc-ReadingItem, [data-testid="reading-item"], [data-testid="item-page-content"], .item-page-content, .rc-ItemBox, #main-content, #rendered-content, main, [role="main"]'
+      );
+      const scrollTargets = mainRoot && isVisibleNode(mainRoot) && !selectorTargets.includes(mainRoot)
+        ? [mainRoot, ...selectorTargets]
+        : selectorTargets;
       for (const el of scrollTargets) {
         try {
           const maxScroll = Number.isFinite(el.scrollHeight) ? el.scrollHeight : 0;
@@ -1821,7 +1877,7 @@
     }
 
     const headingStatusNodes = Array.from(
-      document.querySelectorAll('main h1, main h2, main p')
+      root.querySelectorAll('h1, h2, p')
     );
     for (const el of headingStatusNodes) {
       if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
@@ -1836,9 +1892,14 @@
 
   function findTransientSubmitErrorBanner() {
     if (typeof document === 'undefined') return '';
-    const nodes = Array.from(
-      document.querySelectorAll('[role="alert"], [data-testid*="error" i], [class*="Error" i], main [role="status"]')
+    const root = getMainContentRoot() || document.body;
+    const docAlerts = Array.from(
+      document.querySelectorAll('[role="alert"], [data-testid*="error" i], [class*="Error" i]')
     );
+    const rootStatuses = root && typeof root.querySelectorAll === 'function'
+      ? Array.from(root.querySelectorAll('[role="status"]'))
+      : [];
+    const nodes = Array.from(new Set([...docAlerts, ...rootStatuses]));
     for (const el of nodes) {
       if (isInsideExcludedChrome(el) || !isVisibleNode(el)) continue;
       const txt = normalizeText(el.textContent);
@@ -2056,8 +2117,8 @@
 
       if (!solveRes || !solveRes.ok) {
         const errMsg = (solveRes && solveRes.error) || 'Failed to solve quiz questions.';
-        await reportFsmStep({ event: 'ERROR', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: errMsg, details: formatStepDiagnostics(settings, 'quiz_or_assignment') });
-        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: errMsg, error: errMsg };
+        await reportFsmStep({ event: 'ERROR', status: 'paused', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: errMsg, details: errMsg });
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, fsmReported: true, message: errMsg, error: errMsg };
       }
 
       const applyRes = await injectors.applyAnswers(questions, solveRes.answers || [], {
@@ -2160,8 +2221,8 @@
       const evalRes = await waitForSubmissionEvaluation(90000);
       if (!evalRes.evaluated) {
         const evalErr = evalRes.error || 'Submission evaluation did not complete.';
-        await reportFsmStep({ event: 'ERROR', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: evalErr, details: formatStepDiagnostics(settings, 'quiz_or_assignment') });
-        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: evalErr, error: evalErr };
+        await reportFsmStep({ event: 'ERROR', status: 'paused', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: evalErr, details: evalErr });
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, fsmReported: true, message: evalErr, error: evalErr };
       }
 
       phaseInfo = evalRes.phaseInfo || detectQuizPhase();
@@ -2386,6 +2447,7 @@
    * Classify the active page and execute the appropriate completion flow.
    */
   async function completeCurrentItem(options) {
+    await waitForPageNotLoading(12000);
     const classification = detectCurrentCourseItem();
     const itemType = classification.itemType;
     const settings = await readSettings(options);
@@ -2432,8 +2494,9 @@
             ...(res || {}),
             ok: false,
             itemType,
-            status: (res && res.status) || 'paused',
-            pauseImmediately: Boolean(res && res.pauseImmediately),
+            status: 'paused',
+            pauseImmediately: true,
+            fsmReported: true,
             message: msg,
             error: (res && res.error) || msg
           };
@@ -2460,13 +2523,14 @@
           return { ok: false, itemType, status: 'paused', pauseImmediately: true, message: err, error: err };
         }
         const res = await dialogueAgent.run({ itemType: 'coach_dialogue', autoSend: true, maxTurns: 12 });
+        const errText = res && !res.ok ? (res.error || res.message || 'Coach dialogue paused.') : '';
         await reportFsmStep({
           event: res && res.ok ? 'DIALOGUE_COMPLETED' : 'ERROR',
           itemType,
           url: getEffectiveLocation().href,
-          status: res && res.status,
-          details: formatStepDiagnostics(settings, itemType),
-          error: res && !res.ok ? (res.error || res.message) : undefined
+          status: res && res.ok ? res.status : 'paused',
+          details: res && !res.ok ? errText : formatStepDiagnostics(settings, itemType),
+          error: res && !res.ok ? errText : undefined
         });
         if (!res || !res.ok) {
           const msg = (res && (res.message || res.error)) || 'Coach dialogue paused.';
@@ -2474,8 +2538,9 @@
             ...(res || {}),
             ok: false,
             itemType,
-            status: (res && res.status) || 'paused',
-            pauseImmediately: Boolean(res && res.pauseImmediately),
+            status: 'paused',
+            pauseImmediately: true,
+            fsmReported: true,
             message: msg,
             error: (res && res.error) || msg
           };
@@ -2535,13 +2600,14 @@
           return { ok: false, itemType, status: 'paused', pauseImmediately: true, message: err, error: err };
         }
         const res = await dialogueAgent.run({ itemType: 'discussion', autoPost: true });
+        const errText = res && !res.ok ? (res.error || res.message || 'Discussion paused.') : '';
         await reportFsmStep({
           event: res && res.ok ? 'DISCUSSION_COMPLETED' : 'ERROR',
           itemType,
           url: getEffectiveLocation().href,
-          status: res && res.status,
-          details: formatStepDiagnostics(settings, itemType),
-          error: res && !res.ok ? (res.error || res.message) : undefined
+          status: res && res.ok ? res.status : 'paused',
+          details: res && !res.ok ? errText : formatStepDiagnostics(settings, itemType),
+          error: res && !res.ok ? errText : undefined
         });
         if (!res || !res.ok) {
           const msg = (res && (res.message || res.error)) || 'Discussion paused.';
@@ -2549,8 +2615,9 @@
             ...(res || {}),
             ok: false,
             itemType,
-            status: (res && res.status) || 'paused',
-            pauseImmediately: Boolean(res && res.pauseImmediately),
+            status: 'paused',
+            pauseImmediately: true,
+            fsmReported: true,
             message: msg,
             error: (res && res.error) || msg
           };
@@ -2622,9 +2689,9 @@
           event: loopRes && loopRes.ok && loopRes.status === 'submitted' ? 'CODE_COMPLETED' : 'ERROR',
           itemType,
           url: getEffectiveLocation().href,
-          status: loopRes && loopRes.status,
+          status: loopRes && loopRes.ok && loopRes.status === 'submitted' ? loopRes.status : 'paused',
           passed: Boolean(loopRes && loopRes.passed),
-          details: formatStepDiagnostics(settings, itemType),
+          details: loopRes && !loopRes.ok ? (loopRes.error || loopRes.message || 'Embedded code loop failed.') : formatStepDiagnostics(settings, itemType),
           error: loopRes && !loopRes.ok ? (loopRes.error || loopRes.message) : undefined
         });
         if (!loopRes || !loopRes.ok) {
@@ -2635,6 +2702,7 @@
             itemType,
             status: 'paused',
             pauseImmediately: true,
+            fsmReported: true,
             message: errMsg,
             error: errMsg
           };
@@ -2695,7 +2763,7 @@
         };
       }
 
-      const waitMs = options && Number.isFinite(options.mediaWaitMs) ? options.mediaWaitMs : 6000;
+      const waitMs = options && Number.isFinite(options.mediaWaitMs) ? options.mediaWaitMs : 10000;
       const readyMedia = await waitForPlayableMedia(itemType, waitMs, { prevSrc: lastCompletedMediaSrc });
       const primaryMedia = readyMedia || findPlayableMedia(itemType);
 
@@ -3150,6 +3218,26 @@
     urlObserver = null;
   }
 
+  async function isAutoAdvanceStoppedOrPaused() {
+    if (!autoAdvanceRunning) return true;
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === 'function') {
+      try {
+        const stored = await chrome.storage.local.get('autoAdvanceEnabled');
+        if (stored && stored.autoAdvanceEnabled === false) {
+          return true;
+        }
+      } catch {
+        // Ignore storage read errors
+      }
+    }
+    const stateRes = await sendRuntimeMessageSafe({ type: 'GET_AUTOPILOT_STATE' });
+    const session = stateRes && stateRes.session ? stateRes.session : null;
+    if (session && (session.state === 'PAUSED' || session.state === 'IDLE' || session.state === 'STOPPED' || session.state === 'COMPLETED')) {
+      return true;
+    }
+    return false;
+  }
+
   function handleRouteChange() {
     if (!autoAdvanceRunning || inFlightStep) return;
     const nextHref = getEffectiveLocation().href;
@@ -3167,6 +3255,8 @@
 
     void (async () => {
       await waitForNextViewMounted(prevSnapshot, 6500);
+      if (!autoAdvanceRunning || inFlightStep || sessionEpoch !== startEpoch || stepEpoch !== routeStepEpoch) return;
+      if (await isAutoAdvanceStoppedOrPaused()) return;
       if (!autoAdvanceRunning || inFlightStep || sessionEpoch !== startEpoch || stepEpoch !== routeStepEpoch) return;
       if (getEffectiveLocation().href === nextHref) {
         await runAutoAdvanceStep();
@@ -3244,6 +3334,26 @@
         url: currentUrl,
         details: formatStepDiagnostics(settings, detectedBeforeStep.itemType)
       });
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch) {
+        return null;
+      }
+      if (
+        stepLogRes &&
+        (
+          stepLogRes.nextAction === 'PAUSE' ||
+          stepLogRes.nextAction === 'STOP' ||
+          (stepLogRes.session && (
+            stepLogRes.session.state === 'PAUSED' ||
+            stepLogRes.session.state === 'IDLE' ||
+            stepLogRes.session.state === 'STOPPED' ||
+            stepLogRes.session.state === 'COMPLETED'
+          ))
+        )
+      ) {
+        const pausedReason = (stepLogRes.session && stepLogRes.session.lastError) || 'Auto-Advance paused.';
+        await stopAutoAdvance(pausedReason, { keepPillVisible: true, fromBackground: true });
+        return null;
+      }
       if (stepLogRes && stepLogRes.session && isFsmSessionActive(stepLogRes.session) && stepLogRes.session.mode === 'full_autopilot') {
         settings.autopilotMode = 'full_autopilot';
       }
@@ -3255,9 +3365,13 @@
 
       if (res && res.skipNextClick) {
         scheduleTimer(() => {
-          if (autoAdvanceRunning && sessionEpoch === startEpoch && stepEpoch === myStepEpoch && !inFlightStep) {
-            void runAutoAdvanceStep();
-          }
+          void (async () => {
+            if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch || inFlightStep) return;
+            if (await isAutoAdvanceStoppedOrPaused()) return;
+            if (autoAdvanceRunning && sessionEpoch === startEpoch && stepEpoch === myStepEpoch && !inFlightStep) {
+              void runAutoAdvanceStep();
+            }
+          })();
         }, 800);
         return res;
       }
@@ -3282,8 +3396,28 @@
         !isEnabledInFullAutopilot &&
         (isAssignmentOrQuiz || isDisabledType) &&
         settings.pauseOnAssignments === true;
+      const shouldPauseFullAutopilotError =
+        settings.autopilotMode === 'full_autopilot' &&
+        (isEnabledInFullAutopilot || res.status === 'paused' || res.pauseImmediately);
 
       if (!res.ok) {
+        if (shouldPauseFullAutopilotError) {
+          const errorMsg = res.message || res.error || 'Auto-Advance paused.';
+          if (!res.fsmReported) {
+            await reportFsmStep({
+              event: 'ERROR',
+              status: 'paused',
+              itemType: res.itemType,
+              url: currentUrl,
+              error: errorMsg,
+              details: errorMsg
+            });
+          }
+          lastCompletedUrl = currentUrl;
+          await stopAutoAdvance(errorMsg, { keepPillVisible: true, isError: true });
+          return res;
+        }
+
         if (res.pauseImmediately || shouldPauseForAssignment) {
           lastCompletedUrl = currentUrl;
           await stopAutoAdvance(res.message || res.error || 'Auto-Advance paused.');
@@ -3301,6 +3435,13 @@
         }
       }
 
+      if (await isAutoAdvanceStoppedOrPaused()) {
+        if (autoAdvanceRunning) {
+          await stopAutoAdvance('Auto-Advance paused.', { keepPillVisible: true, fromBackground: true });
+        }
+        return res;
+      }
+
       lastCompletedUrl = currentUrl;
       const delayMs = getRandomizedStepDelay(settings);
       if (res.ok) {
@@ -3309,6 +3450,12 @@
       await waitCancellable(delayMs);
 
       if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch) {
+        return res;
+      }
+      if (await isAutoAdvanceStoppedOrPaused()) {
+        if (autoAdvanceRunning) {
+          await stopAutoAdvance('Auto-Advance paused.', { keepPillVisible: true, fromBackground: true });
+        }
         return res;
       }
 
@@ -3344,9 +3491,13 @@
       }
       if (mounted) {
         scheduleTimer(() => {
-          if (autoAdvanceRunning && sessionEpoch === startEpoch && stepEpoch === myStepEpoch && !inFlightStep) {
-            void runAutoAdvanceStep();
-          }
+          void (async () => {
+            if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch || inFlightStep) return;
+            if (await isAutoAdvanceStoppedOrPaused()) return;
+            if (autoAdvanceRunning && sessionEpoch === startEpoch && stepEpoch === myStepEpoch && !inFlightStep) {
+              void runAutoAdvanceStep();
+            }
+          })();
         }, 0);
       }
       return res;
@@ -3391,16 +3542,16 @@
       const startPayload = {
         type: 'START_AUTOPILOT',
         url: getEffectiveLocation().href,
+        resume: true,
         fromContent: true
       };
       if (activeSessionMode === 'full_autopilot' || activeSessionMode === 'copilot') {
         startPayload.mode = activeSessionMode;
       }
-      void sendRuntimeMessageSafe(startPayload).then((res) => {
-        if (res && res.session) {
-          syncSessionModeFromSession(res.session);
-        }
-      });
+      const startRes = await sendRuntimeMessageSafe(startPayload);
+      if (startRes && startRes.session) {
+        syncSessionModeFromSession(startRes.session);
+      }
     }
 
     scheduleTimer(() => {
@@ -3426,7 +3577,14 @@
   }
 
   async function stopAutoAdvance(reason, options) {
-    const msg = reason || 'Auto-Advance stopped.';
+    let resolvedReason = reason;
+    let resolvedOptions = options;
+    if (reason && typeof reason === 'object') {
+      resolvedOptions = reason;
+      resolvedReason = reason.reason || reason.message || 'Auto-Advance paused.';
+    }
+    const opts = resolvedOptions && typeof resolvedOptions === 'object' ? resolvedOptions : {};
+    const msg = resolvedReason || 'Auto-Advance stopped.';
     autoAdvanceRunning = false;
     inFlightStep = false;
     awaitingNavigationFromUrl = '';
@@ -3438,16 +3596,21 @@
     clearAllTimers();
     detachSpaWatcher();
     detachInVideoQuizObserver();
-    removeAutoPill();
+    if (opts.keepPillVisible) {
+      renderAutoPill(`Auto-Advance: Paused — ${msg}`);
+    } else {
+      removeAutoPill();
+    }
     await persistAutoAdvanceEnabled(false);
-    if (!options || !options.fromBackground) {
-      void sendRuntimeMessageSafe({
+    if (!opts.fromBackground) {
+      await sendRuntimeMessageSafe({
         type: 'STOP_AUTOPILOT',
         reason: msg,
+        isError: Boolean(opts.isError),
         fromContent: true
       });
     }
-    notifyToast(msg, 'info');
+    notifyToast(msg, opts.isError ? 'error' : 'info');
     return { ok: true, enabled: false, message: msg };
   }
 

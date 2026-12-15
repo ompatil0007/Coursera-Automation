@@ -7325,6 +7325,435 @@ const tests = [
     assert.strictEqual(sidebarNextClicked, false, 'Sidebar link must NOT be clicked when native Go to next item exists');
 
     automator.cleanup();
+  }),
+
+  test('Section P: Root-Cause Fixes v5.0.0 — [role="main"]/#rendered-content without <main>, "Incomplete" false positive, media wait & FSM pause sync', async () => {
+    const defaults = require(path.join(ROOT, 'defaults.js'));
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+    for (const f of CONTENT_SCRIPT_FILES) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+    const { domUtils, dialogueAgent, automator } = env.window.CQS;
+    assert.ok(domUtils && typeof domUtils.getCourseMainContainer === 'function', 'domUtils.getCourseMainContainer must be exported');
+    assert.ok(domUtils && typeof domUtils.isElementVisible === 'function', 'domUtils.isElementVisible must be exported');
+
+    function resetDom() {
+      for (const ch of document.body.childNodes.slice()) {
+        if (ch.id === 'cqs-auto-pill' || ch.id === 'cqs-toast-root') continue;
+        document.body.removeChild(ch);
+      }
+    }
+
+    // 1. domUtils.isElementVisible & getCourseMainContainer with ZERO <main> elements
+    resetDom();
+    const rcWrap = document.createElement('div');
+    rcWrap.id = 'rendered-content';
+    const hiddenRoleMain = document.createElement('div');
+    hiddenRoleMain.setAttribute('role', 'main');
+    hiddenRoleMain.style.display = 'none';
+    const visibleRoleMain = document.createElement('div');
+    visibleRoleMain.setAttribute('role', 'main');
+    // Simulate JSDOM getBoundingClientRect returning all zeros when styles are visible
+    visibleRoleMain.getBoundingClientRect = () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 });
+    rcWrap.appendChild(hiddenRoleMain);
+    rcWrap.appendChild(visibleRoleMain);
+    document.body.appendChild(rcWrap);
+
+    assert.strictEqual(document.querySelectorAll('main').length, 0, 'Test DOM must contain ZERO <main> elements');
+    assert.strictEqual(domUtils.isElementVisible(hiddenRoleMain), false);
+    assert.strictEqual(domUtils.isElementVisible(visibleRoleMain), true, 'JSDOM all-zero rect must be allowed when styles are visible');
+    assert.strictEqual(domUtils.getCourseMainContainer(document), visibleRoleMain, 'Must resolve visible [role="main"] over hidden one');
+
+    rcWrap.removeChild(visibleRoleMain);
+    assert.strictEqual(domUtils.getCourseMainContainer(document), rcWrap, 'Must fall back to #rendered-content when <main> and [role="main"] are absent');
+
+    // 2. dialogue_agent.js clicks "Start Dialogue" and completes on /coach/<id>/<slug> inside <div role="main"> with ZERO <main>
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/coach/dlg-no-main/practice';
+    const coachShell = document.createElement('div');
+    coachShell.id = 'rendered-content';
+    const coachRoleMain = document.createElement('div');
+    coachRoleMain.setAttribute('role', 'main');
+    const coachHeading = document.createElement('h1');
+    coachHeading.textContent = 'Coach Dialogue Scenario';
+    const startDlgBtn = document.createElement('button');
+    startDlgBtn.textContent = 'Start Dialogue';
+    startDlgBtn.addEventListener('click', () => {
+      coachRoleMain.removeChild(startDlgBtn);
+      const ta = document.createElement('textarea');
+      const sendBtn = document.createElement('button');
+      sendBtn.textContent = 'Send';
+      sendBtn.addEventListener('click', () => {
+        const banner = document.createElement('div');
+        banner.setAttribute('role', 'status');
+        banner.textContent = 'All milestones completed';
+        coachRoleMain.appendChild(banner);
+        const markBtn = document.createElement('button');
+        markBtn.textContent = 'Mark as completed';
+        coachRoleMain.appendChild(markBtn);
+        for (const obs of Array.from(env.activeObservers)) obs.cb([]);
+      });
+      coachRoleMain.appendChild(ta);
+      coachRoleMain.appendChild(sendBtn);
+    });
+    coachRoleMain.appendChild(coachHeading);
+    coachRoleMain.appendChild(startDlgBtn);
+    coachShell.appendChild(coachRoleMain);
+    document.body.appendChild(coachShell);
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, text: 'I will structure the prompt with clear acceptance criteria and edge-case checks.' };
+      }
+      return { ok: true };
+    });
+
+    assert.strictEqual(document.querySelectorAll('main').length, 0);
+    const dlgRes = await dialogueAgent.run({
+      itemType: 'coach_dialogue',
+      autoSend: true,
+      maxTurns: 3,
+      paceDelayMs: 10,
+      startWaitMs: 1500,
+      replyTimeoutMs: 1500
+    });
+    assert.strictEqual(dlgRes.ok, true, `dialogueAgent must succeed without <main>: ${dlgRes.error || ''}`);
+    assert.strictEqual(dlgRes.status, 'completed');
+    assert.strictEqual(startDlgBtn.clicked, 1, 'Start Dialogue button must be clicked');
+
+    // 3. isCurrentSidebarItemCompleted() must NEVER false-positive on "Incomplete" / incomplete-icon
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/assignment-submission/p-quiz-1/overview';
+    const sbNav = document.createElement('nav');
+    sbNav.setAttribute('aria-label', 'Course Outline');
+    const sbList = document.createElement('ul');
+    const sbLi = document.createElement('li');
+    const sbLink = document.createElement('a');
+    sbLink.setAttribute('href', '/learn/agentic/assignment-submission/p-quiz-1/overview');
+    sbLink.setAttribute('aria-current', 'page');
+    sbLink.setAttribute('aria-label', 'Practice Assignment, Incomplete');
+    sbLink.textContent = 'Practice Assignment';
+    const sbIncIcon = document.createElement('span');
+    sbIncIcon.setAttribute('data-testid', 'incomplete-icon');
+    sbIncIcon.setAttribute('aria-label', 'Incomplete');
+    const sbIncSvg = document.createElement('svg');
+    sbIncSvg.setAttribute('class', 'complete-status-outline');
+    sbIncSvg.setAttribute('data-testid', 'incomplete-indicator');
+    sbLi.appendChild(sbLink);
+    sbLi.appendChild(sbIncIcon);
+    sbLi.appendChild(sbIncSvg);
+    sbList.appendChild(sbLi);
+    sbNav.appendChild(sbList);
+    document.body.appendChild(sbNav);
+
+    assert.strictEqual(automator.isCurrentSidebarItemCompleted(), false, 'aria-label="Incomplete" and data-testid="incomplete-icon" MUST return false');
+
+    // Switching to genuine Completed evidence returns true
+    sbLink.setAttribute('aria-label', 'Practice Assignment, Completed');
+    sbIncIcon.setAttribute('aria-label', 'Completed');
+    sbIncIcon.setAttribute('data-testid', 'completed-icon');
+    assert.strictEqual(automator.isCurrentSidebarItemCompleted(), true, 'aria-label="Completed" / completed-icon MUST return true');
+
+    // Grade: 100% also returns true when incomplete markers are absent
+    sbLink.setAttribute('aria-label', 'Practice Assignment');
+    sbIncIcon.attributes.delete('aria-label');
+    sbIncIcon.attributes.delete('data-testid');
+    sbIncSvg.setAttribute('class', 'item-icon');
+    const gradeSpan = document.createElement('span');
+    gradeSpan.textContent = 'Grade: 100%';
+    sbLi.appendChild(gradeSpan);
+    assert.strictEqual(automator.isCurrentSidebarItemCompleted(), true, 'Grade: 100% in active sidebar row MUST return true');
+
+    // Reset sidebar item back to Incomplete for subsequent Full Autopilot quiz & reading checks
+    sbLi.removeChild(gradeSpan);
+    sbLink.setAttribute('aria-label', 'Incomplete');
+    sbIncIcon.setAttribute('data-testid', 'incomplete-icon');
+
+    // 4. course_automator detects "Start assignment" on /assignment-submission/ inside <div role="main"> (ZERO <main>),
+    //    even with aria-label="Incomplete" in sidebar, enters /attempt, solves, and submits
+    const asgnRoleMain = document.createElement('div');
+    asgnRoleMain.setAttribute('role', 'main');
+    const startAsgnBtn = document.createElement('button');
+    startAsgnBtn.textContent = 'Start assignment';
+    let attemptSubmitBtn = null;
+    startAsgnBtn.addEventListener('click', () => {
+      asgnRoleMain.removeChild(startAsgnBtn);
+      env.window.location.href = 'https://www.coursera.org/learn/agentic/assignment-submission/p-quiz-1/attempt';
+      const qPart = document.createElement('div');
+      qPart.setAttribute('data-testid', 'part-Submission_0');
+      const qP = document.createElement('p');
+      qP.textContent = 'Which protocol secures HTTP?';
+      qPart.appendChild(qP);
+      ['FTP', 'TLS'].forEach((opt) => {
+        const lbl = document.createElement('label');
+        const r = document.createElement('input');
+        r.type = 'radio';
+        lbl.appendChild(r);
+        lbl.appendChild(document.createTextNode(opt));
+        qPart.appendChild(lbl);
+      });
+      asgnRoleMain.appendChild(qPart);
+
+      const honorBox = document.createElement('input');
+      honorBox.type = 'checkbox';
+      honorBox.setAttribute('aria-label', 'Honor Code');
+      asgnRoleMain.appendChild(honorBox);
+
+      attemptSubmitBtn = document.createElement('button');
+      attemptSubmitBtn.setAttribute('data-testid', 'submit-button');
+      attemptSubmitBtn.textContent = 'Submit';
+      attemptSubmitBtn.addEventListener('click', () => {
+        env.window.location.href = 'https://www.coursera.org/learn/agentic/assignment-submission/p-quiz-1/view-feedback';
+        const resDiv = document.createElement('div');
+        resDiv.setAttribute('data-testid', 'quiz-result');
+        resDiv.textContent = 'Your grade: 100% You passed';
+        asgnRoleMain.appendChild(resDiv);
+      });
+      asgnRoleMain.appendChild(attemptSubmitBtn);
+    });
+    asgnRoleMain.appendChild(startAsgnBtn);
+    document.body.appendChild(asgnRoleMain);
+
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      autoSubmitQuizzes: true,
+      minQuizDwellSec: 0,
+      minConfidenceToSubmit: 0.85,
+      automateReadings: true,
+      automateVideosAudio: true,
+      automateCoachDialogues: true,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000
+    });
+    let solveCalls = 0;
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'SOLVE_QUESTIONS') {
+        solveCalls++;
+        return { ok: true, answers: [{ questionIndex: 0, selectedIndices: [1], confidence: 0.96 }] };
+      }
+      if (msg.type === 'FSM_STEP_REPORT') {
+        const ev = msg.report && msg.report.event;
+        const map = {
+          QUIZ_LANDING: 'ENTER_QUIZ',
+          QUIZ_ATTEMPT: 'SOLVE_QUIZ',
+          QUIZ_SOLVED: 'WAIT_DWELL_AND_SUBMIT',
+          QUIZ_SUBMITTED: 'CHECK_RESULT_OR_RETRY',
+          QUIZ_RESULT: 'ADVANCE_NEXT'
+        };
+        return { ok: true, nextAction: map[ev] || 'ADVANCE_NEXT', session: { state: 'INSPECTING', active: true, mode: 'full_autopilot' } };
+      }
+      return { ok: true };
+    });
+
+    assert.strictEqual(document.querySelectorAll('main').length, 0);
+    const asgnRes = await automator.completeCurrentItem();
+    assert.strictEqual(asgnRes.ok, true, `Assignment inside [role="main"] must complete: ${asgnRes.error || ''}`);
+    assert.strictEqual(asgnRes.status, 'completed');
+    assert.strictEqual(startAsgnBtn.clicked, 1);
+    assert.strictEqual(solveCalls, 1, 'Incomplete assignment must NOT be skipped (API solve call must run)');
+    assert.strictEqual(attemptSubmitBtn && attemptSubmitBtn.clicked, 1);
+
+    // 5. /supplement/ reading inside <div role="main"> with aria-label="Incomplete" completes & clicks "Go to next item ->"
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/supp-no-main/notes';
+    const suppNav = document.createElement('nav');
+    const suppLi = document.createElement('li');
+    const suppLink = document.createElement('a');
+    suppLink.setAttribute('href', '/learn/agentic/supplement/supp-no-main/notes');
+    suppLink.setAttribute('aria-current', 'page');
+    suppLink.setAttribute('aria-label', 'Incomplete');
+    suppLink.textContent = 'Course Notes';
+    suppLi.appendChild(suppLink);
+    suppNav.appendChild(suppLi);
+    document.body.appendChild(suppNav);
+
+    const suppRoleMain = document.createElement('div');
+    suppRoleMain.setAttribute('role', 'main');
+    const suppBody = document.createElement('div');
+    suppBody.className = 'rc-ReadingItem';
+    suppBody.textContent = 'Reading content rendered inside role=main without any semantic <main> tag.';
+    let suppNextClicked = false;
+    const suppNextBtn = document.createElement('button');
+    suppNextBtn.textContent = 'Go to next item →';
+    suppNextBtn.addEventListener('click', () => {
+      suppNextClicked = true;
+      resetDom();
+      env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/supp-after/done';
+      const doneRoleMain = document.createElement('div');
+      doneRoleMain.setAttribute('role', 'main');
+      const doneBadge = document.createElement('span');
+      doneBadge.setAttribute('data-testid', 'item-completed-badge');
+      doneBadge.textContent = 'Completed';
+      doneRoleMain.appendChild(doneBadge);
+      document.body.appendChild(doneRoleMain);
+    });
+    suppRoleMain.appendChild(suppBody);
+    suppRoleMain.appendChild(suppNextBtn);
+    document.body.appendChild(suppRoleMain);
+
+    assert.strictEqual(document.querySelectorAll('main').length, 0);
+    await automator.startAutoAdvance();
+    const suppFinished = await waitUntil(() => suppNextClicked && !automator.getAutoAdvanceStatus().enabled, 10000);
+    assert.strictEqual(suppFinished, true, '/supplement/ inside [role="main"] must complete and click Go to next item →');
+
+    // 6. <video> inside <div role="main"> waits for metadata (readyState >= 1, duration > 0) and completes playback
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/lecture/vid-no-main/intro';
+    const vidRoleMain = document.createElement('div');
+    vidRoleMain.setAttribute('role', 'main');
+    const slowVid = document.createElement('video');
+    slowVid.readyState = 0;
+    slowVid.duration = NaN;
+    slowVid.play = async () => {
+      slowVid.dispatchEvent(new env.window.Event('ended', { bubbles: true }));
+    };
+    vidRoleMain.appendChild(slowVid);
+    document.body.appendChild(vidRoleMain);
+
+    setTimeout(() => {
+      slowVid.readyState = 1;
+      slowVid.duration = 45;
+      slowVid.dispatchEvent(new env.window.Event('loadedmetadata', { bubbles: true }));
+    }, 300);
+
+    const vidRes = await automator.completeCurrentItem();
+    assert.strictEqual(vidRes.ok, true, `Video inside [role="main"] must await metadata and complete: ${vidRes.error || ''}`);
+    assert.strictEqual(vidRes.status, 'completed');
+    assert.strictEqual(slowVid.currentTime, 45);
+
+    // 7. When a handler fails in full_autopilot, course_automator pauses cleanly instead of skipping forward while PAUSED
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/coach/fail-pause/practice';
+    const failToasts = [];
+    const origToastFn = env.window.CQS.showToast;
+    env.window.CQS.showToast = (m, t) => {
+      failToasts.push(String(m || ''));
+      if (typeof origToastFn === 'function') origToastFn(m, t);
+    };
+    const failReports = [];
+    let simSessionState = 'INSPECTING';
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'START_AUTOPILOT') {
+        simSessionState = 'INSPECTING';
+        return { ok: true, session: { state: simSessionState, active: true, mode: 'full_autopilot' } };
+      }
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: false, error: 'Simulated LLM failure in Full Autopilot' };
+      }
+      if (msg.type === 'FSM_STEP_REPORT') {
+        const rep = msg.report || {};
+        failReports.push(rep);
+        if (rep.event === 'ERROR' || rep.status === 'paused') {
+          simSessionState = 'PAUSED';
+          return { ok: true, nextAction: 'PAUSE', session: { state: 'PAUSED', active: false, mode: 'full_autopilot' } };
+        }
+        return {
+          ok: true,
+          nextAction: simSessionState === 'PAUSED' ? 'PAUSE' : 'CONTINUE',
+          session: { state: simSessionState, active: simSessionState !== 'PAUSED', mode: 'full_autopilot' }
+        };
+      }
+      if (msg.type === 'GET_AUTOPILOT_STATE') {
+        return { ok: true, session: { state: simSessionState, active: simSessionState !== 'PAUSED', mode: 'full_autopilot' } };
+      }
+      return { ok: true };
+    });
+
+    const failRoleMain = document.createElement('div');
+    failRoleMain.setAttribute('role', 'main');
+    const failTa = document.createElement('textarea');
+    let failNextClicked = false;
+    const failNextBtn = document.createElement('button');
+    failNextBtn.textContent = 'Go to next item →';
+    failNextBtn.addEventListener('click', () => {
+      failNextClicked = true;
+    });
+    failRoleMain.appendChild(failTa);
+    failRoleMain.appendChild(failNextBtn);
+    document.body.appendChild(failRoleMain);
+
+    await automator.startAutoAdvance();
+    const pausedCleanly = await waitUntil(
+      () => !automator.getAutoAdvanceStatus().enabled && env.storageData.autoAdvanceEnabled === false,
+      5000
+    );
+    assert.strictEqual(pausedCleanly, true, 'Full Autopilot must stop Auto-Advance cleanly on handler error');
+    assert.strictEqual(failNextClicked, false, 'Must NEVER click Next / advance while FSM is PAUSED');
+    assert.strictEqual(failToasts.some((t) => /Skipping/i.test(t)), false, 'Must NEVER toast "Skipping" on Full Autopilot handler error');
+    assert.ok(failReports.some((r) => r.status === 'paused'), 'Must report status="paused" to FSM_STEP_REPORT');
+    assert.ok(document.getElementById('cqs-auto-pill'), 'Paused pill must remain visible on Full Autopilot error');
+
+    // 8. background.js START_AUTOPILOT & UPDATE_AUTOPILOT_MODE resume PAUSED/IDLE sessions cleanly into INSPECTING
+    let bgStore = {
+      ...defaults.DEFAULT_SETTINGS,
+      autopilotMode: 'copilot',
+      autoAdvanceEnabled: false
+    };
+    let bgCb = null;
+    const bgTabsMap = { 77: { id: 77, url: 'https://www.coursera.org/learn/agentic/supplement/s1/read', status: 'complete' } };
+    const bgEnv = {
+      URL, AbortController, Set, Map, Promise, Error, Date, Math, JSON, console, setTimeout, clearTimeout,
+      CourseraSolverDefaults: defaults,
+      CQS_BG: {
+        promptBuilder: require(path.join(ROOT, 'bg/prompt_builder.js')),
+        responseParser: require(path.join(ROOT, 'bg/response_parser.js')),
+        autopilotFsm: require(path.join(ROOT, 'bg/autopilot_fsm.js')),
+        jupyterSolver: { parseJupyterLabUrl: () => ({ isJupyter: false }) },
+        cdpController: { async attach() {}, async detach() {}, handleExternalDetach() {} },
+        computerUseAgent: { abortTask() {} }
+      },
+      importScripts() {},
+      fetch: async () => ({ ok: true, status: 200, async json() { return {}; } }),
+      chrome: {
+        storage: {
+          local: {
+            async get(keys) {
+              const out = {};
+              const arr = Array.isArray(keys) ? keys : [keys];
+              for (const k of arr) if (k in bgStore) out[k] = bgStore[k];
+              return out;
+            },
+            async set(obj) { Object.assign(bgStore, obj); }
+          }
+        },
+        tabs: {
+          async get(id) { return bgTabsMap[id]; },
+          async query() { return [bgTabsMap[77]]; },
+          async sendMessage() { return { ok: true }; },
+          onCreated: { addListener() {} },
+          onUpdated: { addListener() {} },
+          onRemoved: { addListener() {} }
+        },
+        permissions: { async contains() { return true; } },
+        alarms: { async create() {}, async clear() {}, onAlarm: { addListener() {} } },
+        debugger: { onDetach: { addListener() {} } },
+        commands: { onCommand: { addListener() {} } },
+        runtime: { onInstalled: { addListener() {} }, onMessage: { addListener(cb) { bgCb = cb; } } }
+      }
+    };
+    bgEnv.globalThis = bgEnv;
+    vm.createContext(bgEnv);
+    vm.runInContext(readRepoFile('background.js'), bgEnv, { filename: 'background.js' });
+    const invokeBg = (msg) => new Promise((resolve) => bgCb(msg, { tab: bgTabsMap[77] }, resolve));
+
+    await invokeBg({ type: 'START_AUTOPILOT', mode: 'full_autopilot', tabId: 77 });
+    await invokeBg({ type: 'STOP_AUTOPILOT', tabId: 77, reason: 'Paused for test', isError: true });
+    const pausedState = await invokeBg({ type: 'GET_AUTOPILOT_STATE', tabId: 77 });
+    assert.strictEqual(pausedState.session.state, 'PAUSED');
+
+    const resumedStart = await invokeBg({ type: 'START_AUTOPILOT', mode: 'full_autopilot', tabId: 77, fromContent: true, resume: true });
+    assert.strictEqual(resumedStart.session.state, 'INSPECTING', 'START_AUTOPILOT resume must transition PAUSED -> INSPECTING');
+    assert.strictEqual(resumedStart.session.lastError, null);
+
+    await invokeBg({ type: 'STOP_AUTOPILOT', tabId: 77, reason: 'Paused again' });
+    bgStore.autoAdvanceEnabled = true;
+    const resumedMode = await invokeBg({ type: 'UPDATE_AUTOPILOT_MODE', tabId: 77, mode: 'full_autopilot' });
+    assert.strictEqual(resumedMode.session.state, 'INSPECTING', 'UPDATE_AUTOPILOT_MODE while autoAdvanceEnabled=true must transition PAUSED -> INSPECTING');
+
+    automator.cleanup();
   })
 ];
 

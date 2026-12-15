@@ -98,7 +98,15 @@
 
   function getMainRoot() {
     if (typeof document === 'undefined') return null;
-    return document.querySelector('main') || document.querySelector('[role="main"]') || null;
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    if (domUtils && typeof domUtils.getCourseMainContainer === 'function') {
+      return domUtils.getCourseMainContainer(document);
+    }
+    return (
+      document.querySelector('main, [role="main"], #rendered-content') ||
+      document.body ||
+      null
+    );
   }
 
   function isInsideNavOrSidebar(el) {
@@ -109,6 +117,10 @@
   }
 
   function isElementVisible(el) {
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    if (domUtils && typeof domUtils.isElementVisible === 'function') {
+      return domUtils.isElementVisible(el);
+    }
     if (!el || el.isConnected === false) return false;
     if (el.hidden) return false;
     if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') {
@@ -120,7 +132,7 @@
     if (typeof getComputedStyle === 'function') {
       try {
         const style = getComputedStyle(el);
-        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+        if (style && (style.display === 'none' || style.visibility === 'hidden')) {
           return false;
         }
       } catch {
@@ -600,7 +612,7 @@
     const autoSubmit = options.autoSubmit === true;
     const main = getMainRoot();
     if (!main) {
-      return { ok: false, error: 'No visible <main> container found on peer assignment page.' };
+      return { ok: false, error: 'No course content container found on peer assignment page.' };
     }
 
     const form = scrapePeerSubmissionForm(main);
@@ -851,7 +863,7 @@
     const targetCount = Math.min(10, Math.max(1, parseInt(options.reviewCount || 3, 10) || 3));
     const main = getMainRoot();
     if (!main) {
-      return { ok: false, error: 'No visible <main> container found on peer review page.' };
+      return { ok: false, error: 'No course content container found on peer review page.' };
     }
 
     let reviewsCompleted = 0;

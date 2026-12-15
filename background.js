@@ -636,12 +636,19 @@ async function handleStartAutopilot(message, sender) {
   }
   const existing = await autopilotFsm.getSession(tab.id);
   let session;
-  if (message.fromContent && existing && autopilotFsm.isSessionActive(existing)) {
+  if (existing && (message.fromContent || message.resume)) {
     existing.mode = mode;
     if (message.url || tab.url) {
       existing.url = message.url || tab.url;
     }
-    autopilotFsm.appendLog(existing, 'info', `Refreshed autopilot session in ${mode} mode.`);
+    if (existing.state === 'PAUSED' || existing.state === 'IDLE' || !autopilotFsm.isSessionActive(existing)) {
+      existing.state = 'INSPECTING';
+      existing.lastError = null;
+      existing.retriesForCurrentItem = 0;
+      autopilotFsm.appendLog(existing, 'info', `Resumed autopilot session in ${mode} mode [INSPECTING].`);
+    } else {
+      autopilotFsm.appendLog(existing, 'info', `Refreshed autopilot session in ${mode} mode.`);
+    }
     session = await autopilotFsm.saveSession(existing);
   } else {
     session = autopilotFsm.createSession(tab.id, mode, message.url || tab.url || '');
@@ -804,7 +811,10 @@ async function handleFsmStepReport(message, sender) {
   if (!session) {
     session = autopilotFsm.createSession(tab.id, settings.autopilotMode, (message.report && message.report.url) || tab.url || '');
   }
-  const report = message.report || {};
+  const rawReport = message.report || {};
+  const report = !rawReport.event && rawReport.status === 'paused'
+    ? { ...rawReport, event: 'ERROR', error: rawReport.error || rawReport.details || 'Autopilot paused.' }
+    : rawReport;
   const detailsText = typeof report.details === 'string' ? report.details.trim() : '';
 
   if (report.event === 'STEP_LOG') {
@@ -813,7 +823,12 @@ async function handleFsmStepReport(message, sender) {
     }
     const saved = await autopilotFsm.saveSession(session);
     await syncAutopilotAlarm();
-    return { ok: true, nextAction: 'CONTINUE', session: saved };
+    const isHalted =
+      saved.state === 'PAUSED' ||
+      saved.state === 'IDLE' ||
+      saved.state === 'STOPPED' ||
+      saved.state === 'COMPLETED';
+    return { ok: true, nextAction: isHalted ? 'PAUSE' : 'CONTINUE', session: saved };
   }
 
   const { session: nextSession, nextAction } = autopilotFsm.transitionStep(
@@ -1405,8 +1420,18 @@ async function handleUpdateAutopilotMode(message, sender) {
   let session = await autopilotFsm.getSession(tab.id);
   if (session) {
     session.mode = mode;
-    autopilotFsm.appendLog(session, 'info', `Switched autopilot mode to ${mode}.`);
+    const settings = await getSettings();
+    const shouldResume = Boolean(message?.resume) || Boolean(settings.autoAdvanceEnabled);
+    if ((session.state === 'PAUSED' || session.state === 'IDLE') && shouldResume) {
+      session.state = 'INSPECTING';
+      session.lastError = null;
+      session.retriesForCurrentItem = 0;
+      autopilotFsm.appendLog(session, 'info', `Switched autopilot mode to ${mode} and resumed [INSPECTING].`);
+    } else {
+      autopilotFsm.appendLog(session, 'info', `Switched autopilot mode to ${mode}.`);
+    }
     session = await autopilotFsm.saveSession(session);
+    await syncAutopilotAlarm();
   }
   return { ok: true, mode, session };
 }

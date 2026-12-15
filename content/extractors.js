@@ -824,7 +824,12 @@
       : '';
     const isAssignmentSubmission = /\/assignment-submission\//i.test(pathname) || /\/assignment-submission\//i.test(hash);
 
-    const mainRoot = document.querySelector('main, [role="main"], #main-content, .rc-ItemLayout') || document.body;
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    const mainRoot =
+      (domUtils && typeof domUtils.getCourseMainContainer === 'function'
+        ? domUtils.getCourseMainContainer(document)
+        : document.querySelector('main, [role="main"], #main-content, #rendered-content, .rc-ItemLayout')) ||
+      document.body;
     if (!mainRoot || typeof mainRoot.querySelectorAll !== 'function') return '';
 
     const sectionHeadingRe = /^(?:overview|goals?|scenario|instructions?|background|context)\b/i;

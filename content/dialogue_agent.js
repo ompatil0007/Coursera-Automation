@@ -76,7 +76,15 @@
 
   function getMainRoot() {
     if (typeof document === 'undefined') return null;
-    return document.querySelector('main') || document.querySelector('[role="main"]') || null;
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    if (domUtils && typeof domUtils.getCourseMainContainer === 'function') {
+      return domUtils.getCourseMainContainer(document);
+    }
+    return (
+      document.querySelector('main, [role="main"], #rendered-content') ||
+      document.body ||
+      null
+    );
   }
 
   function isInsideNavOrSidebar(el) {
@@ -87,6 +95,10 @@
   }
 
   function isElementVisible(el) {
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    if (domUtils && typeof domUtils.isElementVisible === 'function') {
+      return domUtils.isElementVisible(el);
+    }
     if (!el || el.isConnected === false) return false;
     if (el.hidden) return false;
     if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') {
@@ -98,7 +110,7 @@
     if (typeof getComputedStyle === 'function') {
       try {
         const style = getComputedStyle(el);
-        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+        if (style && (style.display === 'none' || style.visibility === 'hidden')) {
           return false;
         }
       } catch {
@@ -132,6 +144,12 @@
     if (typeof document === 'undefined' || typeof location === 'undefined') return false;
     const main = getMainRoot();
     if (!main || !isElementVisible(main)) return false;
+    if (
+      main === document.body &&
+      !Array.from(main.children || []).some((ch) => !isInsideNavOrSidebar(ch) && isElementVisible(ch))
+    ) {
+      return false;
+    }
     const url = location.href || '';
     if (/\/(?:dialogue|coach)(?:\/|$|\?)/i.test(url)) return true;
     const hasDialogueMarkers = Boolean(
@@ -152,6 +170,12 @@
     if (typeof document === 'undefined' || typeof location === 'undefined') return false;
     const main = getMainRoot();
     if (!main || !isElementVisible(main)) return false;
+    if (
+      main === document.body &&
+      !Array.from(main.children || []).some((ch) => !isInsideNavOrSidebar(ch) && isElementVisible(ch))
+    ) {
+      return false;
+    }
     const url = location.href || '';
     if (/\/discussionPrompt(?:\/|$|\?)|\/discussions?(?:\/|$|\?)/i.test(url)) return true;
     return Boolean(
@@ -601,7 +625,7 @@
     const autoSend = options.autoSend === true;
     let main = getMainRoot();
     if (!main) {
-      return { ok: false, error: 'No visible <main> container found on dialogue page.' };
+      return { ok: false, error: 'No course content container found on dialogue page.' };
     }
 
     const startRes = await ensureDialogueStarted(main, options);
@@ -625,6 +649,7 @@
         return { ok: false, aborted: true, status: 'aborted', turnsUsed };
       }
 
+      main = getMainRoot() || main;
       if (isDialogueCompleted()) {
         await sleepCancellable(350);
         return { ok: true, status: 'completed', turnsUsed };
@@ -642,13 +667,14 @@
             await sleepCancellable(350);
             return { ok: true, status: 'completed', turnsUsed };
           }
-          composer = findChatComposer(getMainRoot() || main);
+          main = getMainRoot() || main;
+          composer = findChatComposer(main);
         }
       }
       if (!composer) {
         return {
           ok: false,
-          error: 'Could not locate visible text chat composer in <main>.',
+          error: 'Could not locate visible text chat composer in course workspace.',
           turnsUsed
         };
       }
@@ -780,7 +806,7 @@
     const autoPost = options.autoPost === true;
     const main = getMainRoot();
     if (!main) {
-      return { ok: false, error: 'No visible <main> container found on discussion page.' };
+      return { ok: false, error: 'No course content container found on discussion page.' };
     }
 
     if (hasCompletedBanner(main)) {

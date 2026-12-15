@@ -1,7 +1,9 @@
 (function () {
   'use strict';
 
-  window.CQS = window.CQS || {};
+  if (typeof window !== 'undefined') {
+    window.CQS = window.CQS || {};
+  }
 
   function normalizeWhitespace(str) {
     return typeof str === 'string' ? str.replace(/\s+/g, ' ').trim() : '';
@@ -171,10 +173,135 @@
     return '';
   }
 
-  window.CQS.dom = {
+  function isElementVisible(el) {
+    if (!el || el.nodeType !== 1 || el.isConnected === false) return false;
+    if (el.hidden === true || (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden'))) {
+      return false;
+    }
+    if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+    if (
+      el.classList &&
+      typeof el.classList.contains === 'function' &&
+      (el.classList.contains('hidden') || el.classList.contains('cqs-hidden'))
+    ) {
+      return false;
+    }
+    if (
+      typeof el.closest === 'function' &&
+      el.closest('[hidden], [aria-hidden="true"], .hidden, .cqs-hidden')
+    ) {
+      return false;
+    }
+
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) {
+        return false;
+      }
+      cur = cur.parentElement || (cur.parentNode && cur.parentNode.nodeType === 1 ? cur.parentNode : null);
+    }
+
+    const doc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const win = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+    let computedStyle = null;
+    if (win && typeof win.getComputedStyle === 'function') {
+      try {
+        computedStyle = win.getComputedStyle(el);
+        if (
+          computedStyle &&
+          (computedStyle.display === 'none' || computedStyle.visibility === 'hidden')
+        ) {
+          return false;
+        }
+      } catch {
+        // Ignore computed style errors on synthetic or detached nodes
+      }
+    }
+
+    if (typeof el.getBoundingClientRect === 'function') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && typeof rect.width === 'number' && typeof rect.height === 'number') {
+          if (rect.width <= 0 || rect.height <= 0) {
+            const allZeros =
+              rect.width === 0 &&
+              rect.height === 0 &&
+              (!rect.top || rect.top === 0) &&
+              (!rect.left || rect.left === 0) &&
+              (!rect.right || rect.right === 0) &&
+              (!rect.bottom || rect.bottom === 0);
+            const explicitZero =
+              (el.style && (el.style.width === '0px' || el.style.height === '0px')) ||
+              (computedStyle && (computedStyle.width === '0px' || computedStyle.height === '0px'));
+            if (!allZeros || explicitZero) {
+              return false;
+            }
+          }
+        }
+      } catch {
+        // Ignore layout errors in synthetic DOMs
+      }
+    }
+
+    return true;
+  }
+
+  function isExcludedWorkspaceChrome(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(
+      el.closest(
+        'nav, aside, header, [role="navigation"], [role="banner"], [data-testid*="sidebar" i], [data-testid*="outline" i], [class*="Sidebar" i], [class*="sidebar" i]'
+      )
+    );
+  }
+
+  function getCourseMainContainer(doc = typeof document !== 'undefined' ? document : null) {
+    if (!doc) return null;
+    const tiers = [
+      'main',
+      '[role="main"]',
+      '[data-testid="item-page-content"], .item-page-content, .rc-ItemBox, [class*="ItemPageContent" i], [class*="item-page" i]',
+      '#main-content',
+      '#rendered-content',
+      '.rc-ItemLayout'
+    ];
+
+    for (const selector of tiers) {
+      let candidates = [];
+      if (typeof doc.querySelectorAll === 'function') {
+        candidates = Array.from(doc.querySelectorAll(selector));
+      } else if (typeof doc.querySelector === 'function') {
+        const single = doc.querySelector(selector);
+        if (single) candidates = [single];
+      }
+      for (const el of candidates) {
+        if (isElementVisible(el) && !isExcludedWorkspaceChrome(el)) {
+          return el;
+        }
+      }
+    }
+
+    return doc.body || null;
+  }
+
+  const domApi = {
     normalizeWhitespace,
     cleanText,
     extractMathAwareText,
-    getFieldLabel
+    getFieldLabel,
+    isElementVisible,
+    getCourseMainContainer
   };
+
+  if (typeof window !== 'undefined') {
+    window.CQS = window.CQS || {};
+    window.CQS.dom = domApi;
+    window.CQS.domUtils = domApi;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = domApi;
+  }
 })();
