@@ -83,7 +83,28 @@ function isFailoverEligible(err) {
   return typeof err.status === 'number' && FAILOVER_ELIGIBLE_STATUSES.has(err.status);
 }
 
-async function callGroq(apiKey, model, prompt, timeoutMs) {
+async function callGroq(apiKey, model, prompt, timeoutMs, options = {}) {
+  const expectJson = options.expectJson !== false;
+  const defaultSystem = expectJson
+    ? 'You output strictly valid JSON with no extra commentary.'
+    : 'You are a helpful, concise assistant.';
+  const systemContent = typeof options.systemPrompt === 'string' && options.systemPrompt.trim()
+    ? options.systemPrompt.trim()
+    : defaultSystem;
+  const payload = {
+    model,
+    temperature: typeof options.temperature === 'number'
+      ? options.temperature
+      : (options.rawText ? 0.3 : 0.1),
+    messages: [
+      { role: 'system', content: systemContent },
+      { role: 'user', content: prompt }
+    ]
+  };
+  if (typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens) && options.maxTokens > 0) {
+    payload.max_tokens = Math.round(options.maxTokens);
+  }
+
   const response = await fetchWithTimeout(
     'https://api.groq.com/openai/v1/chat/completions',
     {
@@ -92,14 +113,7 @@ async function callGroq(apiKey, model, prompt, timeoutMs) {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${apiKey}`
       },
-      body: JSON.stringify({
-        model,
-        temperature: 0.1,
-        messages: [
-          { role: 'system', content: 'You output strictly valid JSON with no extra commentary.' },
-          { role: 'user', content: prompt }
-        ]
-      })
+      body: JSON.stringify(payload)
     },
     timeoutMs
   );
@@ -116,11 +130,38 @@ async function callGroq(apiKey, model, prompt, timeoutMs) {
   if (!content) {
     throw new Error('Groq API returned an empty response.');
   }
-  return responseParser.extractJsonFromText(content);
+  return options.rawText ? content : responseParser.extractJsonFromText(content);
 }
 
-async function callGemini(apiKey, model, prompt, timeoutMs) {
+async function callGemini(apiKey, model, prompt, timeoutMs, options = {}) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const generationConfig = {
+    temperature: typeof options.temperature === 'number'
+      ? options.temperature
+      : (options.rawText ? 0.3 : 0.1)
+  };
+  if (!options.rawText || options.expectJson === true) {
+    generationConfig.responseMimeType = 'application/json';
+  }
+  if (typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens) && options.maxTokens > 0) {
+    generationConfig.maxOutputTokens = Math.round(options.maxTokens);
+  }
+
+  const body = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: prompt }]
+      }
+    ],
+    generationConfig
+  };
+  if (typeof options.systemPrompt === 'string' && options.systemPrompt.trim()) {
+    body.systemInstruction = {
+      parts: [{ text: options.systemPrompt.trim() }]
+    };
+  }
+
   const response = await fetchWithTimeout(
     url,
     {
@@ -128,18 +169,7 @@ async function callGemini(apiKey, model, prompt, timeoutMs) {
       headers: {
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: prompt }]
-          }
-        ],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: 'application/json'
-        }
-      })
+      body: JSON.stringify(body)
     },
     timeoutMs
   );
@@ -156,15 +186,15 @@ async function callGemini(apiKey, model, prompt, timeoutMs) {
   if (!content) {
     throw new Error('Gemini API returned an empty response.');
   }
-  return responseParser.extractJsonFromText(content);
+  return options.rawText ? content : responseParser.extractJsonFromText(content);
 }
 
-async function callGeminiWithFailover(keys, model, prompt, timeoutMs) {
+async function callGeminiWithFailover(keys, model, prompt, timeoutMs, options = {}) {
   const validKeys = keys.map((k) => (k || '').trim()).filter(Boolean);
   let lastError = null;
   for (let i = 0; i < validKeys.length; i++) {
     try {
-      return await callGemini(validKeys[i], model, prompt, timeoutMs);
+      return await callGemini(validKeys[i], model, prompt, timeoutMs, options);
     } catch (err) {
       lastError = err;
       if (i < validKeys.length - 1 && isFailoverEligible(err)) {
@@ -246,6 +276,97 @@ async function solveQuestions(questions, tabId) {
   );
 
   return { answers, provider, model, batchCount: batches.length };
+}
+
+async function generateAgentCompletion(message, sender) {
+  const userPrompt = typeof message?.userPrompt === 'string' ? message.userPrompt.trim() : '';
+  if (!userPrompt) {
+    return { ok: false, error: 'Missing userPrompt for agent completion.' };
+  }
+
+  const systemPrompt = typeof message?.systemPrompt === 'string' ? message.systemPrompt.trim() : '';
+  const expectJson = Boolean(message?.expectJson);
+  const maxTokens = typeof message?.maxTokens === 'number' && Number.isFinite(message.maxTokens)
+    ? message.maxTokens
+    : undefined;
+
+  const settings = await getSettings();
+  const provider = settings.llmProvider;
+  const model = provider === 'groq' ? settings.groqModel : settings.geminiModel;
+  const timeoutMs = settings.requestTimeoutMs;
+
+  let candidateGeminiKeys = [];
+  if (provider === 'groq') {
+    const check = validateApiKey('groq', settings.groqApiKey);
+    if (!check.valid) {
+      return { ok: false, error: check.error };
+    }
+  } else {
+    candidateGeminiKeys = [settings.geminiApiKey, settings.geminiBackupApiKey]
+      .map((k) => (k || '').trim())
+      .filter((k) => k && validateApiKey('gemini', k).valid);
+    if (candidateGeminiKeys.length === 0) {
+      return { ok: false, error: 'Please enter a valid Gemini API key (starts with "AIza" or "AQ.").' };
+    }
+  }
+
+  const tabId = typeof message?.tabId === 'number' && Number.isFinite(message.tabId)
+    ? message.tabId
+    : (sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null);
+
+  if (tabId !== null && autopilotFsm) {
+    const activeSession = await autopilotFsm.getSession(tabId);
+    if (activeSession && autopilotFsm.isSessionActive(activeSession)) {
+      if (activeSession.apiCallsUsed >= settings.maxApiCallsPerRun) {
+        activeSession.state = 'PAUSED';
+        activeSession.lastError = 'API call budget exceeded for this run.';
+        autopilotFsm.appendLog(activeSession, 'warn', activeSession.lastError);
+        await autopilotFsm.saveSession(activeSession);
+        await syncAutopilotAlarm();
+        return { ok: false, error: 'API call budget exceeded for this run.', budgetExceeded: true };
+      }
+      const budgetRes = await autopilotFsm.recordApiCall(tabId, 1, settings.maxApiCallsPerRun);
+      if (budgetRes && budgetRes.budgetExceeded) {
+        await syncAutopilotAlarm();
+        return { ok: false, error: 'API call budget exceeded for this run.', budgetExceeded: true };
+      }
+    }
+  }
+
+  const llmOptions = {
+    rawText: true,
+    systemPrompt,
+    expectJson,
+    maxTokens
+  };
+
+  try {
+    const text = provider === 'groq'
+      ? await callGroq(settings.groqApiKey.trim(), model, userPrompt, timeoutMs, llmOptions)
+      : await callGeminiWithFailover(candidateGeminiKeys, model, userPrompt, timeoutMs, llmOptions);
+
+    let parsed = null;
+    if (expectJson) {
+      try {
+        parsed = responseParser.extractJsonFromText(text);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    return {
+      ok: true,
+      text,
+      parsed,
+      provider,
+      model
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err && err.message ? err.message : String(err)
+    };
+  }
 }
 
 async function testApiKey(provider, apiKey) {
@@ -453,6 +574,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     solveQuestions(message.questions || [], senderTabId)
       .then((result) => sendResponse({ ok: true, ...result }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'GENERATE_AGENT_COMPLETION') {
+    generateAgentCompletion(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
     return true;
   }
 
