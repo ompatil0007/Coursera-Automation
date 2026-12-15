@@ -124,10 +124,10 @@ async function run() {
     assert.ok(popupHtmlIds.has(id), `popup.js references missing id="${id}" in popup.html`);
   }
   assert.ok(popupHtmlIds.has('copyDiagnosticsBtn'), 'popup.html must contain #copyDiagnosticsBtn');
-  assert.ok(popupHtml.includes('>v4.1<'), 'popup.html header pill must show v4.1');
-  assert.strictEqual(manifest.version, '4.1.0', 'manifest.json version must be 4.1.0');
+  assert.ok(popupHtml.includes('>v4.1.1<'), 'popup.html header pill must show v4.1.1');
+  assert.strictEqual(manifest.version, '4.1.1', 'manifest.json version must be 4.1.1');
   assert.ok(manifest.commands && manifest.commands['solve-current-quiz'], 'manifest.json must define solve-current-quiz command');
-  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v4.1 + commands verified).`);
+  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html (v4.1.1 + commands verified).`);
 
   const optionsHtmlIds = collectHtmlIds(optionsHtml);
   const optionsJsIds = collectJsGetElementByIds(optionsJs);
