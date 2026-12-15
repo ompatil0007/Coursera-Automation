@@ -1,7 +1,9 @@
-importScripts('defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js');
+importScripts('defaults.js', 'bg/prompt_builder.js', 'bg/response_parser.js', 'bg/autopilot_fsm.js');
 
-const { DEFAULT_SETTINGS, validateApiKey } = CourseraSolverDefaults;
-const { promptBuilder, responseParser } = CQS_BG;
+const { DEFAULT_SETTINGS, validateApiKey, normalizeSettings } = CourseraSolverDefaults;
+const { promptBuilder, responseParser, autopilotFsm } = CQS_BG;
+
+const AUTOPILOT_ALARM_NAME = 'cqs-autopilot-heartbeat';
 
 const FAILOVER_ELIGIBLE_STATUSES = new Set([429, 401, 403, 500, 502, 503, 504]);
 const CONTENT_SCRIPT_FILES = [
@@ -27,14 +29,22 @@ function isCourseraUrl(url) {
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
-  return { ...DEFAULT_SETTINGS, ...stored };
+  return normalizeSettings ? normalizeSettings(stored) : { ...DEFAULT_SETTINGS, ...stored };
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
   const current = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
   const toSet = {};
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-    if (current[key] === undefined || current[key] === '') {
+    if (typeof value === 'boolean' || typeof value === 'number') {
+      if (current[key] === undefined) {
+        toSet[key] = value;
+      }
+    } else if (value === '') {
+      if (current[key] === undefined) {
+        toSet[key] = value;
+      }
+    } else if (current[key] === undefined || current[key] === '') {
       toSet[key] = value;
     }
   }
@@ -167,12 +177,25 @@ async function callGeminiWithFailover(keys, model, prompt, timeoutMs) {
   throw lastError || new Error('No Gemini API key configured.');
 }
 
-async function solveQuestions(questions) {
+async function solveQuestions(questions, tabId) {
   const settings = await getSettings();
   const provider = settings.llmProvider;
   const model = provider === 'groq' ? settings.groqModel : settings.geminiModel;
   const timeoutMs = settings.requestTimeoutMs;
   const maxCharsPerBatch = settings.maxCharsPerBatch;
+
+  const hasTabId = typeof tabId === 'number' && Number.isFinite(tabId);
+  if (hasTabId && autopilotFsm) {
+    const activeSession = await autopilotFsm.getSession(tabId);
+    if (activeSession && autopilotFsm.isSessionActive(activeSession) && activeSession.apiCallsUsed >= settings.maxApiCallsPerRun) {
+      activeSession.state = 'PAUSED';
+      activeSession.lastError = `API call budget limit reached (${activeSession.apiCallsUsed}/${settings.maxApiCallsPerRun}).`;
+      autopilotFsm.appendLog(activeSession, 'warn', activeSession.lastError);
+      await autopilotFsm.saveSession(activeSession);
+      await syncAutopilotAlarm();
+      throw new Error(activeSession.lastError);
+    }
+  }
 
   let candidateGeminiKeys = [];
   if (provider === 'groq') {
@@ -197,6 +220,14 @@ async function solveQuestions(questions) {
   const includeReasoning = Boolean(settings.includeReasoning);
 
   for (const batch of batches) {
+    if (hasTabId && autopilotFsm) {
+      const budgetRes = await autopilotFsm.recordApiCall(tabId, 1, settings.maxApiCallsPerRun);
+      if (budgetRes.budgetExceeded) {
+        await syncAutopilotAlarm();
+        throw new Error(`API call budget exceeded (${budgetRes.apiCallsUsed}/${settings.maxApiCallsPerRun}).`);
+      }
+    }
+
     const prompt = promptBuilder.buildQuizPrompt(batch, { includeReasoning });
     const parsed = provider === 'groq'
       ? await callGroq(settings.groqApiKey.trim(), model, prompt, timeoutMs)
@@ -252,11 +283,174 @@ async function testApiKey(provider, apiKey) {
   return { ok: true, message: 'Gemini API key is valid and active.' };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+async function resolveTargetTab(message, sender) {
+  if (message && typeof message.tabId === 'number' && Number.isFinite(message.tabId)) {
+    try {
+      return await chrome.tabs.get(message.tabId);
+    } catch {
+      return { id: message.tabId, url: message.url || '' };
+    }
+  }
+  if (sender && sender.tab && typeof sender.tab.id === 'number') {
+    return sender.tab;
+  }
+  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return activeTab || null;
+}
+
+async function sendMessageWithContentFallback(tabId, payload) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, payload);
+  } catch {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: CONTENT_SCRIPT_FILES
+    });
+    return await chrome.tabs.sendMessage(tabId, payload);
+  }
+}
+
+async function syncAutopilotAlarm() {
+  if (!chrome.alarms || !autopilotFsm) return;
+  const sessions = await autopilotFsm.getAllSessions();
+  const hasActive = Object.values(sessions).some((s) => autopilotFsm.isSessionActive(s));
+  if (hasActive) {
+    await chrome.alarms.create(AUTOPILOT_ALARM_NAME, { periodInMinutes: 0.5 });
+  } else {
+    await chrome.alarms.clear(AUTOPILOT_ALARM_NAME);
+  }
+}
+
+async function handleStartAutopilot(message, sender) {
+  const tab = await resolveTargetTab(message, sender);
+  if (!tab || typeof tab.id !== 'number') {
+    return { ok: false, error: 'No active tab found for Autopilot.' };
+  }
+  const settings = await getSettings();
+  const mode = message.mode === 'full_autopilot' || message.mode === 'copilot'
+    ? message.mode
+    : settings.autopilotMode;
+  const session = autopilotFsm.createSession(tab.id, mode, message.url || tab.url || '');
+  await autopilotFsm.saveSession(session);
+  await syncAutopilotAlarm();
+
+  if (isCourseraUrl(tab.url || message.url || '')) {
+    try {
+      await sendMessageWithContentFallback(tab.id, {
+        type: 'SET_AUTO_ADVANCE',
+        enabled: true,
+        mode,
+        fromBackground: true,
+        session
+      });
+    } catch (err) {
+      autopilotFsm.appendLog(session, 'warn', `Could not notify tab content script: ${err.message || err}`);
+      await autopilotFsm.saveSession(session);
+    }
+  }
+
+  return { ok: true, session };
+}
+
+async function handleStopAutopilot(message, sender) {
+  const tab = await resolveTargetTab(message, sender);
+  if (!tab || typeof tab.id !== 'number') {
+    return { ok: false, error: 'No target tab found.' };
+  }
+  const reason = (message && message.reason) || 'Autopilot stopped.';
+  let session = await autopilotFsm.getSession(tab.id);
+  if (session) {
+    session.state = 'PAUSED';
+    session.lastError = message && message.isError ? reason : null;
+    autopilotFsm.appendLog(session, 'info', reason);
+    session = await autopilotFsm.saveSession(session);
+  }
+  await syncAutopilotAlarm();
+
+  if (!message.fromContent && isCourseraUrl(tab.url || '')) {
+    try {
+      await chrome.tabs.sendMessage(tab.id, {
+        type: 'SET_AUTO_ADVANCE',
+        enabled: false,
+        reason,
+        fromBackground: true
+      });
+    } catch {
+      // Tab may already be closed or navigated away
+    }
+  }
+
+  return { ok: true, session, message: reason };
+}
+
+async function handleFsmStepReport(message, sender) {
+  const tab = await resolveTargetTab(message, sender);
+  if (!tab || typeof tab.id !== 'number') {
+    return { ok: false, error: 'No target tab found for FSM report.' };
+  }
+  const settings = await getSettings();
+  let session = await autopilotFsm.getSession(tab.id);
+  if (!session) {
+    session = autopilotFsm.createSession(tab.id, settings.autopilotMode, (message.report && message.report.url) || tab.url || '');
+  }
+  const { session: nextSession, nextAction } = autopilotFsm.transitionStep(
+    session,
+    message.report || {},
+    settings
+  );
+  const saved = await autopilotFsm.saveSession(nextSession);
+  await syncAutopilotAlarm();
+  return { ok: true, nextAction, session: saved };
+}
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener(async (alarm) => {
+    if (!alarm || alarm.name !== AUTOPILOT_ALARM_NAME) return;
+    const sessions = await autopilotFsm.getAllSessions();
+    for (const session of Object.values(sessions)) {
+      if (!autopilotFsm.isSessionActive(session)) continue;
+      let tab = null;
+      try {
+        tab = await chrome.tabs.get(session.parentTabId);
+      } catch {
+        await autopilotFsm.deleteSession(session.parentTabId);
+        continue;
+      }
+      if (!tab || !isCourseraUrl(tab.url)) continue;
+      try {
+        await sendMessageWithContentFallback(tab.id, {
+          type: 'AUTOPILOT_TICK',
+          session
+        });
+      } catch {
+        // Ignore transient navigation errors; next alarm tick will retry
+      }
+    }
+    await syncAutopilotAlarm();
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener(async (tabId) => {
+    await autopilotFsm.deleteSession(tabId);
+    const sessions = await autopilotFsm.getAllSessions();
+    for (const session of Object.values(sessions)) {
+      if (session && session.childTabId === tabId) {
+        session.childTabId = null;
+        autopilotFsm.appendLog(session, 'info', `Child tab ${tabId} closed.`);
+        await autopilotFsm.saveSession(session);
+      }
+    }
+    await syncAutopilotAlarm();
+  });
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
 
   if (message.type === 'SOLVE_QUESTIONS') {
-    solveQuestions(message.questions || [])
+    const senderTabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+    solveQuestions(message.questions || [], senderTabId)
       .then((result) => sendResponse({ ok: true, ...result }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
@@ -266,6 +460,69 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     testApiKey(message.provider, message.apiKey)
       .then((result) => sendResponse(result))
       .catch((err) => sendResponse({ ok: false, message: err.message }));
+    return true;
+  }
+
+  if (message.type === 'START_AUTOPILOT') {
+    handleStartAutopilot(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'STOP_AUTOPILOT') {
+    handleStopAutopilot(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'GET_AUTOPILOT_STATE') {
+    resolveTargetTab(message, sender)
+      .then(async (tab) => {
+        if (!tab || typeof tab.id !== 'number') {
+          sendResponse({ ok: true, session: null });
+          return;
+        }
+        const session = await autopilotFsm.getSession(tab.id);
+        sendResponse({ ok: true, session });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'GET_EXECUTION_LOGS') {
+    resolveTargetTab(message, sender)
+      .then(async (tab) => {
+        if (!tab || typeof tab.id !== 'number') {
+          sendResponse({ ok: true, logs: [], apiCallsUsed: 0 });
+          return;
+        }
+        const session = await autopilotFsm.getSession(tab.id);
+        sendResponse({
+          ok: true,
+          logs: session && Array.isArray(session.logs) ? session.logs : [],
+          apiCallsUsed: session && Number.isFinite(session.apiCallsUsed) ? session.apiCallsUsed : 0
+        });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'FSM_STEP_REPORT') {
+    handleFsmStepReport(message, sender)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'REQUEST_OPTIONAL_PERMISSIONS') {
+    const origins = Array.isArray(message.origins) && message.origins.length > 0
+      ? message.origins
+      : ['https://*/*'];
+    chrome.permissions.request({ origins })
+      .then((granted) => sendResponse({ ok: true, granted: Boolean(granted) }))
+      .catch((err) => sendResponse({ ok: false, granted: false, error: err.message }));
     return true;
   }
 

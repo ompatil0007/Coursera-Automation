@@ -234,9 +234,10 @@
         return false;
       }
       const enabled = Boolean(message.enabled);
+      const opts = { fromBackground: Boolean(message.fromBackground) };
       const action = enabled
-        ? automator.startAutoAdvance()
-        : automator.stopAutoAdvance('Auto-Advance stopped.');
+        ? automator.startAutoAdvance(opts)
+        : automator.stopAutoAdvance(message.reason || 'Auto-Advance stopped.', opts);
       Promise.resolve(action)
         .then((res) => {
           sendResponse({
@@ -248,6 +249,46 @@
         .catch((err) => {
           sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to update Auto-Advance.' });
         });
+      return true;
+    }
+
+    if (message.type === 'AUTOPILOT_TICK') {
+      const automator = window.CQS && window.CQS.automator;
+      if (!automator) {
+        sendResponse({ ok: false, error: 'Course Automator module not loaded.' });
+        return false;
+      }
+      const status = typeof automator.getAutoAdvanceStatus === 'function'
+        ? automator.getAutoAdvanceStatus()
+        : { enabled: false };
+      if (!status.enabled) {
+        const action = typeof automator.resumeAutoAdvanceIfEnabled === 'function'
+          ? automator.resumeAutoAdvanceIfEnabled()
+          : Promise.resolve({ ok: true, resumed: false });
+        Promise.resolve(action)
+          .then((res) => sendResponse({ ok: true, ...(res || {}) }))
+          .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Autopilot tick failed.' }));
+        return true;
+      }
+      if (typeof automator.runAutoAdvanceStep === 'function') {
+        Promise.resolve(automator.runAutoAdvanceStep())
+          .then((res) => sendResponse({ ok: true, stepResult: res || null }))
+          .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Autopilot step failed.' }));
+        return true;
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 'RUN_AUTOPILOT_STEP') {
+      const automator = window.CQS && window.CQS.automator;
+      if (!automator || typeof automator.runAutoAdvanceStep !== 'function') {
+        sendResponse({ ok: false, error: 'Course Automator module not loaded.' });
+        return false;
+      }
+      Promise.resolve(automator.runAutoAdvanceStep())
+        .then((res) => sendResponse({ ok: true, result: res || null }))
+        .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : 'Autopilot step failed.' }));
       return true;
     }
 

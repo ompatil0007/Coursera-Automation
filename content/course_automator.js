@@ -8,15 +8,42 @@
   }
 
   const AUTOMATOR_DEFAULTS = {
+    llmProvider: 'gemini',
+    groqApiKey: '',
+    groqModel: 'openai/gpt-oss-20b',
+    geminiApiKey: '',
+    geminiBackupApiKey: '',
+    geminiModel: 'gemini-3.5-flash-lite',
+    requestTimeoutMs: 30000,
+    maxCharsPerBatch: 14000,
+    includeReasoning: false,
     autoAdvanceEnabled: false,
     autoAdvanceDelayMs: 2000,
     automateVideosAudio: true,
     automateReadings: true,
     automateUngradedPlugins: true,
-    pauseOnAssignments: false
+    pauseOnAssignments: false,
+    autopilotMode: 'copilot',
+    autoSubmitQuizzes: false,
+    minConfidenceToSubmit: 0.85,
+    minQuizDwellSec: 25,
+    maxRetriesPerQuiz: 1,
+    minItemDelayMs: 2500,
+    maxItemDelayMs: 6000,
+    enablePlaybackFallback16x: true,
+    automateCoachDialogues: true,
+    automateDiscussions: true,
+    automatePeerAssignments: false,
+    automateLabsAndLti: false,
+    maxComputerUseTurns: 20,
+    maxApiCallsPerRun: 60
   };
 
   const SAFETY_BLOCKLIST_RE = /submit|honor code|start assignment|resume assignment|try again|reattempt/i;
+  const QUIZ_ENTRY_TEXT_RE = /^(?:start assignment|resume assignment|start quiz|resume quiz|take quiz|try again|retake|reattempt|continue attempt)$/i;
+  const QUIZ_RETRY_TEXT_RE = /try again|retake|reattempt|start new attempt/i;
+  const QUIZ_SUBMIT_TEXT_RE = /^submit(?:\s+(?:assignment|quiz|test))?$/i;
+  const HONOR_CODE_TEXT_RE = /honor code|academic integrity|understand.*submitting|agree/i;
   const MARK_COMPLETE_TEXT_RE = /^mark as completed?$|^complete$/i;
   const COMPLETED_BADGE_TEXT_RE = /^completed$/i;
   const NEXT_ITEM_TEXT_RE = /^(?:go to next item|next item|next)$/i;
@@ -27,29 +54,65 @@
   const LAB_IFRAME_SELECTOR = 'iframe[src*="labs.coursera.org"], iframe[src*="jupyter"], iframe[src*="vocareum"]';
   const UNGRADED_CONTAINER_SELECTOR = '[data-testid="ungraded-widget"], .rc-UngradedWidget, [data-testid="dialogue-item"], .rc-DialogueItem, [data-testid="ungraded-lti"]';
   const READING_CONTAINER_SELECTOR = '.rc-ReadingItem, [data-testid="reading-item"], [data-testid="cml-viewer"]';
+  const IN_VIDEO_QUIZ_SELECTOR = '[data-testid="in-video-quiz"], .rc-InVideoQuiz, .rc-VideoQuizOverlay, [class*="InVideoQuiz"], [class*="VideoQuiz"]';
 
   let autoAdvanceRunning = false;
   let isStepRunning = false;
   let lastCompletedUrl = '';
   let lastObservedHref = '';
+  let quizAttemptEnteredAt = 0;
+  let localRetriesByUrl = {};
   let sessionEpoch = 0;
   let navListener = null;
   let hashListener = null;
   let urlObserver = null;
+  let inVideoQuizObserver = null;
+  let inVideoQuizSolving = false;
+  let handledInVideoOverlays = new WeakSet();
   const pendingTimers = new Set();
 
   function normalizeText(str) {
     return typeof str === 'string' ? str.replace(/\s+/g, ' ').trim() : '';
   }
 
-  function clampDelayMs(val) {
+  function clampIntRange(val, min, max, fallback) {
     const parsed = typeof val === 'number'
       ? val
       : parseInt(val === null || val === undefined ? '' : String(val), 10);
     if (!Number.isFinite(parsed)) {
-      return AUTOMATOR_DEFAULTS.autoAdvanceDelayMs;
+      return fallback;
     }
-    return Math.min(10000, Math.max(1000, Math.round(parsed)));
+    return Math.min(max, Math.max(min, Math.round(parsed)));
+  }
+
+  function clampDelayMs(val) {
+    return clampIntRange(val, 1000, 10000, AUTOMATOR_DEFAULTS.autoAdvanceDelayMs);
+  }
+
+  function clampConfidenceVal(val) {
+    const parsed = typeof val === 'number'
+      ? val
+      : parseFloat(val === null || val === undefined ? '' : String(val));
+    if (!Number.isFinite(parsed)) return AUTOMATOR_DEFAULTS.minConfidenceToSubmit;
+    return Math.round(Math.min(1, Math.max(0.5, parsed)) * 10000) / 10000;
+  }
+
+  function getRandomizedStepDelay(settings) {
+    const hasJitter =
+      settings &&
+      typeof settings.minItemDelayMs === 'number' &&
+      Number.isFinite(settings.minItemDelayMs) &&
+      typeof settings.maxItemDelayMs === 'number' &&
+      Number.isFinite(settings.maxItemDelayMs);
+    if (!hasJitter) {
+      return clampDelayMs(settings && settings.autoAdvanceDelayMs);
+    }
+    const minMs = Math.min(15000, Math.max(1000, Math.round(settings.minItemDelayMs)));
+    const maxMs = Math.min(30000, Math.max(minMs, Math.round(settings.maxItemDelayMs)));
+    if (minMs === maxMs) {
+      return minMs;
+    }
+    return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
   }
 
   function scheduleTimer(fn, ms) {
@@ -124,12 +187,34 @@
       ...(stored || {}),
       ...(override || {})
     };
+    merged.llmProvider = merged.llmProvider === 'groq' ? 'groq' : 'gemini';
+    merged.autopilotMode = merged.autopilotMode === 'full_autopilot' ? 'full_autopilot' : 'copilot';
     merged.autoAdvanceDelayMs = clampDelayMs(merged.autoAdvanceDelayMs);
+    merged.minConfidenceToSubmit = clampConfidenceVal(merged.minConfidenceToSubmit);
+    merged.minQuizDwellSec = clampIntRange(merged.minQuizDwellSec, 0, 180, AUTOMATOR_DEFAULTS.minQuizDwellSec);
+    merged.maxRetriesPerQuiz = clampIntRange(merged.maxRetriesPerQuiz, 0, 3, AUTOMATOR_DEFAULTS.maxRetriesPerQuiz);
+    merged.minItemDelayMs = clampIntRange(merged.minItemDelayMs, 1000, 15000, AUTOMATOR_DEFAULTS.minItemDelayMs);
+    merged.maxItemDelayMs = clampIntRange(
+      merged.maxItemDelayMs,
+      merged.minItemDelayMs,
+      30000,
+      Math.max(merged.minItemDelayMs, AUTOMATOR_DEFAULTS.maxItemDelayMs)
+    );
+    merged.maxComputerUseTurns = clampIntRange(merged.maxComputerUseTurns, 5, 40, AUTOMATOR_DEFAULTS.maxComputerUseTurns);
+    merged.maxApiCallsPerRun = clampIntRange(merged.maxApiCallsPerRun, 10, 300, AUTOMATOR_DEFAULTS.maxApiCallsPerRun);
+
+    merged.includeReasoning = Boolean(merged.includeReasoning);
     merged.automateVideosAudio = Boolean(merged.automateVideosAudio);
     merged.automateReadings = Boolean(merged.automateReadings);
     merged.automateUngradedPlugins = Boolean(merged.automateUngradedPlugins);
     merged.pauseOnAssignments = Boolean(merged.pauseOnAssignments);
     merged.autoAdvanceEnabled = Boolean(merged.autoAdvanceEnabled);
+    merged.autoSubmitQuizzes = Boolean(merged.autoSubmitQuizzes);
+    merged.enablePlaybackFallback16x = merged.enablePlaybackFallback16x !== false;
+    merged.automateCoachDialogues = merged.automateCoachDialogues !== false;
+    merged.automateDiscussions = merged.automateDiscussions !== false;
+    merged.automatePeerAssignments = Boolean(merged.automatePeerAssignments);
+    merged.automateLabsAndLti = Boolean(merged.automateLabsAndLti);
     return merged;
   }
 
@@ -573,7 +658,11 @@
       return { itemType: 'peer_assignment', isCompleted: completedByBadge, details };
     }
 
-    if (/\/(?:exam|quiz|assignment-submission|gradedLti)\//i.test(pathname)) {
+    if (/\/gradedLti\//i.test(pathname)) {
+      return { itemType: 'external_app', isCompleted: completedByBadge, details };
+    }
+
+    if (/\/(?:exam|quiz|assignment-submission)\//i.test(pathname)) {
       return { itemType: 'quiz_or_assignment', isCompleted: completedByBadge, details };
     }
 
@@ -798,9 +887,9 @@
   }
 
   /**
-   * Complete a <video> or <audio> element by muting, seeking near end, and triggering ended.
+   * Complete a <video> or <audio> element by muting, seeking near end, and falling back to muted 16x playback if needed.
    */
-  async function completeMediaElement(mediaEl, preferType) {
+  async function completeMediaElement(mediaEl, preferType, options) {
     const resolvedEl = mediaEl || await waitForPlayableMedia(preferType || 'video', 6000) || findPlayableMedia(preferType || 'video');
     if (!resolvedEl) {
       const msg = 'No playable video or audio element found on this page.';
@@ -814,11 +903,47 @@
       return { ok: false, itemType: mediaType, status: 'failed', message: msg, error: msg };
     }
 
+    const settings = (options && options.settings) || await readSettings(options);
     const prevMuted = Boolean(resolvedEl.muted);
+    const prevPlaybackRate = Number.isFinite(resolvedEl.playbackRate) && resolvedEl.playbackRate > 0
+      ? resolvedEl.playbackRate
+      : 1;
     let endedObserved = false;
+    let used16xFallback = false;
     const onEnded = () => {
       endedObserved = true;
     };
+
+    const waitForEndedOrTimeout = (timeoutMs) => new Promise((resolve) => {
+      let done = false;
+      let waitTimer = null;
+      let pollId = null;
+      const finishWait = () => {
+        if (done) return;
+        done = true;
+        if (typeof resolvedEl.removeEventListener === 'function') {
+          resolvedEl.removeEventListener('ended', onEarlyEnded);
+        }
+        if (pollId !== null) {
+          clearInterval(pollId);
+        }
+        cancelTimer(waitTimer);
+        resolve();
+      };
+      const onEarlyEnded = () => {
+        endedObserved = true;
+        finishWait();
+      };
+      if (typeof resolvedEl.addEventListener === 'function') {
+        resolvedEl.addEventListener('ended', onEarlyEnded);
+      }
+      pollId = setInterval(() => {
+        if (endedObserved || resolvedEl.ended || isItemCompleted()) {
+          finishWait();
+        }
+      }, 100);
+      waitTimer = scheduleTimer(finishWait, timeoutMs);
+    });
 
     try {
       resolvedEl.muted = true;
@@ -843,27 +968,34 @@
         resolvedEl.dispatchEvent(createSafeEvent(resolvedEl, 'timeupdate'));
       }
 
-      await new Promise((resolve) => {
-        let done = false;
-        let waitTimer = null;
-        const finishWait = () => {
-          if (done) return;
-          done = true;
-          if (typeof resolvedEl.removeEventListener === 'function') {
-            resolvedEl.removeEventListener('ended', onEarlyEnded);
+      await waitForEndedOrTimeout(600);
+
+      const seekSucceeded = endedObserved || Boolean(resolvedEl.ended) || isItemCompleted();
+      if (!seekSucceeded && settings.enablePlaybackFallback16x !== false) {
+        used16xFallback = true;
+        resolvedEl.muted = true;
+        resolvedEl.playbackRate = 16;
+
+        if (typeof resolvedEl.play === 'function') {
+          try {
+            const playFallback = resolvedEl.play();
+            if (playFallback && typeof playFallback.then === 'function') {
+              await playFallback.catch(() => {});
+            }
+          } catch {
+            // Ignore autoplay restriction errors during 16x fallback
           }
-          cancelTimer(waitTimer);
-          resolve();
-        };
-        const onEarlyEnded = () => {
-          endedObserved = true;
-          finishWait();
-        };
-        if (typeof resolvedEl.addEventListener === 'function') {
-          resolvedEl.addEventListener('ended', onEarlyEnded);
         }
-        waitTimer = scheduleTimer(finishWait, 600);
-      });
+
+        const currentPos = Number.isFinite(resolvedEl.currentTime) ? resolvedEl.currentTime : 0;
+        const remainingSec = Math.max(0, resolvedEl.duration - currentPos);
+        const defaultFallbackMs = Math.min(10000, Math.max(800, Math.ceil((remainingSec / 16) * 1000) + 500));
+        const fallbackWaitMs = options && Number.isFinite(options.fallbackTimeoutMs)
+          ? Math.max(50, options.fallbackTimeoutMs)
+          : defaultFallbackMs;
+
+        await waitForEndedOrTimeout(fallbackWaitMs);
+      }
 
       resolvedEl.currentTime = resolvedEl.duration;
       if (!endedObserved && !resolvedEl.ended && typeof resolvedEl.dispatchEvent === 'function') {
@@ -873,6 +1005,11 @@
       if (typeof resolvedEl.removeEventListener === 'function') {
         resolvedEl.removeEventListener('ended', onEnded);
       }
+      try {
+        resolvedEl.playbackRate = prevPlaybackRate;
+      } catch {
+        // Ignore read-only playbackRate in synthetic elements
+      }
       resolvedEl.muted = prevMuted;
     }
 
@@ -880,6 +1017,7 @@
       ok: true,
       itemType: mediaType,
       status: 'completed',
+      used16xFallback,
       message: `${mediaType === 'audio' ? 'Audio' : 'Video'} marked complete.`
     };
   }
@@ -916,7 +1054,7 @@
   /**
    * Complete a reading, supplement, or ungraded plugin/dialogue item.
    */
-  async function completeReadingOrSupplement(itemType) {
+  async function completeReadingOrSupplement(itemType, options) {
     const resolvedType = itemType || 'reading';
 
     if (isItemCompleted()) {
@@ -938,7 +1076,7 @@
         )
       : [];
     for (const mediaEl of embeddedMedia) {
-      await completeMediaElement(mediaEl);
+      await completeMediaElement(mediaEl, undefined, options);
     }
 
     const btn = findCompletionButton();
@@ -963,6 +1101,531 @@
     };
   }
 
+  function sendRuntimeMessageSafe(payload) {
+    if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
+      return Promise.resolve(null);
+    }
+    try {
+      return Promise.resolve(chrome.runtime.sendMessage(payload)).catch(() => null);
+    } catch {
+      return Promise.resolve(null);
+    }
+  }
+
+  async function reportFsmStep(report) {
+    return await sendRuntimeMessageSafe({
+      type: 'FSM_STEP_REPORT',
+      report
+    });
+  }
+
+  function findQuizActionButton(textRegex, prioritySelectors = []) {
+    if (typeof document === 'undefined') return null;
+    const root = getMainContentRoot() || document;
+
+    for (const sel of prioritySelectors) {
+      const candidates = Array.from(root.querySelectorAll(sel));
+      for (const el of candidates) {
+        if (!isInsideSidebarOrNav(el) && isControlEnabled(el)) {
+          return el;
+        }
+      }
+    }
+
+    const controls = Array.from(root.querySelectorAll('button, a[href], [role="button"]'));
+    for (const el of controls) {
+      if (isInsideSidebarOrNav(el) || !isControlEnabled(el)) continue;
+      const text = normalizeText(el.textContent);
+      const aria = normalizeText(el.getAttribute ? el.getAttribute('aria-label') : '');
+      if (textRegex.test(text) || textRegex.test(aria)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function findHonorCodeCheckbox() {
+    if (typeof document === 'undefined') return null;
+    const root = getMainContentRoot() || document;
+    const boxes = Array.from(root.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+    for (const box of boxes) {
+      if (isInsideSidebarOrNav(box) || !isControlEnabled(box)) continue;
+      const aria = normalizeText(box.getAttribute ? box.getAttribute('aria-label') : '');
+      const testId = normalizeText(box.getAttribute ? box.getAttribute('data-testid') : '');
+      const labelEl = box.closest ? box.closest('label') : null;
+      const parentText = normalizeText(
+        (labelEl && labelEl.textContent) ||
+        (box.parentElement && box.parentElement.textContent) ||
+        ''
+      );
+      if (/honor/i.test(testId) || HONOR_CODE_TEXT_RE.test(aria) || HONOR_CODE_TEXT_RE.test(parentText)) {
+        return box;
+      }
+    }
+    return null;
+  }
+
+  function detectQuizPhase() {
+    const extractors = window.CQS && window.CQS.extractors;
+    let questions = [];
+    if (extractors && typeof extractors.extractQuestions === 'function') {
+      try {
+        questions = extractors.extractQuestions() || [];
+      } catch {
+        questions = [];
+      }
+    }
+    if (questions.length > 0) {
+      return { phase: 'attempt', questions };
+    }
+
+    const root = getMainContentRoot() || (typeof document !== 'undefined' ? document : null);
+    if (!root || typeof root.querySelectorAll !== 'function') {
+      return { phase: 'unknown' };
+    }
+
+    const resultSelectors = '[data-testid*="quiz-result"], [data-testid*="grade-banner"], [data-testid*="attempt-summary"], .rc-AttemptSummary';
+    const resultNodes = Array.from(root.querySelectorAll(resultSelectors)).filter((el) => !isInsideSidebarOrNav(el) && isVisibleNode(el));
+    const resultTextFromNodes = normalizeText(resultNodes.map((n) => n.textContent).join(' '));
+    const headingNodes = Array.from(root.querySelectorAll('h1, h2, h3, [role="status"], [role="alert"]'))
+      .filter((el) => !isInsideSidebarOrNav(el) && isVisibleNode(el));
+    const headingText = normalizeText(headingNodes.map((n) => n.textContent).join(' '));
+    const combinedResultText = resultTextFromNodes || headingText;
+
+    const retryBtn = findQuizActionButton(QUIZ_RETRY_TEXT_RE, ['button[data-testid="retry-button"]']);
+    const isResultPage =
+      resultNodes.length > 0 ||
+      /(?:you passed|congratulations!?\s*you passed|grade received|your grade|did not pass|try again to pass|highest grade)/i.test(combinedResultText);
+
+    if (isResultPage) {
+      const failedMatch = /(?:did not pass|not passed|failed|try again to pass)/i.test(combinedResultText);
+      const passedMatch = !failedMatch && /(?:you passed|congratulations|passed)/i.test(combinedResultText);
+      return {
+        phase: 'result',
+        quizPassed: failedMatch ? false : (passedMatch ? true : null),
+        retryBtn
+      };
+    }
+
+    const entryBtn = findQuizActionButton(QUIZ_ENTRY_TEXT_RE, [
+      'button[data-testid="start-assignment-button"]',
+      'button[data-testid="resume-assignment-button"]',
+      'button[data-testid="start-quiz-button"]'
+    ]);
+    if (entryBtn) {
+      return { phase: 'landing', entryBtn };
+    }
+
+    return { phase: 'unknown' };
+  }
+
+  function evaluateLocalConfidenceGate(answers, totalQuestions, settings) {
+    if (!Number.isInteger(totalQuestions) || totalQuestions <= 0) {
+      return { pass: false, avgConfidence: 0, reason: 'No quiz questions detected.' };
+    }
+    const list = Array.isArray(answers) ? answers : [];
+    const seen = new Set();
+    const scores = [];
+    let missingConfidence = false;
+
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (!item || typeof item !== 'object') continue;
+      const idxKey = typeof item.questionIndex === 'number' ? item.questionIndex : `pos_${i}`;
+      if (seen.has(idxKey)) continue;
+      seen.add(idxKey);
+
+      if (typeof item.confidence === 'number' && Number.isFinite(item.confidence)) {
+        scores.push(Math.min(1, Math.max(0, item.confidence)));
+      } else {
+        missingConfidence = true;
+      }
+    }
+
+    const avgConfidence = scores.length > 0
+      ? scores.reduce((sum, v) => sum + v, 0) / scores.length
+      : 0;
+    const threshold = clampConfidenceVal(settings && settings.minConfidenceToSubmit);
+
+    if (seen.size < totalQuestions) {
+      return { pass: false, avgConfidence, reason: `Only ${seen.size}/${totalQuestions} answers returned.` };
+    }
+    if (missingConfidence) {
+      return { pass: false, avgConfidence, reason: 'Missing confidence score on one or more answers.' };
+    }
+    if (avgConfidence < threshold) {
+      return {
+        pass: false,
+        avgConfidence,
+        reason: `Average confidence ${avgConfidence.toFixed(2)} < ${threshold.toFixed(2)}.`
+      };
+    }
+    return { pass: true, avgConfidence, reason: 'Confidence gate passed.' };
+  }
+
+  function scrapeRetryFeedbackContext() {
+    if (typeof document === 'undefined') return '';
+    const root = getMainContentRoot() || document;
+    const feedbackEls = Array.from(
+      root.querySelectorAll('[data-testid*="feedback"], .rc-QuestionFeedback, .rc-Feedback')
+    ).filter((el) => !isInsideSidebarOrNav(el) && isVisibleNode(el));
+    const joined = normalizeText(feedbackEls.map((el) => el.textContent).join(' | '));
+    return joined.slice(0, 1200);
+  }
+
+  async function completeQuizInFullAutopilot(settings) {
+    const startEpoch = sessionEpoch;
+    const url = getEffectiveLocation().href;
+    let phaseInfo = detectQuizPhase();
+
+    if (phaseInfo.phase === 'landing' && phaseInfo.entryBtn) {
+      const fsmRes = await reportFsmStep({
+        event: 'QUIZ_LANDING',
+        itemType: 'quiz_or_assignment',
+        url,
+        hasEntryButton: true
+      });
+      if (fsmRes && fsmRes.ok && (fsmRes.nextAction === 'PAUSE' || fsmRes.nextAction === 'STOP')) {
+        const msg = (fsmRes.session && fsmRes.session.lastError) || 'Autopilot paused before entering quiz.';
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: msg, error: msg };
+      }
+
+      quizAttemptEnteredAt = Date.now();
+      renderAutoPill('Autopilot: Entering quiz...');
+      if (typeof phaseInfo.entryBtn.click === 'function') {
+        phaseInfo.entryBtn.click();
+      }
+
+      const mountDeadline = Date.now() + 4500;
+      while (Date.now() < mountDeadline) {
+        await waitCancellable(350);
+        if (sessionEpoch !== startEpoch) {
+          return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: 'Autopilot cancelled.' };
+        }
+        phaseInfo = detectQuizPhase();
+        if (phaseInfo.phase === 'attempt') {
+          break;
+        }
+      }
+
+      if (phaseInfo.phase !== 'attempt') {
+        return {
+          ok: true,
+          itemType: 'quiz_or_assignment',
+          status: 'entering_quiz',
+          skipNextClick: true,
+          message: 'Entered quiz; waiting for questions to mount.'
+        };
+      }
+    }
+
+    if (phaseInfo.phase === 'attempt') {
+      const extractors = window.CQS && window.CQS.extractors;
+      const injectors = window.CQS && window.CQS.injectors;
+      if (!extractors || !injectors) {
+        const err = 'Extractor/Injector modules not loaded.';
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: err, error: err };
+      }
+
+      const attemptStartedAt = quizAttemptEnteredAt || Date.now();
+      quizAttemptEnteredAt = attemptStartedAt;
+      const attemptFsm = await reportFsmStep({
+        event: 'QUIZ_ATTEMPT',
+        itemType: 'quiz_or_assignment',
+        url: getEffectiveLocation().href,
+        hasQuizQuestions: true
+      });
+      if (attemptFsm && attemptFsm.ok && attemptFsm.nextAction === 'PAUSE') {
+        const err = (attemptFsm.session && attemptFsm.session.lastError) || 'Autopilot paused by FSM.';
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: err, error: err };
+      }
+
+      const questions = phaseInfo.questions || extractors.extractQuestions();
+      renderAutoPill(`Autopilot: Solving ${questions.length} question(s)...`);
+      const payload = extractors.serializeForBackground(questions);
+      const solveRes = await sendRuntimeMessageSafe({
+        type: 'SOLVE_QUESTIONS',
+        questions: payload
+      });
+
+      if (!solveRes || !solveRes.ok) {
+        const errMsg = (solveRes && solveRes.error) || 'Failed to solve quiz questions.';
+        await reportFsmStep({ event: 'ERROR', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: errMsg });
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: errMsg, error: errMsg };
+      }
+
+      const applyRes = await injectors.applyAnswers(questions, solveRes.answers || []);
+      const draftCount = Array.isArray(applyRes.draftItems) ? applyRes.draftItems.length : 0;
+
+      const solvedFsm = await reportFsmStep({
+        event: 'QUIZ_SOLVED',
+        itemType: 'quiz_or_assignment',
+        url: getEffectiveLocation().href,
+        answers: solveRes.answers || [],
+        totalQuestions: questions.length,
+        applied: applyRes.applied,
+        skipped: applyRes.skipped,
+        draftCount
+      });
+
+      const localGate = evaluateLocalConfidenceGate(solveRes.answers || [], questions.length, settings);
+      const allAppliedCleanly = applyRes.skipped === 0 && draftCount === 0 && applyRes.applied === questions.length;
+      const fsmAllowed = !solvedFsm || !solvedFsm.ok || solvedFsm.nextAction === 'WAIT_DWELL_AND_SUBMIT';
+
+      if (settings.autoSubmitQuizzes !== true || !allAppliedCleanly || !localGate.pass || !fsmAllowed) {
+        const pauseMsg = 'Autopilot paused: manual review required before submitting.';
+        notifyToast(pauseMsg, 'warning');
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: pauseMsg, error: pauseMsg };
+      }
+
+      const minDwellMs = clampIntRange(settings.minQuizDwellSec, 0, 180, 25) * 1000;
+      while (Date.now() - attemptStartedAt < minDwellMs) {
+        if (sessionEpoch !== startEpoch) {
+          return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: 'Autopilot stopped during dwell wait.' };
+        }
+        const remSec = Math.ceil((minDwellMs - (Date.now() - attemptStartedAt)) / 1000);
+        renderAutoPill(`Autopilot: Dwell check (${Math.max(1, remSec)}s)...`);
+        await waitCancellable(Math.min(500, minDwellMs - (Date.now() - attemptStartedAt)));
+      }
+
+      if (sessionEpoch !== startEpoch) {
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: 'Autopilot stopped.' };
+      }
+
+      const honorBox = findHonorCodeCheckbox();
+      if (honorBox) {
+        const isChecked = Boolean(honorBox.checked) || (honorBox.getAttribute && honorBox.getAttribute('aria-checked') === 'true');
+        if (!isChecked && typeof honorBox.click === 'function') {
+          honorBox.click();
+          await waitCancellable(200);
+        }
+      }
+
+      const submitBtn = findQuizActionButton(QUIZ_SUBMIT_TEXT_RE, [
+        'button[data-testid="submit-button"]',
+        'button[data-testid="quiz-submit-button"]'
+      ]);
+      if (!submitBtn) {
+        const err = 'Autopilot paused: Submit button not found or disabled.';
+        return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: err, error: err };
+      }
+
+      renderAutoPill('Autopilot: Submitting quiz...');
+      if (typeof submitBtn.click === 'function') {
+        submitBtn.click();
+      }
+      await waitCancellable(600);
+
+      if (typeof document !== 'undefined') {
+        const confirmBtn = Array.from(document.querySelectorAll('[role="dialog"] button, [data-testid*="confirm"] button'))
+          .find((b) => isControlEnabled(b) && /^(?:submit|confirm(?:\s+submit)?)$/i.test(normalizeText(b.textContent)));
+        if (confirmBtn && typeof confirmBtn.click === 'function') {
+          confirmBtn.click();
+          await waitCancellable(600);
+        }
+      }
+
+      await reportFsmStep({
+        event: 'QUIZ_SUBMITTED',
+        itemType: 'quiz_or_assignment',
+        url: getEffectiveLocation().href
+      });
+      quizAttemptEnteredAt = 0;
+
+      return {
+        ok: true,
+        itemType: 'quiz_or_assignment',
+        status: 'submitted',
+        message: 'Quiz submitted by Full Autopilot.'
+      };
+    }
+
+    if (phaseInfo.phase === 'result') {
+      const resultFsm = await reportFsmStep({
+        event: 'QUIZ_RESULT',
+        itemType: 'quiz_or_assignment',
+        url,
+        quizPassed: phaseInfo.quizPassed,
+        canRetry: Boolean(phaseInfo.retryBtn)
+      });
+
+      if (phaseInfo.quizPassed === true) {
+        return {
+          ok: true,
+          itemType: 'quiz_or_assignment',
+          status: 'completed',
+          message: 'Quiz passed.'
+        };
+      }
+
+      const maxRetries = clampIntRange(settings.maxRetriesPerQuiz, 0, 3, 1);
+      const localUsed = localRetriesByUrl[url] || 0;
+      const shouldRetry = phaseInfo.retryBtn && (
+        (resultFsm && resultFsm.ok && resultFsm.nextAction === 'CHECK_RESULT_OR_RETRY') ||
+        ((!resultFsm || !resultFsm.ok) && localUsed < maxRetries)
+      );
+
+      if (shouldRetry) {
+        localRetriesByUrl[url] = localUsed + 1;
+        scrapeRetryFeedbackContext();
+        quizAttemptEnteredAt = Date.now();
+        renderAutoPill('Autopilot: Retrying quiz...');
+        if (typeof phaseInfo.retryBtn.click === 'function') {
+          phaseInfo.retryBtn.click();
+        }
+        await waitCancellable(800);
+        return {
+          ok: true,
+          itemType: 'quiz_or_assignment',
+          status: 'retrying',
+          skipNextClick: true,
+          message: 'Retrying quiz attempt.'
+        };
+      }
+
+      const failMsg = 'Autopilot paused: quiz did not pass.';
+      return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: failMsg, error: failMsg };
+    }
+
+    const unknownMsg = 'Paused: Quiz page state unrecognized.';
+    return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: unknownMsg, error: unknownMsg };
+  }
+
+  function findVisibleInVideoQuizOverlays() {
+    if (typeof document === 'undefined') return [];
+    const root = getMainContentRoot() || document;
+    const explicit = Array.from(root.querySelectorAll(IN_VIDEO_QUIZ_SELECTOR))
+      .filter((el) => !isInsideSidebarOrNav(el) && isVisibleNode(el));
+    if (explicit.length > 0) return explicit;
+
+    if (!/\/lecture\//i.test(getEffectiveLocation().pathname)) {
+      return [];
+    }
+
+    const dialogs = Array.from(root.querySelectorAll('[role="dialog"]')).filter((dlg) => {
+      if (isInsideSidebarOrNav(dlg) || !isVisibleNode(dlg)) return false;
+      const inputs = dlg.querySelectorAll('input[type="radio"], input[type="checkbox"]');
+      return Array.from(inputs).some(isVisibleNode);
+    });
+    return dialogs;
+  }
+
+  async function processInVideoQuizOverlay(overlayEl) {
+    if (!overlayEl || handledInVideoOverlays.has(overlayEl) || inVideoQuizSolving) return false;
+    const settings = await readSettings();
+    if (settings.autopilotMode !== 'full_autopilot') return false;
+
+    const inputs = Array.from(overlayEl.querySelectorAll('input[type="radio"], input[type="checkbox"]'))
+      .filter(isVisibleNode);
+    if (inputs.length === 0) return false;
+
+    inVideoQuizSolving = true;
+    handledInVideoOverlays.add(overlayEl);
+    try {
+      const isMulti = inputs.some((el) => String(el.type || '').toLowerCase() === 'checkbox');
+      const promptEl = overlayEl.querySelector('h1, h2, h3, h4, p, [data-testid*="prompt"], [class*="prompt"]');
+      const promptText = normalizeText((promptEl && promptEl.textContent) || overlayEl.textContent || 'In-video quiz question');
+      const options = inputs.map((input, idx) => {
+        const label = input.closest ? input.closest('label') : null;
+        const parentText = (label && label.textContent) || (input.parentElement && input.parentElement.textContent) || '';
+        return normalizeText(parentText) || `Option ${idx + 1}`;
+      });
+
+      const solveRes = await sendRuntimeMessageSafe({
+        type: 'SOLVE_QUESTIONS',
+        questions: [{
+          questionIndex: 0,
+          type: isMulti ? 'multi_choice' : 'single_choice',
+          prompt: promptText,
+          options
+        }]
+      });
+
+      if (!solveRes || !solveRes.ok || !Array.isArray(solveRes.answers) || solveRes.answers.length === 0) {
+        return false;
+      }
+
+      const indices = Array.isArray(solveRes.answers[0].selectedIndices)
+        ? solveRes.answers[0].selectedIndices
+        : [];
+      const injectors = window.CQS && window.CQS.injectors;
+      for (const idx of indices) {
+        const target = inputs[idx];
+        if (!target) continue;
+        if (injectors && typeof injectors.selectInput === 'function') {
+          injectors.selectInput(target, true);
+        } else if (typeof target.click === 'function') {
+          target.click();
+        }
+      }
+
+      await waitCancellable(250);
+      const actionBtn = Array.from(overlayEl.querySelectorAll('button, [role="button"]')).find((btn) => {
+        if (!isControlEnabled(btn)) return false;
+        const txt = normalizeText(btn.textContent);
+        return /^(?:submit|check|continue|resume|next)$/i.test(txt);
+      });
+      if (actionBtn && typeof actionBtn.click === 'function') {
+        actionBtn.click();
+        await waitCancellable(350);
+      }
+
+      const continueBtn = Array.from(overlayEl.querySelectorAll('button, [role="button"]')).find((btn) => {
+        if (!isControlEnabled(btn)) return false;
+        const txt = normalizeText(btn.textContent);
+        return /^(?:continue|resume|play)$/i.test(txt);
+      });
+      if (continueBtn && typeof continueBtn.click === 'function') {
+        continueBtn.click();
+      }
+
+      const video = findPlayableMedia('video');
+      if (video && video.paused && typeof video.play === 'function') {
+        try {
+          const p = video.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch {
+          // Ignore resume playback failures
+        }
+      }
+      return true;
+    } finally {
+      inVideoQuizSolving = false;
+    }
+  }
+
+  function detachInVideoQuizObserver() {
+    if (inVideoQuizObserver && typeof inVideoQuizObserver.disconnect === 'function') {
+      inVideoQuizObserver.disconnect();
+    }
+    inVideoQuizObserver = null;
+    inVideoQuizSolving = false;
+  }
+
+  function attachInVideoQuizObserver() {
+    detachInVideoQuizObserver();
+    if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
+    const target = getMainContentRoot() || document.body || document.documentElement;
+    if (!target) return;
+
+    const scanOverlays = () => {
+      if (!autoAdvanceRunning || inVideoQuizSolving) return;
+      const overlays = findVisibleInVideoQuizOverlays();
+      for (const overlay of overlays) {
+        if (!handledInVideoOverlays.has(overlay)) {
+          void processInVideoQuizOverlay(overlay);
+          break;
+        }
+      }
+    };
+
+    inVideoQuizObserver = new MutationObserver(() => {
+      scanOverlays();
+    });
+    inVideoQuizObserver.observe(target, { childList: true, subtree: true, attributes: true });
+    scanOverlays();
+  }
+
   /**
    * Classify the active page and execute the appropriate completion flow.
    */
@@ -971,7 +1634,14 @@
     const itemType = classification.itemType;
     const settings = await readSettings(options);
 
+    if (itemType === 'external_app') {
+      const msg = 'External Launch App detected — open manually or enable Labs & LTI Autopilot.';
+      return { ok: false, itemType, status: 'paused', message: msg, error: msg };
+    }
     if (itemType === 'quiz_or_assignment') {
+      if (settings.autopilotMode === 'full_autopilot') {
+        return await completeQuizInFullAutopilot(settings);
+      }
       const msg = 'Paused: Quiz or Assignment detected. Use Solve This Quiz (Ctrl+Shift+S).';
       return { ok: false, itemType, status: 'paused', message: msg, error: msg };
     }
@@ -1008,7 +1678,7 @@
         return { ok: false, itemType, status: 'failed', message: msg, error: msg };
       }
 
-      const mediaRes = await completeMediaElement(primaryMedia, itemType);
+      const mediaRes = await completeMediaElement(primaryMedia, itemType, { settings });
       if (!mediaRes.ok) {
         const msg = mediaRes.message || mediaRes.error || 'Failed to complete media item.';
         return { ok: false, itemType, status: 'failed', message: msg, error: msg };
@@ -1027,7 +1697,7 @@
         const msg = 'Reading automation is disabled in Settings.';
         return { ok: false, itemType, status: 'disabled_by_setting', message: msg, error: msg };
       }
-      return await completeReadingOrSupplement('reading');
+      return await completeReadingOrSupplement('reading', { settings });
     }
 
     if (itemType === 'ungraded_plugin') {
@@ -1035,7 +1705,7 @@
         const msg = 'Ungraded Plugin/Dialogue automation is disabled in Settings.';
         return { ok: false, itemType, status: 'disabled_by_setting', message: msg, error: msg };
       }
-      return await completeReadingOrSupplement('ungraded_plugin');
+      return await completeReadingOrSupplement('ungraded_plugin', { settings });
     }
 
     const fallbackMsg = 'Unsupported page type.';
@@ -1365,14 +2035,24 @@
         return res;
       }
 
+      if (res && res.skipNextClick) {
+        scheduleTimer(() => {
+          if (autoAdvanceRunning && sessionEpoch === startEpoch) {
+            void runAutoAdvanceStep();
+          }
+        }, 800);
+        return res;
+      }
+
       const isAssignmentOrQuiz =
         res.itemType === 'quiz_or_assignment' ||
         res.itemType === 'peer_assignment' ||
-        res.itemType === 'code_lab';
+        res.itemType === 'code_lab' ||
+        res.itemType === 'external_app';
       const isDisabledType = res.status === 'disabled_by_setting';
 
       if (!res.ok) {
-        if ((isAssignmentOrQuiz || isDisabledType) && settings.pauseOnAssignments === true) {
+        if (res.pauseImmediately || ((isAssignmentOrQuiz || isDisabledType) && settings.pauseOnAssignments === true)) {
           lastCompletedUrl = currentUrl;
           await stopAutoAdvance(res.message || res.error || 'Auto-Advance paused.');
           return res;
@@ -1390,7 +2070,7 @@
       }
 
       lastCompletedUrl = currentUrl;
-      const delayMs = clampDelayMs(settings.autoAdvanceDelayMs);
+      const delayMs = getRandomizedStepDelay(settings);
       if (res.ok) {
         renderAutoPill(`Auto-Advance: Next in ${(delayMs / 1000).toFixed(1)}s...`);
       }
@@ -1402,6 +2082,7 @@
 
       const nextBtn = findNextItemButton();
       if (!nextBtn || isBlockedControl(nextBtn)) {
+        await reportFsmStep({ event: 'END_OF_COURSE', itemType: res.itemType, url: currentUrl });
         await stopAutoAdvance('Reached end of module/course.');
         return res;
       }
@@ -1437,17 +2118,28 @@
     }
   }
 
-  async function startAutoAdvance() {
+  async function startAutoAdvance(options) {
     autoAdvanceRunning = true;
     isStepRunning = false;
     lastCompletedUrl = '';
+    quizAttemptEnteredAt = 0;
+    localRetriesByUrl = {};
     sessionEpoch += 1;
     const startEpoch = sessionEpoch;
 
     await persistAutoAdvanceEnabled(true);
     renderAutoPill('Auto-Advance: Running...');
     attachSpaWatcher();
+    attachInVideoQuizObserver();
     notifyToast('Auto-Advance enabled.', 'info');
+
+    if (!options || !options.fromBackground) {
+      void sendRuntimeMessageSafe({
+        type: 'START_AUTOPILOT',
+        url: getEffectiveLocation().href,
+        fromContent: true
+      });
+    }
 
     scheduleTimer(() => {
       if (autoAdvanceRunning && sessionEpoch === startEpoch) {
@@ -1458,15 +2150,24 @@
     return { ok: true, enabled: true, message: 'Auto-Advance started.' };
   }
 
-  async function stopAutoAdvance(reason) {
+  async function stopAutoAdvance(reason, options) {
     const msg = reason || 'Auto-Advance stopped.';
     autoAdvanceRunning = false;
     isStepRunning = false;
+    quizAttemptEnteredAt = 0;
     sessionEpoch += 1;
     clearAllTimers();
     detachSpaWatcher();
+    detachInVideoQuizObserver();
     removeAutoPill();
     await persistAutoAdvanceEnabled(false);
+    if (!options || !options.fromBackground) {
+      void sendRuntimeMessageSafe({
+        type: 'STOP_AUTOPILOT',
+        reason: msg,
+        fromContent: true
+      });
+    }
     notifyToast(msg, 'info');
     return { ok: true, enabled: false, message: msg };
   }
@@ -1494,6 +2195,7 @@
     const startEpoch = sessionEpoch;
     renderAutoPill('Auto-Advance: Resuming...');
     attachSpaWatcher();
+    attachInVideoQuizObserver();
 
     scheduleTimer(() => {
       void (async () => {
@@ -1511,13 +2213,19 @@
     sessionEpoch += 1;
     clearAllTimers();
     detachSpaWatcher();
+    detachInVideoQuizObserver();
     autoAdvanceRunning = false;
     isStepRunning = false;
     lastCompletedUrl = '';
+    quizAttemptEnteredAt = 0;
+    localRetriesByUrl = {};
+    handledInVideoOverlays = new WeakSet();
     removeAutoPill();
   }
 
   window.CQS.automator = {
+    readSettings,
+    getRandomizedStepDelay,
     getMainContentRoot,
     isInsideSidebarOrNav,
     getCurrentItemHeading,

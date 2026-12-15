@@ -28,7 +28,21 @@
     automateVideosAudio: true,
     automateReadings: true,
     automateUngradedPlugins: true,
-    pauseOnAssignments: false
+    pauseOnAssignments: false,
+    autopilotMode: 'copilot',
+    autoSubmitQuizzes: false,
+    minConfidenceToSubmit: 0.85,
+    minQuizDwellSec: 25,
+    maxRetriesPerQuiz: 1,
+    minItemDelayMs: 2500,
+    maxItemDelayMs: 6000,
+    enablePlaybackFallback16x: true,
+    automateCoachDialogues: true,
+    automateDiscussions: true,
+    automatePeerAssignments: false,
+    automateLabsAndLti: false,
+    maxComputerUseTurns: 20,
+    maxApiCallsPerRun: 60
   };
 
   /**
@@ -56,16 +70,95 @@
   }
 
   /**
-   * Clamp auto-advance delay (ms) to [1000, 10000], defaulting to 2000.
+   * Clamp an integer value to [min, max], returning fallback if non-finite.
    */
-  function clampAutoAdvanceDelay(val) {
+  function clampIntRange(val, min, max, fallback) {
     const parsed = typeof val === 'number'
       ? val
       : parseInt(val === null || val === undefined ? '' : String(val), 10);
     if (!Number.isFinite(parsed)) {
-      return 2000;
+      return fallback;
     }
-    return Math.min(10000, Math.max(1000, Math.round(parsed)));
+    return Math.min(max, Math.max(min, Math.round(parsed)));
+  }
+
+  /**
+   * Clamp auto-advance delay (ms) to [1000, 10000], defaulting to 2000.
+   */
+  function clampAutoAdvanceDelay(val) {
+    return clampIntRange(val, 1000, 10000, 2000);
+  }
+
+  /**
+   * Clamp confidence threshold to [0.50, 1.00], defaulting to 0.85.
+   */
+  function clampConfidence(val) {
+    const parsed = typeof val === 'number'
+      ? val
+      : parseFloat(val === null || val === undefined ? '' : String(val));
+    if (!Number.isFinite(parsed)) {
+      return 0.85;
+    }
+    const clamped = Math.min(1, Math.max(0.5, parsed));
+    return Math.round(clamped * 10000) / 10000;
+  }
+
+  /**
+   * Clamp minimum quiz dwell time (seconds) to [0, 180], defaulting to 25.
+   */
+  function clampDwellSec(val) {
+    return clampIntRange(val, 0, 180, 25);
+  }
+
+  /**
+   * Clamp randomized item pacing jitter bounds (ms):
+   * minItemDelayMs in [1000, 15000], maxItemDelayMs in [minItemDelayMs, 30000].
+   */
+  function clampItemDelayRange(minVal, maxVal) {
+    const minItemDelayMs = clampIntRange(minVal, 1000, 15000, DEFAULT_SETTINGS.minItemDelayMs);
+    const maxDefault = Math.max(minItemDelayMs, DEFAULT_SETTINGS.maxItemDelayMs);
+    const maxItemDelayMs = clampIntRange(maxVal, minItemDelayMs, 30000, maxDefault);
+    return { minItemDelayMs, maxItemDelayMs };
+  }
+
+  /**
+   * Normalize a partial settings object against all 29 DEFAULT_SETTINGS keys.
+   */
+  function normalizeSettings(raw) {
+    const merged = {
+      ...DEFAULT_SETTINGS,
+      ...(raw && typeof raw === 'object' ? raw : {})
+    };
+    const { minItemDelayMs, maxItemDelayMs } = clampItemDelayRange(
+      merged.minItemDelayMs,
+      merged.maxItemDelayMs
+    );
+
+    merged.llmProvider = merged.llmProvider === 'groq' ? 'groq' : 'gemini';
+    merged.autopilotMode = merged.autopilotMode === 'full_autopilot' ? 'full_autopilot' : 'copilot';
+    merged.autoAdvanceDelayMs = clampAutoAdvanceDelay(merged.autoAdvanceDelayMs);
+    merged.minConfidenceToSubmit = clampConfidence(merged.minConfidenceToSubmit);
+    merged.minQuizDwellSec = clampDwellSec(merged.minQuizDwellSec);
+    merged.maxRetriesPerQuiz = clampIntRange(merged.maxRetriesPerQuiz, 0, 3, DEFAULT_SETTINGS.maxRetriesPerQuiz);
+    merged.minItemDelayMs = minItemDelayMs;
+    merged.maxItemDelayMs = maxItemDelayMs;
+    merged.maxComputerUseTurns = clampIntRange(merged.maxComputerUseTurns, 5, 40, DEFAULT_SETTINGS.maxComputerUseTurns);
+    merged.maxApiCallsPerRun = clampIntRange(merged.maxApiCallsPerRun, 10, 300, DEFAULT_SETTINGS.maxApiCallsPerRun);
+
+    merged.includeReasoning = Boolean(merged.includeReasoning);
+    merged.autoAdvanceEnabled = Boolean(merged.autoAdvanceEnabled);
+    merged.automateVideosAudio = Boolean(merged.automateVideosAudio);
+    merged.automateReadings = Boolean(merged.automateReadings);
+    merged.automateUngradedPlugins = Boolean(merged.automateUngradedPlugins);
+    merged.pauseOnAssignments = Boolean(merged.pauseOnAssignments);
+    merged.autoSubmitQuizzes = Boolean(merged.autoSubmitQuizzes);
+    merged.enablePlaybackFallback16x = Boolean(merged.enablePlaybackFallback16x);
+    merged.automateCoachDialogues = Boolean(merged.automateCoachDialogues);
+    merged.automateDiscussions = Boolean(merged.automateDiscussions);
+    merged.automatePeerAssignments = Boolean(merged.automatePeerAssignments);
+    merged.automateLabsAndLti = Boolean(merged.automateLabsAndLti);
+
+    return merged;
   }
 
   const exported = {
@@ -73,7 +166,12 @@
     GEMINI_MODELS,
     DEFAULT_SETTINGS,
     validateApiKey,
-    clampAutoAdvanceDelay
+    clampAutoAdvanceDelay,
+    clampConfidence,
+    clampDwellSec,
+    clampItemDelayRange,
+    clampIntRange,
+    normalizeSettings
   };
 
   if (typeof module !== 'undefined' && module.exports) {
