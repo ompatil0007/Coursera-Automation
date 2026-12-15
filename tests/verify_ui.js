@@ -1,0 +1,397 @@
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function readRepoFile(relPath) {
+  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+}
+
+function collectHtmlIds(html) {
+  const ids = new Set();
+  const re = /\bid\s*=\s*"([^"]+)"/g;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    ids.add(m[1]);
+  }
+  return ids;
+}
+
+function collectDataTargets(html) {
+  const targets = [];
+  const re = /\bdata-target\s*=\s*"([^"]+)"/g;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    targets.push(m[1]);
+  }
+  return targets;
+}
+
+function collectJsGetElementByIds(js) {
+  const ids = [];
+  const re = /document\.getElementById\(\s*['"]([^'"]+)['"]\s*\)/g;
+  let m;
+  while ((m = re.exec(js)) !== null) {
+    ids.push(m[1]);
+  }
+  return ids;
+}
+
+function createFakeElement(tagName = 'div') {
+  const listeners = new Map();
+  const children = [];
+  const classSet = new Set();
+  const el = {
+    tagName: tagName.toUpperCase(),
+    id: '',
+    value: '',
+    type: 'text',
+    textContent: '',
+    disabled: false,
+    placeholder: '',
+    style: {},
+    dataset: {},
+    children,
+    classList: {
+      add(...cls) {
+        cls.forEach((c) => classSet.add(c));
+      },
+      remove(...cls) {
+        cls.forEach((c) => classSet.delete(c));
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classSet.has(c)) classSet.delete(c);
+          else classSet.add(c);
+        } else if (force) {
+          classSet.add(c);
+        } else {
+          classSet.delete(c);
+        }
+      },
+      contains(c) {
+        return classSet.has(c);
+      }
+    },
+    set className(v) {
+      classSet.clear();
+      String(v).split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c));
+    },
+    get className() {
+      return Array.from(classSet).join(' ');
+    },
+    setAttribute() {},
+    select() {},
+    remove() {},
+    appendChild(child) {
+      children.push(child);
+      return child;
+    },
+    replaceChildren(...nodes) {
+      children.length = 0;
+      children.push(...nodes);
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async trigger(type) {
+      const list = listeners.get(type) || [];
+      for (const fn of list) {
+        await fn({ target: el });
+      }
+    }
+  };
+  return el;
+}
+
+async function run() {
+  // 1. Verify HTML IDs and data-targets
+  const popupHtml = readRepoFile('popup.html');
+  const popupJs = readRepoFile('popup.js');
+  const optionsHtml = readRepoFile('options.html');
+  const optionsJs = readRepoFile('options.js');
+  const manifest = JSON.parse(readRepoFile('manifest.json'));
+
+  const popupHtmlIds = collectHtmlIds(popupHtml);
+  const popupJsIds = collectJsGetElementByIds(popupJs);
+  assert.ok(popupJsIds.length > 0, 'Expected getElementById calls in popup.js');
+  for (const id of popupJsIds) {
+    assert.ok(popupHtmlIds.has(id), `popup.js references missing id="${id}" in popup.html`);
+  }
+  console.log(`PASS: All ${popupJsIds.length} DOM IDs in popup.js exist in popup.html.`);
+
+  const optionsHtmlIds = collectHtmlIds(optionsHtml);
+  const optionsJsIds = collectJsGetElementByIds(optionsJs);
+  const optionsDataTargets = collectDataTargets(optionsHtml);
+  assert.ok(optionsJsIds.length > 0, 'Expected getElementById calls in options.js');
+  for (const id of optionsJsIds) {
+    assert.ok(optionsHtmlIds.has(id), `options.js references missing id="${id}" in options.html`);
+  }
+  for (const target of optionsDataTargets) {
+    assert.ok(optionsHtmlIds.has(target), `options.html data-target="${target}" missing matching id`);
+  }
+  console.log(`PASS: All ${optionsJsIds.length} DOM IDs and ${optionsDataTargets.length} data-target attributes exist in options.html.`);
+
+  // 2. Verify Forbidden Patterns Scan across all extension JS files
+  const jsFiles = [
+    'defaults.js',
+    'background.js',
+    'bg/prompt_builder.js',
+    'bg/response_parser.js',
+    'content/dom_utils.js',
+    'content/extractors.js',
+    'content/injectors.js',
+    'content.js',
+    'popup.js',
+    'options.js'
+  ];
+  const forbidden = [
+    { name: '.innerHTML', re: /\.innerHTML\b/ },
+    { name: '.outerHTML', re: /\.outerHTML\b/ },
+    { name: 'insertAdjacentHTML', re: /\binsertAdjacentHTML\b/ },
+    { name: 'eval(', re: /\beval\s*\(/ },
+    { name: 'new Function(', re: /\bnew\s+Function\s*\(/ }
+  ];
+  for (const rel of jsFiles) {
+    const src = readRepoFile(rel);
+    for (const rule of forbidden) {
+      assert.strictEqual(rule.re.test(src), false, `Forbidden pattern ${rule.name} found in ${rel}`);
+    }
+  }
+  console.log(`PASS: Zero forbidden patterns across all ${jsFiles.length} JS files.`);
+
+  // 3. Verify popup.js executeScript array & isCourseraUrl() & draft UI behavior
+  const defaults = require(path.join(ROOT, 'defaults.js'));
+  const popupElements = new Map();
+  for (const id of popupHtmlIds) {
+    popupElements.set(id, createFakeElement(id.includes('Select') ? 'select' : 'div'));
+  }
+  const segGemini = createFakeElement('button');
+  segGemini.dataset.provider = 'gemini';
+  const segGroq = createFakeElement('button');
+  segGroq.dataset.provider = 'groq';
+
+  let injectedFiles = null;
+  let sentTabMessages = [];
+  let popupStorage = { ...defaults.DEFAULT_SETTINGS };
+
+  const popupContext = {
+    URL,
+    CourseraSolverDefaults: defaults,
+    setTimeout,
+    clearTimeout,
+    navigator: {
+      clipboard: {
+        async writeText() {}
+      }
+    },
+    document: {
+      body: createFakeElement('body'),
+      getElementById(id) {
+        return popupElements.get(id) || null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '.seg-btn[data-provider]') return [segGemini, segGroq];
+        return [];
+      },
+      createElement(tag) {
+        return createFakeElement(tag);
+      }
+    },
+    chrome: {
+      storage: {
+        local: {
+          async get(keys) {
+            const out = {};
+            for (const k of keys) {
+              if (Object.prototype.hasOwnProperty.call(popupStorage, k)) out[k] = popupStorage[k];
+            }
+            return out;
+          },
+          async set(obj) {
+            Object.assign(popupStorage, obj);
+          }
+        }
+      },
+      tabs: {
+        async query() {
+          return [{ id: 101, url: 'https://www.coursera.org/learn/ml/exam/abc' }];
+        },
+        async sendMessage(tabId, msg) {
+          sentTabMessages.push({ tabId, msg });
+          if (msg.type === 'SOLVE_CURRENT_QUIZ' && sentTabMessages.length === 1) {
+            throw new Error('Receiving end does not exist');
+          }
+          if (msg.type === 'SOLVE_CURRENT_QUIZ') {
+            return {
+              ok: true,
+              applied: 4,
+              total: 6,
+              skipped: 0,
+              provider: 'gemini',
+              model: 'gemini-3.5-flash-lite',
+              batchCount: 1,
+              draftItems: [
+                {
+                  questionIndex: 4,
+                  type: 'essay',
+                  promptPreview: 'Explain bias-variance tradeoff',
+                  note: 'Review draft and click Insert or Copy.',
+                  content: 'Bias-variance tradeoff balances underfitting and overfitting.',
+                  canInsert: true
+                },
+                {
+                  questionIndex: 5,
+                  type: 'lab',
+                  promptPreview: 'Complete lab notebook',
+                  note: 'External lab requires manual copy/paste.',
+                  content: 'print("ok")',
+                  canInsert: false
+                }
+              ]
+            };
+          }
+          if (msg.type === 'INSERT_DRAFT') {
+            return { ok: true };
+          }
+          return { ok: false };
+        }
+      },
+      scripting: {
+        async executeScript({ files }) {
+          injectedFiles = files;
+        }
+      },
+      runtime: {
+        async sendMessage() {
+          return { ok: true, message: 'OK' };
+        },
+        openOptionsPage() {}
+      }
+    }
+  };
+  popupContext.window = popupContext;
+  vm.createContext(popupContext);
+  vm.runInContext(popupJs, popupContext, { filename: 'popup.js' });
+
+  const { isCourseraUrl, CONTENT_SCRIPT_FILES } = popupContext.window.CQS_POPUP;
+
+  // Check exact match with manifest.json content_scripts[0].js
+  assert.deepStrictEqual(
+    Array.from(CONTENT_SCRIPT_FILES),
+    manifest.content_scripts[0].js,
+    'popup.js CONTENT_SCRIPT_FILES must match manifest.json content_scripts[0].js'
+  );
+  console.log('PASS: popup.js fallback executeScript files match manifest.json in exact order.');
+
+  // Check isCourseraUrl()
+  assert.strictEqual(isCourseraUrl('https://www.coursera.org/learn/ml/exam/1'), true);
+  assert.strictEqual(isCourseraUrl('https://coursera.org/'), true);
+  assert.strictEqual(isCourseraUrl('http://coursera.org/learn/ml'), false);
+  assert.strictEqual(isCourseraUrl('https://evil.com/?coursera.org'), false);
+  assert.strictEqual(isCourseraUrl('https://notcoursera.org/learn/ml'), false);
+  assert.strictEqual(isCourseraUrl('chrome://extensions'), false);
+  assert.strictEqual(isCourseraUrl(''), false);
+  console.log('PASS: isCourseraUrl() strictly validates HTTPS Coursera origins.');
+
+  // Trigger Solve Quiz -> verify multi-file fallback + draft panel rendering + Insert
+  await popupElements.get('solveQuizBtn').trigger('click');
+  assert.deepStrictEqual(Array.from(injectedFiles), manifest.content_scripts[0].js);
+  assert.strictEqual(popupElements.get('draftsPanel').classList.contains('show'), true);
+  assert.strictEqual(popupElements.get('draftsTitle').textContent, 'Drafts & Manual Review (2)');
+  assert.strictEqual(popupElements.get('draftsList').children.length, 2);
+  assert.ok(popupElements.get('statusBox').textContent.includes('4/6'));
+  assert.ok(popupElements.get('statusBox').textContent.includes('2 draft(s)'));
+
+  const essayCard = popupElements.get('draftsList').children[0];
+  const labCard = popupElements.get('draftsList').children[1];
+  const essayActions = essayCard.children[essayCard.children.length - 1];
+  const labActions = labCard.children[labCard.children.length - 1];
+  assert.strictEqual(essayActions.children.length, 2, 'Essay with canInsert:true should have Copy and Insert');
+  assert.strictEqual(labActions.children.length, 1, 'Lab with canInsert:false should have Copy only');
+
+  await essayActions.children[1].trigger('click');
+  const insertMsg = sentTabMessages.find((m) => m.msg.type === 'INSERT_DRAFT');
+  assert.ok(insertMsg, 'Clicking Insert must send INSERT_DRAFT');
+  assert.strictEqual(insertMsg.msg.questionIndex, 4);
+  assert.strictEqual(essayActions.children[1].textContent, 'Inserted');
+
+  await popupElements.get('clearDraftsBtn').trigger('click');
+  assert.strictEqual(popupElements.get('draftsPanel').classList.contains('show'), false);
+  assert.strictEqual(popupElements.get('draftsList').children.length, 0);
+  console.log('PASS: popup.js multi-file fallback, draft card rendering, Insert, and Clear work.');
+
+  // 4. Verify options.js numeric validation, save, and reset
+  const optionsElements = new Map();
+  for (const id of optionsHtmlIds) {
+    optionsElements.set(id, createFakeElement(id.includes('Model') || id.includes('Provider') ? 'select' : 'input'));
+  }
+  let optionsStorage = { ...defaults.DEFAULT_SETTINGS };
+  const optionsContext = {
+    CourseraSolverDefaults: defaults,
+    document: {
+      getElementById(id) {
+        return optionsElements.get(id) || null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+      createElement(tag) {
+        return createFakeElement(tag);
+      }
+    },
+    chrome: {
+      storage: {
+        local: {
+          async get(keys) {
+            const out = {};
+            for (const k of keys) {
+              if (Object.prototype.hasOwnProperty.call(optionsStorage, k)) out[k] = optionsStorage[k];
+            }
+            return out;
+          },
+          async set(obj) {
+            Object.assign(optionsStorage, obj);
+          }
+        }
+      }
+    }
+  };
+  optionsContext.window = { confirm: () => true };
+  vm.createContext(optionsContext);
+  vm.runInContext(optionsJs, optionsContext, { filename: 'options.js' });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.strictEqual(optionsElements.get('requestTimeoutMs').value, '30000');
+  assert.strictEqual(optionsElements.get('maxCharsPerBatch').value, '14000');
+
+  // Out-of-range timeout rejected
+  optionsElements.get('requestTimeoutMs').value = '100';
+  await optionsElements.get('saveBtn').trigger('click');
+  assert.ok(optionsElements.get('status').classList.contains('error'));
+
+  // Valid save
+  optionsElements.get('requestTimeoutMs').value = '45000';
+  optionsElements.get('maxCharsPerBatch').value = '16000';
+  await optionsElements.get('saveBtn').trigger('click');
+  assert.strictEqual(optionsStorage.requestTimeoutMs, 45000);
+  assert.strictEqual(optionsStorage.maxCharsPerBatch, 16000);
+
+  // Reset restores defaults
+  await optionsElements.get('resetBtn').trigger('click');
+  assert.strictEqual(optionsStorage.requestTimeoutMs, 30000);
+  assert.strictEqual(optionsStorage.maxCharsPerBatch, 14000);
+  assert.strictEqual(optionsElements.get('requestTimeoutMs').value, '30000');
+  assert.strictEqual(optionsElements.get('maxCharsPerBatch').value, '14000');
+  console.log('PASS: options.js loads, validates, saves, and resets requestTimeoutMs & maxCharsPerBatch.');
+}
+
+run().catch((err) => {
+  console.error('FAIL:', err);
+  process.exit(1);
+});

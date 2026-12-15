@@ -142,6 +142,22 @@
 
     .eye-btn:hover { color: var(--text); }
 
+    .field-hint {
+      margin-top: 5px;
+      font-size: 0.72rem;
+      color: var(--text-muted);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    @media (max-width: 480px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
     .actions { display: flex; gap: 10px; margin-top: 18px; }
 
     .btn {
@@ -259,6 +275,22 @@
       <div class="field">
         <label for="groqModel">Groq Model</label>
         <select id="groqModel"></select>
+      </div>
+    </div>
+
+    <div class="section-card">
+      <div class="section-title">Advanced / Performance</div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="requestTimeoutMs">Request Timeout (ms)</label>
+          <input type="number" id="requestTimeoutMs" min="5000" max="120000" step="1000" value="30000">
+          <div class="field-hint">5,000 – 120,000 ms (default: 30,000)</div>
+        </div>
+        <div class="field">
+          <label for="maxCharsPerBatch">Max Characters per Batch</label>
+          <input type="number" id="maxCharsPerBatch" min="2000" max="60000" step="1000" value="14000">
+          <div class="field-hint">2,000 – 60,000 chars (default: 14,000)</div>
+        </div>
       </div>
     </div>
 
