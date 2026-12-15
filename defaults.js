@@ -22,7 +22,13 @@
     geminiModel: 'gemini-3.5-flash-lite',
     requestTimeoutMs: 30000,
     maxCharsPerBatch: 14000,
-    includeReasoning: false
+    includeReasoning: false,
+    autoAdvanceEnabled: false,
+    autoAdvanceDelayMs: 2000,
+    automateVideosAudio: true,
+    automateReadings: true,
+    automateUngradedPlugins: true,
+    pauseOnAssignments: false
   };
 
   /**
@@ -49,11 +55,25 @@
     return { valid: false, error: `Unknown provider: ${provider}` };
   }
 
+  /**
+   * Clamp auto-advance delay (ms) to [1000, 10000], defaulting to 2000.
+   */
+  function clampAutoAdvanceDelay(val) {
+    const parsed = typeof val === 'number'
+      ? val
+      : parseInt(val === null || val === undefined ? '' : String(val), 10);
+    if (!Number.isFinite(parsed)) {
+      return 2000;
+    }
+    return Math.min(10000, Math.max(1000, Math.round(parsed)));
+  }
+
   const exported = {
     GROQ_MODELS,
     GEMINI_MODELS,
     DEFAULT_SETTINGS,
-    validateApiKey
+    validateApiKey,
+    clampAutoAdvanceDelay
   };
 
   if (typeof module !== 'undefined' && module.exports) {

@@ -5,6 +5,8 @@
   const TIMEOUT_MAX = 120000;
   const BATCH_MIN = 2000;
   const BATCH_MAX = 60000;
+  const AUTO_ADVANCE_DELAY_MIN = 1000;
+  const AUTO_ADVANCE_DELAY_MAX = 10000;
 
   const defaultProviderEl = document.getElementById('defaultProvider');
   const geminiKeyEl = document.getElementById('geminiKey');
@@ -15,6 +17,11 @@
   const requestTimeoutMsEl = document.getElementById('requestTimeoutMs');
   const maxCharsPerBatchEl = document.getElementById('maxCharsPerBatch');
   const includeReasoningEl = document.getElementById('includeReasoning');
+  const autoAdvanceDelayMsEl = document.getElementById('autoAdvanceDelayMs');
+  const automateVideosAudioEl = document.getElementById('automateVideosAudio');
+  const automateReadingsEl = document.getElementById('automateReadings');
+  const automateUngradedPluginsEl = document.getElementById('automateUngradedPlugins');
+  const pauseOnAssignmentsEl = document.getElementById('pauseOnAssignments');
   const saveBtn = document.getElementById('saveBtn');
   const resetBtn = document.getElementById('resetBtn');
   const statusEl = document.getElementById('status');
@@ -80,6 +87,11 @@
     requestTimeoutMsEl.value = String(s.requestTimeoutMs);
     maxCharsPerBatchEl.value = String(s.maxCharsPerBatch);
     includeReasoningEl.checked = Boolean(s.includeReasoning);
+    autoAdvanceDelayMsEl.value = String(s.autoAdvanceDelayMs);
+    automateVideosAudioEl.checked = Boolean(s.automateVideosAudio);
+    automateReadingsEl.checked = Boolean(s.automateReadings);
+    automateUngradedPluginsEl.checked = Boolean(s.automateUngradedPlugins);
+    pauseOnAssignmentsEl.checked = Boolean(s.pauseOnAssignments);
     populateSelect(geminiModelEl, GEMINI_MODELS, s.geminiModel);
     populateSelect(groqModelEl, GROQ_MODELS, s.groqModel);
   }
@@ -134,6 +146,17 @@
       return;
     }
 
+    const delayCheck = parseBoundedInteger(
+      autoAdvanceDelayMsEl,
+      'Auto-Advance Delay (ms)',
+      AUTO_ADVANCE_DELAY_MIN,
+      AUTO_ADVANCE_DELAY_MAX
+    );
+    if (!delayCheck.valid) {
+      showStatus(delayCheck.error, 'error');
+      return;
+    }
+
     await chrome.storage.local.set({
       llmProvider: defaultProviderEl.value,
       geminiApiKey: geminiKey,
@@ -143,7 +166,12 @@
       groqModel: groqModelEl.value,
       requestTimeoutMs: timeoutCheck.value,
       maxCharsPerBatch: batchCheck.value,
-      includeReasoning: Boolean(includeReasoningEl.checked)
+      includeReasoning: Boolean(includeReasoningEl.checked),
+      autoAdvanceDelayMs: delayCheck.value,
+      automateVideosAudio: Boolean(automateVideosAudioEl.checked),
+      automateReadings: Boolean(automateReadingsEl.checked),
+      automateUngradedPlugins: Boolean(automateUngradedPluginsEl.checked),
+      pauseOnAssignments: Boolean(pauseOnAssignmentsEl.checked)
     });
 
     showStatus('Settings saved successfully.', 'success');

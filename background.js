@@ -8,6 +8,7 @@ const CONTENT_SCRIPT_FILES = [
   'content/dom_utils.js',
   'content/extractors.js',
   'content/injectors.js',
+  'content/course_automator.js',
   'content.js'
 ];
 

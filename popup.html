@@ -191,6 +191,96 @@
     .btn-solve.loading .spinner { display: inline-block; }
     .btn-solve.loading .solve-icon { display: none; }
 
+    .course-tools {
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 11px 12px;
+      margin-bottom: 14px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+      animation: fadeSlideUp 0.38s ease 0.08s both;
+    }
+
+    .course-tools-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+
+    .course-tools-title {
+      font-size: 0.68rem;
+      font-weight: 700;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .course-tools-badge {
+      font-size: 0.62rem;
+      font-weight: 600;
+      color: #a5b4fc;
+      background: rgba(99, 102, 241, 0.14);
+      border: 1px solid rgba(99, 102, 241, 0.26);
+      border-radius: 999px;
+      padding: 1px 7px;
+    }
+
+    .course-tools-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+
+    .btn-tool {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 10px;
+      background: var(--surface-elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.18s ease, background 0.18s ease, transform 0.15s ease, color 0.18s ease;
+      white-space: nowrap;
+    }
+
+    .btn-tool:hover:not(:disabled) {
+      border-color: var(--border-focus);
+      background: rgba(99, 102, 241, 0.16);
+      transform: translateY(-1px);
+    }
+
+    .btn-tool:active:not(:disabled) {
+      transform: scale(0.985);
+    }
+
+    .btn-tool:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .btn-tool-full {
+      grid-column: 1 / -1;
+    }
+
+    .btn-tool.btn-auto-active {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(16, 185, 129, 0.45);
+      color: #34d399;
+      box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.2);
+    }
+
+    .btn-tool.btn-auto-active:hover:not(:disabled) {
+      border-color: rgba(16, 185, 129, 0.65);
+      background: rgba(16, 185, 129, 0.24);
+    }
+
     .card {
       background: var(--surface);
       backdrop-filter: blur(14px);
@@ -336,7 +426,7 @@
     }
 
     .status {
-      margin-top: 12px;
+      margin: 0 0 14px;
       padding: 9px 12px;
       border-radius: 11px;
       font-size: 0.76rem;
@@ -587,7 +677,7 @@
     <div class="brand">
       <img src="icons/icon64.png" alt="Logo" class="brand-logo">
       <div class="brand-text">
-        <h1>Coursera Quiz Solver <span class="version-pill">v4.1.1</span></h1>
+        <h1>Coursera Quiz Solver <span class="version-pill">v4.2</span></h1>
         <div class="subtitle">Groq &amp; Gemini AI · by Om Patil</div>
       </div>
     </div>
@@ -601,6 +691,20 @@
     <span class="spinner"></span>
     <span id="solveBtnLabel">Solve This Quiz</span>
   </button>
+
+  <div class="course-tools" aria-label="Course Tools">
+    <div class="course-tools-header">
+      <span class="course-tools-title">Course Tools</span>
+      <span class="course-tools-badge">0 API Tokens</span>
+    </div>
+    <div class="course-tools-grid">
+      <button type="button" id="completeItemBtn" class="btn-tool" title="Complete current Video, Audio, Reading, or Ungraded Plugin (0 API tokens)">Complete Item</button>
+      <button type="button" id="shareableLinkBtn" class="btn-tool" title="Copy Peer Assignment review URL from the My Submission tab">Shareable Link</button>
+      <button type="button" id="toggleAutoAdvanceBtn" class="btn-tool btn-tool-full" aria-pressed="false" title="Automatically complete non-quiz items and advance (pauses on Quizzes, Peer Assignments &amp; Labs)">Auto-Advance: OFF</button>
+    </div>
+  </div>
+
+  <div id="statusBox" class="status"></div>
 
   <div class="card">
     <div class="field">
@@ -650,8 +754,6 @@
       </div>
     </div>
   </div>
-
-  <div id="statusBox" class="status"></div>
 
   <div id="draftsPanel" class="drafts-panel" aria-live="polite">
     <div class="drafts-header">

@@ -191,11 +191,108 @@
       return false;
     }
 
+    if (message.type === 'GET_SHAREABLE_LINK') {
+      const automator = window.CQS && window.CQS.automator;
+      if (!automator || typeof automator.getShareableLink !== 'function') {
+        sendResponse({ ok: false, error: 'Course Automator module not loaded.' });
+        return false;
+      }
+      try {
+        sendResponse(automator.getShareableLink());
+      } catch (err) {
+        sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to extract shareable link.' });
+      }
+      return false;
+    }
+
+    if (message.type === 'COMPLETE_CURRENT_ITEM') {
+      const automator = window.CQS && window.CQS.automator;
+      if (!automator || typeof automator.completeCurrentItem !== 'function') {
+        const err = 'Course Automator module not loaded.';
+        showToast(err, 'error');
+        sendResponse({ ok: false, itemType: 'unsupported', status: 'failed', message: err, error: err });
+        return false;
+      }
+      automator.completeCurrentItem()
+        .then((res) => {
+          const msg = (res && (res.message || res.error)) || 'Item action finished.';
+          showToast(msg, res && res.ok ? 'success' : 'error');
+          sendResponse(res);
+        })
+        .catch((err) => {
+          const errMsg = err && err.message ? err.message : 'Unexpected error completing item.';
+          showToast(errMsg, 'error');
+          sendResponse({ ok: false, itemType: 'unsupported', status: 'failed', message: errMsg, error: errMsg });
+        });
+      return true;
+    }
+
+    if (message.type === 'SET_AUTO_ADVANCE') {
+      const automator = window.CQS && window.CQS.automator;
+      if (!automator || typeof automator.startAutoAdvance !== 'function' || typeof automator.stopAutoAdvance !== 'function') {
+        sendResponse({ ok: false, error: 'Course Automator module not loaded.' });
+        return false;
+      }
+      const enabled = Boolean(message.enabled);
+      const action = enabled
+        ? automator.startAutoAdvance()
+        : automator.stopAutoAdvance('Auto-Advance stopped.');
+      Promise.resolve(action)
+        .then((res) => {
+          sendResponse({
+            ok: true,
+            enabled: Boolean(res && res.enabled !== undefined ? res.enabled : enabled),
+            message: (res && res.message) || (enabled ? 'Auto-Advance started.' : 'Auto-Advance stopped.')
+          });
+        })
+        .catch((err) => {
+          sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to update Auto-Advance.' });
+        });
+      return true;
+    }
+
+    if (message.type === 'GET_AUTO_ADVANCE_STATUS') {
+      const automator = window.CQS && window.CQS.automator;
+      if (!automator || typeof automator.getAutoAdvanceStatus !== 'function') {
+        sendResponse({ ok: false, error: 'Course Automator module not loaded.' });
+        return false;
+      }
+      try {
+        const status = automator.getAutoAdvanceStatus();
+        sendResponse({
+          ok: true,
+          enabled: Boolean(status && status.enabled),
+          currentItemType: (status && status.currentItemType) || 'unsupported'
+        });
+      } catch (err) {
+        sendResponse({ ok: false, error: err && err.message ? err.message : 'Failed to get Auto-Advance status.' });
+      }
+      return false;
+    }
+
     return false;
   }
 
+  window.CQS = window.CQS || {};
+  window.CQS.showToast = showToast;
+
   chrome.runtime.onMessage.addListener(handleMessage);
   window.__cqsCleanup = function () {
+    if (window.__cqsToastTimer) {
+      clearTimeout(window.__cqsToastTimer);
+      window.__cqsToastTimer = null;
+    }
+    if (window.CQS && window.CQS.automator && typeof window.CQS.automator.cleanup === 'function') {
+      window.CQS.automator.cleanup();
+    }
     chrome.runtime.onMessage.removeListener(handleMessage);
   };
+
+  try {
+    if (window.CQS.automator && typeof window.CQS.automator.resumeAutoAdvanceIfEnabled === 'function') {
+      Promise.resolve(window.CQS.automator.resumeAutoAdvanceIfEnabled()).catch(() => {});
+    }
+  } catch {
+    // Ignore auto-resume initialization errors
+  }
 })();

@@ -5,6 +5,7 @@
     'content/dom_utils.js',
     'content/extractors.js',
     'content/injectors.js',
+    'content/course_automator.js',
     'content.js'
   ];
 
@@ -20,6 +21,9 @@
 
   const solveQuizBtn = document.getElementById('solveQuizBtn');
   const solveBtnLabel = document.getElementById('solveBtnLabel');
+  const completeItemBtn = document.getElementById('completeItemBtn');
+  const toggleAutoAdvanceBtn = document.getElementById('toggleAutoAdvanceBtn');
+  const shareableLinkBtn = document.getElementById('shareableLinkBtn');
   const providerButtons = Array.from(document.querySelectorAll('.seg-btn[data-provider]'));
   const modelSelectEl = document.getElementById('modelSelect');
   const apiKeyLabelEl = document.getElementById('apiKeyLabel');
@@ -42,6 +46,7 @@
 
   let settings = { ...DEFAULT_SETTINGS };
   let activeTabId = null;
+  let autoAdvanceActive = false;
 
   /**
    * Validate that a tab URL belongs strictly to HTTPS Coursera domains.
@@ -62,6 +67,14 @@
   function setStatus(message, type = 'info') {
     statusBoxEl.textContent = message;
     statusBoxEl.className = `status show ${type}`;
+  }
+
+  function updateAutoAdvanceUi(enabled) {
+    autoAdvanceActive = Boolean(enabled);
+    settings.autoAdvanceEnabled = autoAdvanceActive;
+    toggleAutoAdvanceBtn.textContent = autoAdvanceActive ? 'Auto-Advance: ON' : 'Auto-Advance: OFF';
+    toggleAutoAdvanceBtn.classList.toggle('btn-auto-active', autoAdvanceActive);
+    toggleAutoAdvanceBtn.setAttribute('aria-pressed', autoAdvanceActive ? 'true' : 'false');
   }
 
   function wirePasswordToggle(btn, input) {
@@ -380,6 +393,20 @@
     }
   });
 
+  async function getActiveCourseraTab(invalidUrlMessage) {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || typeof tab.id !== 'number') {
+      setStatus('No active browser tab found.', 'error');
+      return null;
+    }
+    if (!isCourseraUrl(tab.url)) {
+      setStatus(invalidUrlMessage, 'error');
+      return null;
+    }
+    activeTabId = tab.id;
+    return tab;
+  }
+
   async function sendTabMessageWithInject(tabId, message) {
     try {
       return await chrome.tabs.sendMessage(tabId, message);
@@ -393,25 +420,36 @@
     }
   }
 
-  solveQuizBtn.addEventListener('click', async () => {
+  async function runSolveCurrentQuiz(options = {}) {
+    if (solveQuizBtn.disabled) return;
+
     solveQuizBtn.disabled = true;
     solveQuizBtn.classList.add('loading');
     solveBtnLabel.textContent = 'Solving Quiz...';
-    setStatus('Reading quiz questions from Coursera tab...', 'info');
+    if (options.statusMessage !== null) {
+      setStatus(
+        typeof options.statusMessage === 'string' && options.statusMessage
+          ? options.statusMessage
+          : 'Reading quiz questions from Coursera tab...',
+        'info'
+      );
+    }
     renderDraftItems([]);
 
     try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab || !tab.id) {
-        setStatus('No active browser tab found.', 'error');
-        return;
-      }
-      if (!isCourseraUrl(tab.url)) {
-        setStatus('Open an HTTPS Coursera quiz page first.', 'error');
-        return;
+      let tab = null;
+      if (options && options.tab && typeof options.tab.id === 'number') {
+        if (!isCourseraUrl(options.tab.url)) {
+          setStatus('Open an HTTPS Coursera quiz page first.', 'error');
+          return;
+        }
+        activeTabId = options.tab.id;
+        tab = options.tab;
+      } else {
+        tab = await getActiveCourseraTab('Open an HTTPS Coursera quiz page first.');
+        if (!tab) return;
       }
 
-      activeTabId = tab.id;
       const response = await sendTabMessageWithInject(tab.id, { type: 'SOLVE_CURRENT_QUIZ' });
 
       if (response && response.ok) {
@@ -427,21 +465,110 @@
       solveQuizBtn.classList.remove('loading');
       solveBtnLabel.textContent = 'Solve This Quiz';
     }
+  }
+
+  solveQuizBtn.addEventListener('click', () => runSolveCurrentQuiz());
+
+  completeItemBtn.addEventListener('click', async () => {
+    if (completeItemBtn.disabled || solveQuizBtn.disabled) return;
+    completeItemBtn.disabled = true;
+    setStatus('Completing current course item...', 'info');
+    try {
+      const tab = await getActiveCourseraTab('Open an HTTPS Coursera course item page first.');
+      if (!tab) return;
+
+      const res = await sendTabMessageWithInject(tab.id, { type: 'COMPLETE_CURRENT_ITEM' });
+      if (res && res.ok) {
+        setStatus(res.message || 'Item completed.', 'success');
+      } else if (res && res.itemType === 'quiz_or_assignment' && res.status === 'paused') {
+        setStatus('Quiz detected — handing off to AI Quiz Solver...', 'info');
+        completeItemBtn.disabled = false;
+        await runSolveCurrentQuiz({ tab, statusMessage: null });
+      } else if (res && res.itemType === 'peer_assignment') {
+        setStatus(
+          'Paused: Peer-Graded Assignment detected. Use Shareable Link on the My Submission tab, or Solve This Quiz for essay prompts.',
+          'info'
+        );
+      } else if (res && (res.itemType === 'code_lab' || res.itemType === 'unsupported')) {
+        setStatus(res.message || res.error || 'Paused on this item.', 'info');
+      } else {
+        setStatus(
+          res?.error || res?.message || 'Could not complete this item.',
+          res?.status === 'disabled_by_setting' ? 'info' : 'error'
+        );
+      }
+    } catch (err) {
+      setStatus((err && err.message) || 'Could not complete this item.', 'error');
+    } finally {
+      completeItemBtn.disabled = false;
+    }
+  });
+
+  toggleAutoAdvanceBtn.addEventListener('click', async () => {
+    if (toggleAutoAdvanceBtn.disabled) return;
+    toggleAutoAdvanceBtn.disabled = true;
+    try {
+      const tab = await getActiveCourseraTab('Open an HTTPS Coursera course page first.');
+      if (!tab) return;
+
+      const nextEnabled = !autoAdvanceActive;
+      const res = await sendTabMessageWithInject(tab.id, {
+        type: 'SET_AUTO_ADVANCE',
+        enabled: nextEnabled
+      });
+
+      if (res && res.ok) {
+        const enabled = Boolean(res.enabled);
+        updateAutoAdvanceUi(enabled);
+        setStatus(
+          res.message || (enabled ? 'Auto-Advance started.' : 'Auto-Advance stopped.'),
+          enabled ? 'success' : 'info'
+        );
+      } else {
+        setStatus(res?.error || 'Could not toggle Auto-Advance.', 'error');
+      }
+    } catch (err) {
+      setStatus((err && err.message) || 'Could not toggle Auto-Advance.', 'error');
+    } finally {
+      toggleAutoAdvanceBtn.disabled = false;
+    }
+  });
+
+  shareableLinkBtn.addEventListener('click', async () => {
+    if (shareableLinkBtn.disabled) return;
+    shareableLinkBtn.disabled = true;
+    setStatus('Extracting Shareable Link...', 'info');
+    try {
+      const tab = await getActiveCourseraTab('Open an HTTPS Coursera peer assignment page first.');
+      if (!tab) return;
+
+      const res = await sendTabMessageWithInject(tab.id, { type: 'GET_SHAREABLE_LINK' });
+      if (res && res.ok && res.url) {
+        const copied = await copyText(res.url);
+        if (!copied) {
+          setStatus('Could not copy Shareable Link to clipboard.', 'error');
+          return;
+        }
+        const message = res.submissionId
+          ? `Copied Shareable Link (${res.submissionId}).`
+          : 'Copied Shareable Link to clipboard.';
+        setStatus(message, 'success');
+      } else {
+        setStatus(res?.error || 'Open the My Submission tab of a Peer Assignment first.', 'error');
+      }
+    } catch (err) {
+      setStatus((err && err.message) || 'Open the My Submission tab of a Peer Assignment first.', 'error');
+    } finally {
+      shareableLinkBtn.disabled = false;
+    }
   });
 
   copyDiagnosticsBtn.addEventListener('click', async () => {
     copyDiagnosticsBtn.disabled = true;
     setStatus('Collecting DOM diagnostics...', 'info');
     try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab || !tab.id) {
-        setStatus('No active browser tab found.', 'error');
-        return;
-      }
-      if (!isCourseraUrl(tab.url)) {
-        setStatus('Open an HTTPS Coursera quiz page first.', 'error');
-        return;
-      }
+      const tab = await getActiveCourseraTab('Open an HTTPS Coursera quiz page first.');
+      if (!tab) return;
 
       const res = await sendTabMessageWithInject(tab.id, { type: 'GET_DOM_DIAGNOSTICS' });
       if (!res || !res.ok || !res.snapshot) {
@@ -487,9 +614,27 @@
     }
   }
 
+  async function syncAutoAdvanceStatus() {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || typeof tab.id !== 'number' || !isCourseraUrl(tab.url)) {
+        return;
+      }
+      const res = await chrome.tabs.sendMessage(tab.id, { type: 'GET_AUTO_ADVANCE_STATUS' });
+      if (res && res.ok) {
+        activeTabId = tab.id;
+        updateAutoAdvanceUi(Boolean(res.enabled));
+      }
+    } catch {
+      // Silent no-op: do not inject scripts on passive popup open
+    }
+  }
+
   async function init() {
     await loadSettings();
+    updateAutoAdvanceUi(Boolean(settings.autoAdvanceEnabled));
     await restoreLastDrafts();
+    await syncAutoAdvanceStatus();
   }
 
   window.CQS_POPUP = {

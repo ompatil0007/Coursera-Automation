@@ -21,7 +21,7 @@ const RUNTIME_FILES = [
 
 const RUNTIME_DIRS = ['bg', 'content', 'icons'];
 
-const EXCLUDED_EXTENSIONS = new Set(['.zip', '.pdf', '.log']);
+const EXCLUDED_EXTENSIONS = new Set(['.zip', '.pdf', '.log', '.txt', '.md']);
 const EXCLUDED_NAMES = new Set([
   '.DS_Store',
   'Thumbs.db',
@@ -33,7 +33,9 @@ const EXCLUDED_NAMES = new Set([
   'ANALYSIS.md',
   'REVERSE_ENGINEER.md',
   'implementation_plan_v4_0_0.md',
-  'agent_context_technical_contracts.md'
+  'implementation_plan_v4_2_0.md',
+  'agent_context_technical_contracts.md',
+  'remianing Testing courses coursera.txt'
 ]);
 
 function assertFileExists(relPath) {
