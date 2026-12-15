@@ -3,255 +3,46 @@
 <head>
   <meta charset="UTF-8">
   <title>Settings - Coursera Quiz Solver</title>
-  <style>
-    :root {
-      --bg: #080a12;
-      --surface: rgba(17, 21, 34, 0.88);
-      --surface-elevated: #181d2f;
-      --border: rgba(148, 163, 184, 0.14);
-      --border-focus: #6366f1;
-      --text: #f8fafc;
-      --text-muted: #94a3b8;
-      --accent-1: #4f46e5;
-      --accent-2: #7c3aed;
-      --accent-3: #0ea5e9;
-    }
-
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-
-    body {
-      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      background-image:
-        radial-gradient(circle at 20% 0%, rgba(99, 102, 241, 0.18), transparent 45%),
-        radial-gradient(circle at 80% 10%, rgba(14, 165, 233, 0.14), transparent 40%);
-      color: var(--text);
-      padding: 36px 20px;
-      display: flex;
-      justify-content: center;
-      min-height: 100vh;
-    }
-
-    @keyframes fadeSlideUp {
-      from { opacity: 0; transform: translateY(10px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    .container {
-      width: 100%;
-      max-width: 560px;
-      background: var(--surface);
-      backdrop-filter: blur(16px);
-      border: 1px solid var(--border);
-      border-radius: 20px;
-      padding: 26px;
-      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.4);
-      animation: fadeSlideUp 0.35s ease both;
-      height: fit-content;
-    }
-
-    .header {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      margin-bottom: 22px;
-      padding-bottom: 18px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .header img {
-      width: 46px;
-      height: 46px;
-      border-radius: 13px;
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      box-shadow: 0 8px 22px rgba(79, 70, 229, 0.3);
-    }
-
-    h1 { font-size: 1.3rem; font-weight: 700; color: var(--text); }
-    .subtitle { font-size: 0.8rem; color: var(--text-muted); margin-top: 3px; }
-
-    .section-card {
-      background: rgba(8, 10, 18, 0.55);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 16px;
-      margin-bottom: 14px;
-    }
-
-    .section-title {
-      font-size: 0.78rem;
-      font-weight: 700;
-      color: #c7d2fe;
-      margin-bottom: 12px;
-      display: flex;
-      align-items: center;
-      gap: 7px;
-    }
-
-    .field { margin-bottom: 14px; }
-    .field:last-child { margin-bottom: 0; }
-
-    label {
-      display: block;
-      font-size: 0.7rem;
-      font-weight: 600;
-      color: var(--text-muted);
-      margin-bottom: 6px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-
-    input, select {
-      width: 100%;
-      padding: 10px 12px;
-      background: rgba(8, 10, 18, 0.9);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      color: var(--text);
-      font-size: 0.84rem;
-      transition: border-color 0.2s ease, box-shadow 0.2s ease;
-    }
-
-    input:focus, select:focus {
-      outline: none;
-      border-color: var(--border-focus);
-      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.16);
-    }
-
-    .input-wrap {
-      position: relative;
-      display: flex;
-      align-items: center;
-    }
-
-    .input-wrap input { padding-right: 36px; }
-
-    .eye-btn {
-      position: absolute;
-      right: 8px;
-      background: none;
-      border: none;
-      color: var(--text-muted);
-      cursor: pointer;
-      padding: 4px;
-      display: flex;
-      align-items: center;
-      border-radius: 6px;
-      transition: color 0.15s ease;
-    }
-
-    .eye-btn:hover { color: var(--text); }
-
-    .field-hint {
-      margin-top: 5px;
-      font-size: 0.72rem;
-      color: var(--text-muted);
-    }
-
-    .grid-2 {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 12px;
-    }
-
-    @media (max-width: 480px) {
-      .grid-2 { grid-template-columns: 1fr; }
-    }
-
-    .checkbox-field {
-      margin-top: 14px;
-      padding-top: 12px;
-      border-top: 1px solid var(--border);
-    }
-
-    .checkbox-label {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-size: 0.82rem;
-      font-weight: 500;
-      color: var(--text);
-      text-transform: none;
-      letter-spacing: normal;
-      margin-bottom: 0;
-      cursor: pointer;
-    }
-
-    .checkbox-label input[type="checkbox"] {
-      width: 16px;
-      height: 16px;
-      padding: 0;
-      accent-color: var(--accent-1);
-      cursor: pointer;
-      flex-shrink: 0;
-    }
-
-    .actions { display: flex; gap: 10px; margin-top: 18px; }
-
-    .btn {
-      flex: 1;
-      padding: 12px 16px;
-      border: none;
-      border-radius: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      font-size: 0.86rem;
-      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
-    }
-
-    .btn:hover { transform: translateY(-1px); }
-    .btn:active { transform: scale(0.985); }
-
-    .btn-primary {
-      background: linear-gradient(135deg, var(--accent-1), var(--accent-2), var(--accent-3));
-      color: #fff;
-      box-shadow: 0 8px 22px rgba(79, 70, 229, 0.32);
-    }
-
-    .btn-secondary {
-      background: var(--surface-elevated);
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
-
-    .btn-secondary:hover { border-color: var(--border-focus); }
-
-    .status {
-      margin-top: 14px;
-      padding: 10px 12px;
-      border-radius: 11px;
-      font-size: 0.8rem;
-      font-weight: 500;
-      text-align: center;
-      display: none;
-      animation: fadeSlideUp 0.2s ease both;
-    }
-
-    .status.show { display: block; }
-    .status.success { background: rgba(16, 185, 129, 0.12); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.28); }
-    .status.warning { background: rgba(245, 158, 11, 0.12); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.28); }
-    .status.error { background: rgba(239, 68, 68, 0.12); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.28); }
-
-    .footer {
-      margin-top: 18px;
-      text-align: center;
-      font-size: 0.74rem;
-      color: var(--text-muted);
-    }
-  </style>
+  <link rel="stylesheet" href="options.css" />
 </head>
 <body>
   <div class="container">
-    <div class="header">
-      <img src="icons/icon64.png" alt="Logo">
-      <div>
-        <h1>Coursera Quiz Solver Settings</h1>
-        <div class="subtitle">Configure your Groq &amp; Gemini API keys and default models</div>
+    <header class="header">
+      <div class="header-brand">
+        <img src="icons/icon64.png" alt="Logo">
+        <div>
+          <div class="header-title-row">
+            <h1>Coursera Quiz Solver Settings</h1>
+            <span class="version-pill">v5.0</span>
+          </div>
+          <div class="subtitle">Configure AI providers, Autopilot guardrails, Tier 1–3 automation, and host permissions</div>
+        </div>
       </div>
-    </div>
+      <button type="button" id="themeToggleBtn" class="icon-btn" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
+        <svg class="theme-icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+        <svg class="theme-icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="5"/>
+          <line x1="12" y1="1" x2="12" y2="3"/>
+          <line x1="12" y1="21" x2="12" y2="23"/>
+          <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+          <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+          <line x1="1" y1="12" x2="3" y2="12"/>
+          <line x1="21" y1="12" x2="23" y2="12"/>
+          <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+          <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+        </svg>
+      </button>
+    </header>
 
-    <div class="section-card">
-      <div class="section-title">General</div>
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <div class="section-title">General</div>
+          <div class="section-subtitle">Choose your primary AI provider</div>
+        </div>
+      </div>
       <div class="field">
         <label for="defaultProvider">Default AI Provider</label>
         <select id="defaultProvider">
@@ -259,16 +50,21 @@
           <option value="groq">Groq</option>
         </select>
       </div>
-    </div>
+    </section>
 
-    <div class="section-card">
-      <div class="section-title">Google Gemini</div>
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <div class="section-title">Google Gemini</div>
+          <div class="section-subtitle">Primary + optional failover key and model selection</div>
+        </div>
+      </div>
       <div class="field">
         <label for="geminiKey">Primary Gemini API Key (AIza... or AQ....)</label>
         <div class="input-wrap">
           <input type="password" id="geminiKey" autocomplete="off">
           <button type="button" class="eye-btn" data-target="geminiKey" aria-label="Toggle visibility">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
           </button>
         </div>
       </div>
@@ -278,7 +74,7 @@
         <div class="input-wrap">
           <input type="password" id="geminiBackupKey" autocomplete="off">
           <button type="button" class="eye-btn" data-target="geminiBackupKey" aria-label="Toggle visibility">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
           </button>
         </div>
       </div>
@@ -287,16 +83,21 @@
         <label for="geminiModel">Gemini Model</label>
         <select id="geminiModel"></select>
       </div>
-    </div>
+    </section>
 
-    <div class="section-card">
-      <div class="section-title">Groq Cloud</div>
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <div class="section-title">Groq Cloud</div>
+          <div class="section-subtitle">High-speed open-weight inference fallback</div>
+        </div>
+      </div>
       <div class="field">
         <label for="groqKey">Groq API Key (gsk_...)</label>
         <div class="input-wrap">
           <input type="password" id="groqKey" autocomplete="off">
           <button type="button" class="eye-btn" data-target="groqKey" aria-label="Toggle visibility">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
           </button>
         </div>
       </div>
@@ -305,10 +106,206 @@
         <label for="groqModel">Groq Model</label>
         <select id="groqModel"></select>
       </div>
-    </div>
+    </section>
 
-    <div class="section-card">
-      <div class="section-title">Advanced / Performance</div>
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <div class="section-title">Autopilot &amp; Safety Guardrails</div>
+          <div class="section-subtitle">Control Co-Pilot vs. Full Autopilot submission thresholds and pacing</div>
+        </div>
+      </div>
+      <div class="field">
+        <label for="autopilotMode">Autopilot Mode</label>
+        <select id="autopilotMode">
+          <option value="copilot">Co-Pilot (Safe Default — Manual Submit)</option>
+          <option value="full_autopilot">Full Autopilot (Opt-In — Auto-Submit Eligible)</option>
+        </select>
+      </div>
+
+      <div id="autoSubmitField" class="field checkbox-field is-disabled">
+        <label class="checkbox-label" for="autoSubmitQuizzes">
+          <span class="toggle-text">
+            <span>Auto-Submit Quizzes &amp; Honor Code</span>
+            <span id="autoSubmitHint" class="toggle-sub">Requires Full Autopilot mode above. Enforces confidence gate &amp; dwell timer.</span>
+          </span>
+          <input type="checkbox" id="autoSubmitQuizzes" disabled>
+        </label>
+      </div>
+
+      <div class="grid-3" style="margin-top: 14px;">
+        <div class="field">
+          <label for="minConfidenceToSubmit">Min Confidence</label>
+          <input type="number" id="minConfidenceToSubmit" min="0.50" max="1.00" step="0.05" value="0.85">
+          <div class="field-hint">0.50 – 1.00 (default 0.85)</div>
+        </div>
+        <div class="field">
+          <label for="minQuizDwellSec">Min Dwell Time (s)</label>
+          <input type="number" id="minQuizDwellSec" min="0" max="180" step="5" value="25">
+          <div class="field-hint">0 – 180s before submit (default 25s)</div>
+        </div>
+        <div class="field">
+          <label for="maxRetriesPerQuiz">Max Quiz Retries</label>
+          <input type="number" id="maxRetriesPerQuiz" min="0" max="3" step="1" value="1">
+          <div class="field-hint">0 – 3 retakes (default 1)</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="minItemDelayMs">Min Item Delay (ms)</label>
+          <input type="number" id="minItemDelayMs" min="1000" max="15000" step="250" value="2500">
+          <div class="field-hint">1,000 – 15,000 ms (default 2,500)</div>
+        </div>
+        <div class="field">
+          <label for="maxItemDelayMs">Max Item Delay (ms)</label>
+          <input type="number" id="maxItemDelayMs" min="1000" max="30000" step="250" value="6000">
+          <div class="field-hint">minItemDelayMs – 30,000 ms (default 6,000)</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <div class="section-title">Tier 1 / 2 / 3 Automation &amp; Budgets</div>
+          <div class="section-subtitle">Configure media fallbacks, interactive agents, labs, and API limits</div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="autoAdvanceDelayMs">Auto-Advance Delay (ms)</label>
+        <input type="number" id="autoAdvanceDelayMs" min="1000" max="10000" step="250" value="2000">
+        <div class="field-hint">1,000 – 10,000 ms (default 2,000 ms)</div>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="automateVideosAudio">
+          <span class="toggle-text">
+            <span>Auto-complete Videos &amp; Audio</span>
+            <span class="toggle-sub">Tier 1 fast DOM seek completion</span>
+          </span>
+          <input type="checkbox" id="automateVideosAudio">
+        </label>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="enablePlaybackFallback16x">
+          <span class="toggle-text">
+            <span>16x Muted Playback Fallback</span>
+            <span class="toggle-sub">Escalates to muted 16x playback if instant seek is ignored</span>
+          </span>
+          <input type="checkbox" id="enablePlaybackFallback16x">
+        </label>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="automateReadings">
+          <span class="toggle-text">
+            <span>Auto-complete Readings &amp; Supplements</span>
+            <span class="toggle-sub">Scrolls content and clicks Mark as completed</span>
+          </span>
+          <input type="checkbox" id="automateReadings">
+        </label>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="automateUngradedPlugins">
+          <span class="toggle-text">
+            <span>Auto-complete Ungraded Plugins &amp; Dialogues</span>
+            <span class="toggle-sub">Handles ungraded widgets with native completion controls</span>
+          </span>
+          <input type="checkbox" id="automateUngradedPlugins">
+        </label>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="pauseOnAssignments">
+          <span class="toggle-text">
+            <span>Pause Auto-Advance on Quizzes, Assignments &amp; Labs</span>
+            <span class="toggle-sub">Leave unchecked in Full Autopilot to continue automatically</span>
+          </span>
+          <input type="checkbox" id="pauseOnAssignments">
+        </label>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="automateCoachDialogues">
+          <span class="toggle-text">
+            <span>Coach Dialogues &amp; AI Role Play (Text Chat)</span>
+            <span class="toggle-sub">Tier 2 multi-turn Socratic text chat automation</span>
+          </span>
+          <input type="checkbox" id="automateCoachDialogues">
+        </label>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="automateDiscussions">
+          <span class="toggle-text">
+            <span>Discussion Prompts</span>
+            <span class="toggle-sub">Tier 2 prompt extraction and reply drafting</span>
+          </span>
+          <input type="checkbox" id="automateDiscussions">
+        </label>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="automatePeerAssignments">
+          <span class="toggle-text">
+            <span>Peer-Graded Submissions &amp; Reviews (Opt-In)</span>
+            <span class="toggle-sub">Tier 2 text/file draft generation and peer rubric review</span>
+          </span>
+          <input type="checkbox" id="automatePeerAssignments">
+        </label>
+      </div>
+
+      <div class="field checkbox-field">
+        <label class="checkbox-label" for="automateLabsAndLti">
+          <span class="toggle-text">
+            <span>JupyterLab REST API &amp; Tier-3 Launch Apps / IDE Visual Fallback (Opt-In)</span>
+            <span class="toggle-sub">Requires optional HTTPS host permission for external lab domains</span>
+          </span>
+          <input type="checkbox" id="automateLabsAndLti">
+        </label>
+      </div>
+
+      <div class="grid-2" style="margin-top: 14px;">
+        <div class="field">
+          <label for="maxComputerUseTurns">Max Computer Use Turns</label>
+          <input type="number" id="maxComputerUseTurns" min="5" max="40" step="1" value="20">
+          <div class="field-hint">5 – 40 turns per Tier-3 task (default 20)</div>
+        </div>
+        <div class="field">
+          <label for="maxApiCallsPerRun">Max API Calls per Run</label>
+          <input type="number" id="maxApiCallsPerRun" min="10" max="300" step="5" value="60">
+          <div class="field-hint">10 – 300 circuit breaker cap (default 60)</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <div class="section-title">Optional Lab &amp; LTI Host Permissions</div>
+          <div class="section-subtitle">Needed only for JupyterLab subdomains and external LTI Launch Apps</div>
+        </div>
+      </div>
+      <div class="permission-row">
+        <div class="permission-meta">
+          <span id="labPermissionStatus" class="permission-pill is-missing">Not Granted</span>
+          <span class="field-hint" style="margin-top: 0;">Origin scope: <code>https://*/*</code></span>
+        </div>
+        <button type="button" id="requestLabPermissionBtn" class="btn-tonal interactive-surface">Grant Lab Host Access</button>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <div class="section-title">Advanced / Performance</div>
+          <div class="section-subtitle">Request timeout, batch size, and diagnostic reasoning</div>
+        </div>
+      </div>
       <div class="grid-2">
         <div class="field">
           <label for="requestTimeoutMs">Request Timeout (ms)</label>
@@ -323,52 +320,23 @@
       </div>
       <div class="field checkbox-field">
         <label class="checkbox-label" for="includeReasoning">
+          <span class="toggle-text">
+            <span>Include brief reasoning notes (uses slightly more tokens)</span>
+          </span>
           <input type="checkbox" id="includeReasoning">
-          <span>Include brief reasoning notes (uses slightly more tokens)</span>
         </label>
       </div>
+    </section>
+
+    <div class="sticky-bar">
+      <div class="actions">
+        <button id="saveBtn" class="btn btn-primary">Save Settings</button>
+        <button id="resetBtn" class="btn btn-secondary">Reset to Defaults</button>
+      </div>
+      <div id="status" class="status" role="status" aria-live="polite"></div>
     </div>
 
-    <div class="section-card">
-      <div class="section-title">Course Automation</div>
-      <div class="field">
-        <label for="autoAdvanceDelayMs">Auto-Advance Delay (ms)</label>
-        <input type="number" id="autoAdvanceDelayMs" min="1000" max="10000" step="250" value="2000">
-        <div class="field-hint">1000–10000 ms, default 2000 ms</div>
-      </div>
-      <div class="field checkbox-field">
-        <label class="checkbox-label" for="automateVideosAudio">
-          <input type="checkbox" id="automateVideosAudio">
-          <span>Auto-complete Videos &amp; Audio</span>
-        </label>
-      </div>
-      <div class="field checkbox-field">
-        <label class="checkbox-label" for="automateReadings">
-          <input type="checkbox" id="automateReadings">
-          <span>Auto-complete Readings &amp; Supplements</span>
-        </label>
-      </div>
-      <div class="field checkbox-field">
-        <label class="checkbox-label" for="automateUngradedPlugins">
-          <input type="checkbox" id="automateUngradedPlugins">
-          <span>Auto-complete Ungraded Plugins &amp; Dialogues</span>
-        </label>
-      </div>
-      <div class="field checkbox-field">
-        <label class="checkbox-label" for="pauseOnAssignments">
-          <input type="checkbox" id="pauseOnAssignments">
-          <span>Pause Auto-Advance on Quizzes, Assignments &amp; Labs (leave unchecked to skip past them)</span>
-        </label>
-      </div>
-    </div>
-
-    <div class="actions">
-      <button id="saveBtn" class="btn btn-primary">Save Settings</button>
-      <button id="resetBtn" class="btn btn-secondary">Reset to Defaults</button>
-    </div>
-
-    <div id="status" class="status"></div>
-    <div class="footer">Coursera Quiz Solver · Om Patil (@ompatil0007)</div>
+    <div class="footer">Coursera Quiz Solver v5.0 · Om Patil (@ompatil0007)</div>
   </div>
 
   <script src="defaults.js"></script>

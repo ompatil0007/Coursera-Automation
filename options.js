@@ -1,5 +1,15 @@
 (function () {
-  const { GROQ_MODELS, GEMINI_MODELS, DEFAULT_SETTINGS, validateApiKey } = CourseraSolverDefaults;
+  const {
+    GROQ_MODELS,
+    GEMINI_MODELS,
+    DEFAULT_SETTINGS,
+    validateApiKey,
+    clampConfidence,
+    clampDwellSec,
+    clampItemDelayRange,
+    clampIntRange,
+    normalizeSettings
+  } = CourseraSolverDefaults;
 
   const TIMEOUT_MIN = 5000;
   const TIMEOUT_MAX = 120000;
@@ -8,6 +18,7 @@
   const AUTO_ADVANCE_DELAY_MIN = 1000;
   const AUTO_ADVANCE_DELAY_MAX = 10000;
 
+  const themeToggleBtn = document.getElementById('themeToggleBtn');
   const defaultProviderEl = document.getElementById('defaultProvider');
   const geminiKeyEl = document.getElementById('geminiKey');
   const geminiBackupKeyEl = document.getElementById('geminiBackupKey');
@@ -22,6 +33,28 @@
   const automateReadingsEl = document.getElementById('automateReadings');
   const automateUngradedPluginsEl = document.getElementById('automateUngradedPlugins');
   const pauseOnAssignmentsEl = document.getElementById('pauseOnAssignments');
+
+  const autopilotModeEl = document.getElementById('autopilotMode');
+  const autoSubmitFieldEl = document.getElementById('autoSubmitField');
+  const autoSubmitHintEl = document.getElementById('autoSubmitHint');
+  const autoSubmitQuizzesEl = document.getElementById('autoSubmitQuizzes');
+  const minConfidenceToSubmitEl = document.getElementById('minConfidenceToSubmit');
+  const minQuizDwellSecEl = document.getElementById('minQuizDwellSec');
+  const maxRetriesPerQuizEl = document.getElementById('maxRetriesPerQuiz');
+  const minItemDelayMsEl = document.getElementById('minItemDelayMs');
+  const maxItemDelayMsEl = document.getElementById('maxItemDelayMs');
+
+  const enablePlaybackFallback16xEl = document.getElementById('enablePlaybackFallback16x');
+  const automateCoachDialoguesEl = document.getElementById('automateCoachDialogues');
+  const automateDiscussionsEl = document.getElementById('automateDiscussions');
+  const automatePeerAssignmentsEl = document.getElementById('automatePeerAssignments');
+  const automateLabsAndLtiEl = document.getElementById('automateLabsAndLti');
+  const maxComputerUseTurnsEl = document.getElementById('maxComputerUseTurns');
+  const maxApiCallsPerRunEl = document.getElementById('maxApiCallsPerRun');
+
+  const labPermissionStatusEl = document.getElementById('labPermissionStatus');
+  const requestLabPermissionBtn = document.getElementById('requestLabPermissionBtn');
+
   const saveBtn = document.getElementById('saveBtn');
   const resetBtn = document.getElementById('resetBtn');
   const statusEl = document.getElementById('status');
@@ -29,6 +62,53 @@
   const DEFAULT_RESET_BTN_TEXT = resetBtn.textContent || 'Reset to Defaults';
   let confirmResetPending = false;
   let resetConfirmTimer = null;
+
+  function getInitialTheme() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const saved = localStorage.getItem('cqsTheme');
+        if (saved === 'dark' || saved === 'light') return saved;
+      }
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+    } catch {
+      // Ignore storage/matchMedia errors in mocked environments
+    }
+    return 'light';
+  }
+
+  function applyTheme(theme) {
+    const resolved = theme === 'dark' ? 'dark' : 'light';
+    if (document.documentElement && document.documentElement.dataset) {
+      document.documentElement.dataset.theme = resolved;
+    }
+    if (themeToggleBtn) {
+      const nextLabel = resolved === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+      themeToggleBtn.setAttribute('aria-label', nextLabel);
+      themeToggleBtn.title = nextLabel;
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('cqsTheme', resolved);
+      }
+    } catch {
+      // Ignore storage errors in mocked environments
+    }
+  }
+
+  function wireInteractiveSurfaces() {
+    if (typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('.interactive-surface').forEach((el) => {
+      if (!el || typeof el.addEventListener !== 'function') return;
+      el.addEventListener('pointermove', (e) => {
+        if (typeof el.getBoundingClientRect !== 'function' || !el.style) return;
+        const rect = el.getBoundingClientRect();
+        el.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+        el.style.setProperty('--my', `${e.clientY - rect.top}px`);
+      });
+    });
+  }
 
   function clearResetConfirmation() {
     confirmResetPending = false;
@@ -44,13 +124,41 @@
     statusEl.className = `status show ${type}`;
   }
 
+  function syncAutopilotControls() {
+    if (!autopilotModeEl || !autoSubmitQuizzesEl) return;
+    const isFull = autopilotModeEl.value === 'full_autopilot';
+    autoSubmitQuizzesEl.disabled = !isFull;
+    if (!isFull) {
+      autoSubmitQuizzesEl.checked = false;
+    }
+    if (autoSubmitFieldEl) {
+      autoSubmitFieldEl.classList.toggle('is-disabled', !isFull);
+    }
+    if (autoSubmitHintEl) {
+      autoSubmitHintEl.textContent = isFull
+        ? 'Full Autopilot active: submits only when confidence gate & min dwell time pass.'
+        : 'Requires Full Autopilot mode above. Disabled in safe Co-Pilot mode.';
+    }
+  }
+
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', () => {
+      const current = document.documentElement?.dataset?.theme === 'dark' ? 'dark' : 'light';
+      applyTheme(current === 'dark' ? 'light' : 'dark');
+    });
+  }
+
+  if (autopilotModeEl) {
+    autopilotModeEl.addEventListener('change', syncAutopilotControls);
+  }
+
   document.querySelectorAll('.eye-btn[data-target]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = document.getElementById(btn.dataset.target);
       if (!target) return;
       const showing = target.type === 'text';
       target.type = showing ? 'password' : 'text';
-      btn.style.color = showing ? '' : '#a5b4fc';
+      btn.style.color = showing ? '' : 'var(--accent-blue-ink)';
     });
   });
 
@@ -77,13 +185,49 @@
     return { valid: true, value: num };
   }
 
-  async function load() {
-    const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
-    const s = { ...DEFAULT_SETTINGS, ...stored };
+  async function refreshLabPermissionStatus() {
+    if (!labPermissionStatusEl) return;
+    let granted = false;
+    try {
+      if (typeof chrome !== 'undefined' && chrome.permissions && typeof chrome.permissions.contains === 'function') {
+        granted = Boolean(await chrome.permissions.contains({ origins: ['https://*/*'] }));
+      }
+    } catch {
+      granted = false;
+    }
+    labPermissionStatusEl.textContent = granted ? 'Granted' : 'Not Granted';
+    labPermissionStatusEl.classList.toggle('is-granted', granted);
+    labPermissionStatusEl.classList.toggle('is-missing', !granted);
+    if (requestLabPermissionBtn) {
+      requestLabPermissionBtn.textContent = granted ? 'Host Access Granted' : 'Grant Lab Host Access';
+    }
+  }
+
+  if (requestLabPermissionBtn) {
+    requestLabPermissionBtn.addEventListener('click', async () => {
+      try {
+        if (typeof chrome === 'undefined' || !chrome.permissions || typeof chrome.permissions.request !== 'function') {
+          showStatus('Chrome permissions API is unavailable in this environment.', 'error');
+          return;
+        }
+        const granted = await chrome.permissions.request({ origins: ['https://*/*'] });
+        await refreshLabPermissionStatus();
+        showStatus(
+          granted ? 'Lab & LTI host access granted.' : 'Lab & LTI host access was not granted.',
+          granted ? 'success' : 'warning'
+        );
+      } catch (err) {
+        showStatus((err && err.message) || 'Could not request Lab host access.', 'error');
+      }
+    });
+  }
+
+  function applySettingsToForm(rawSettings) {
+    const s = normalizeSettings(rawSettings);
     defaultProviderEl.value = s.llmProvider;
-    geminiKeyEl.value = s.geminiApiKey;
+    geminiKeyEl.value = s.geminiApiKey || '';
     geminiBackupKeyEl.value = s.geminiBackupApiKey || '';
-    groqKeyEl.value = s.groqApiKey;
+    groqKeyEl.value = s.groqApiKey || '';
     requestTimeoutMsEl.value = String(s.requestTimeoutMs);
     maxCharsPerBatchEl.value = String(s.maxCharsPerBatch);
     includeReasoningEl.checked = Boolean(s.includeReasoning);
@@ -92,8 +236,36 @@
     automateReadingsEl.checked = Boolean(s.automateReadings);
     automateUngradedPluginsEl.checked = Boolean(s.automateUngradedPlugins);
     pauseOnAssignmentsEl.checked = Boolean(s.pauseOnAssignments);
+
+    if (autopilotModeEl) autopilotModeEl.value = s.autopilotMode;
+    if (autoSubmitQuizzesEl) {
+      autoSubmitQuizzesEl.checked = s.autopilotMode === 'full_autopilot' && Boolean(s.autoSubmitQuizzes);
+    }
+    if (minConfidenceToSubmitEl) minConfidenceToSubmitEl.value = String(s.minConfidenceToSubmit);
+    if (minQuizDwellSecEl) minQuizDwellSecEl.value = String(s.minQuizDwellSec);
+    if (maxRetriesPerQuizEl) maxRetriesPerQuizEl.value = String(s.maxRetriesPerQuiz);
+    if (minItemDelayMsEl) minItemDelayMsEl.value = String(s.minItemDelayMs);
+    if (maxItemDelayMsEl) maxItemDelayMsEl.value = String(s.maxItemDelayMs);
+
+    if (enablePlaybackFallback16xEl) enablePlaybackFallback16xEl.checked = Boolean(s.enablePlaybackFallback16x);
+    if (automateCoachDialoguesEl) automateCoachDialoguesEl.checked = Boolean(s.automateCoachDialogues);
+    if (automateDiscussionsEl) automateDiscussionsEl.checked = Boolean(s.automateDiscussions);
+    if (automatePeerAssignmentsEl) automatePeerAssignmentsEl.checked = Boolean(s.automatePeerAssignments);
+    if (automateLabsAndLtiEl) automateLabsAndLtiEl.checked = Boolean(s.automateLabsAndLti);
+    if (maxComputerUseTurnsEl) maxComputerUseTurnsEl.value = String(s.maxComputerUseTurns);
+    if (maxApiCallsPerRunEl) maxApiCallsPerRunEl.value = String(s.maxApiCallsPerRun);
+
     populateSelect(geminiModelEl, GEMINI_MODELS, s.geminiModel);
     populateSelect(groqModelEl, GROQ_MODELS, s.groqModel);
+    syncAutopilotControls();
+  }
+
+  async function load() {
+    applyTheme(getInitialTheme());
+    wireInteractiveSurfaces();
+    const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
+    applySettingsToForm(stored);
+    await refreshLabPermissionStatus();
   }
 
   saveBtn.addEventListener('click', async () => {
@@ -157,7 +329,36 @@
       return;
     }
 
-    await chrome.storage.local.set({
+    const autopilotMode = autopilotModeEl && autopilotModeEl.value === 'full_autopilot'
+      ? 'full_autopilot'
+      : 'copilot';
+    const autoSubmitQuizzes = autopilotMode === 'full_autopilot' && Boolean(autoSubmitQuizzesEl?.checked);
+    const minConfidenceToSubmit = clampConfidence(minConfidenceToSubmitEl?.value);
+    const minQuizDwellSec = clampDwellSec(minQuizDwellSecEl?.value);
+    const maxRetriesPerQuiz = clampIntRange(
+      maxRetriesPerQuizEl?.value,
+      0,
+      3,
+      DEFAULT_SETTINGS.maxRetriesPerQuiz
+    );
+    const { minItemDelayMs, maxItemDelayMs } = clampItemDelayRange(
+      minItemDelayMsEl?.value,
+      maxItemDelayMsEl?.value
+    );
+    const maxComputerUseTurns = clampIntRange(
+      maxComputerUseTurnsEl?.value,
+      5,
+      40,
+      DEFAULT_SETTINGS.maxComputerUseTurns
+    );
+    const maxApiCallsPerRun = clampIntRange(
+      maxApiCallsPerRunEl?.value,
+      10,
+      300,
+      DEFAULT_SETTINGS.maxApiCallsPerRun
+    );
+
+    const normalized = normalizeSettings({
       llmProvider: defaultProviderEl.value,
       geminiApiKey: geminiKey,
       geminiBackupApiKey: geminiBackupKey,
@@ -171,8 +372,26 @@
       automateVideosAudio: Boolean(automateVideosAudioEl.checked),
       automateReadings: Boolean(automateReadingsEl.checked),
       automateUngradedPlugins: Boolean(automateUngradedPluginsEl.checked),
-      pauseOnAssignments: Boolean(pauseOnAssignmentsEl.checked)
+      pauseOnAssignments: Boolean(pauseOnAssignmentsEl.checked),
+      autopilotMode,
+      autoSubmitQuizzes,
+      minConfidenceToSubmit,
+      minQuizDwellSec,
+      maxRetriesPerQuiz,
+      minItemDelayMs,
+      maxItemDelayMs,
+      enablePlaybackFallback16x: Boolean(enablePlaybackFallback16xEl?.checked),
+      automateCoachDialogues: Boolean(automateCoachDialoguesEl?.checked),
+      automateDiscussions: Boolean(automateDiscussionsEl?.checked),
+      automatePeerAssignments: Boolean(automatePeerAssignmentsEl?.checked),
+      automateLabsAndLti: Boolean(automateLabsAndLtiEl?.checked),
+      maxComputerUseTurns,
+      maxApiCallsPerRun
     });
+
+    const { autoAdvanceEnabled: _preserveAutoAdvance, ...toSave } = normalized;
+    await chrome.storage.local.set(toSave);
+    applySettingsToForm(normalized);
 
     showStatus('Settings saved successfully.', 'success');
   });
