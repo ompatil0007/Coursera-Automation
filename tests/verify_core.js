@@ -999,6 +999,39 @@ const tests = [
     let activeTab = { id: 77, url: 'https://www.coursera.org/learn/ml/exam/123' };
     let tabSendImpl = async () => ({ ok: true });
     let executedScripts = [];
+    let captureVisibleTabCalls = [];
+    let captureVisibleTabImpl = async () => 'data:image/png;base64,iVBORw0KGgo=';
+    let mainWorldMonacoValue = '';
+    const mainWorldContext = {
+      Event: class MockMainWorldEvent {
+        constructor(type, opts = {}) {
+          this.type = type;
+          this.bubbles = Boolean(opts.bubbles);
+          this.cancelable = Boolean(opts.cancelable);
+        }
+      },
+      document: {
+        querySelectorAll() {
+          return [];
+        }
+      },
+      monaco: {
+        editor: {
+          getEditors() {
+            return [];
+          },
+          getModels() {
+            return [{
+              getValue() { return mainWorldMonacoValue; },
+              setValue(v) { mainWorldMonacoValue = String(v); }
+            }];
+          }
+        }
+      }
+    };
+    mainWorldContext.window = mainWorldContext;
+    mainWorldContext.globalThis = mainWorldContext;
+    vm.createContext(mainWorldContext);
     let alarmsCreated = [];
     let alarmsCleared = [];
     let permissionRequests = [];
@@ -1054,6 +1087,10 @@ const tests = [
           async sendMessage(tabId, msg) {
             return tabSendImpl(tabId, msg);
           },
+          async captureVisibleTab(windowId, opts) {
+            captureVisibleTabCalls.push({ windowId, opts });
+            return captureVisibleTabImpl(windowId, opts);
+          },
           onRemoved: {
             addListener(cb) {
               onTabRemovedCb = cb;
@@ -1086,6 +1123,21 @@ const tests = [
         scripting: {
           async executeScript(arg) {
             executedScripts.push(arg);
+            if (arg && arg.world === 'MAIN') {
+              if (Array.isArray(arg.files)) {
+                for (const f of arg.files) {
+                  vm.runInContext(readRepoFile(f), mainWorldContext, { filename: f });
+                }
+                return [{ result: undefined }];
+              }
+              if (typeof arg.func === 'function') {
+                const fnSrc = arg.func.toString();
+                const argsJson = JSON.stringify(Array.isArray(arg.args) ? arg.args : []);
+                const res = vm.runInContext(`(${fnSrc})(...${argsJson})`, mainWorldContext);
+                return [{ result: res }];
+              }
+            }
+            return [{ result: undefined }];
           }
         },
         commands: {
@@ -1671,6 +1723,155 @@ const tests = [
     assert.strictEqual(agentBudgetRes.budgetExceeded, true);
     assert.strictEqual(agentBudgetFetchCalls, 0, 'Budget-exhausted GENERATE_AGENT_COMPLETION must make 0 fetch calls');
     assert.strictEqual((await fsm.getSession(77)).state, 'PAUSED');
+
+    // 9g. INJECT_MAIN_WORLD_EDITOR: validates HTTPS Coursera URL, loads main_world_bridge.js in MAIN world & rejects non-Coursera
+    executedScripts = [];
+    mainWorldMonacoValue = '';
+    activeTab = { id: 77, url: 'https://www.coursera.org/learn/ml/programming/lab1' };
+    const mwOkRes = await sendBgMessage(
+      {
+        type: 'INJECT_MAIN_WORLD_EDITOR',
+        editorType: 'monaco',
+        codeOrText: 'def solve():\n    return 42\n'
+      },
+      { tab: { id: 77, url: 'https://www.coursera.org/learn/ml/programming/lab1' } }
+    );
+    assert.strictEqual(mwOkRes.ok, true);
+    assert.strictEqual(mwOkRes.injected, true);
+    assert.strictEqual(mwOkRes.editorType, 'monaco');
+    assert.strictEqual(mwOkRes.method, 'monaco.model.setValue');
+    assert.strictEqual(mainWorldMonacoValue, 'def solve():\n    return 42\n');
+    assert.strictEqual(executedScripts.length, 2);
+    assert.strictEqual(executedScripts[0].world, 'MAIN');
+    assert.deepStrictEqual(Array.from(executedScripts[0].files), ['content/main_world_bridge.js']);
+    assert.strictEqual(executedScripts[1].world, 'MAIN');
+    assert.strictEqual(typeof executedScripts[1].func, 'function');
+
+    executedScripts = [];
+    const mwEvilRes = await sendBgMessage(
+      {
+        type: 'INJECT_MAIN_WORLD_EDITOR',
+        editorType: 'monaco',
+        codeOrText: 'bad()'
+      },
+      { tab: { id: 77, url: 'https://evil.example.com/coursera.org' } }
+    );
+    assert.strictEqual(mwEvilRes.ok, false);
+    assert.strictEqual(mwEvilRes.injected, false);
+    assert.ok(/coursera/i.test(mwEvilRes.error || ''));
+    assert.strictEqual(executedScripts.length, 0, 'Non-Coursera URL must never call executeScript');
+
+    executedScripts = [];
+    const mwHttpRes = await sendBgMessage(
+      {
+        type: 'INJECT_MAIN_WORLD_EDITOR',
+        editorType: 'monaco',
+        codeOrText: 'bad()'
+      },
+      { tab: { id: 77, url: 'http://www.coursera.org/learn/ml/programming/lab1' } }
+    );
+    assert.strictEqual(mwHttpRes.ok, false);
+    assert.strictEqual(mwHttpRes.injected, false);
+    assert.strictEqual(executedScripts.length, 0, 'Non-HTTPS Coursera URL must never call executeScript');
+
+    // 9h. SOLVE_QUESTIONS Gemini Vision fallback (captureVisibleTab + inline_data, error fallback & Groq skip)
+    await sendBgMessage({ type: 'STOP_AUTOPILOT', tabId: 77, reason: 'Reset for vision tests' });
+    storageData.llmProvider = 'gemini';
+    storageData.geminiApiKey = 'AIzaPrimaryKey123';
+    storageData.geminiModel = 'gemini-3.5-flash-lite';
+    storageData.maxCharsPerBatch = 14000;
+    storageData.maxApiCallsPerRun = 60;
+    captureVisibleTabCalls = [];
+    captureVisibleTabImpl = async () => 'data:image/png;base64,iVBORw0KGgo=';
+
+    let capturedVisionBody = null;
+    fetchImpl = async (_url, opts) => {
+      capturedVisionBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [{
+              content: {
+                parts: [{ text: JSON.stringify({ answers: [{ questionIndex: 0, selectedIndices: [1] }] }) }]
+              }
+            }]
+          };
+        }
+      };
+    };
+
+    const visionRes = await sendBgMessage(
+      {
+        type: 'SOLVE_QUESTIONS',
+        questions: [
+          { questionIndex: 0, type: 'single_choice', prompt: 'Inspect chart', options: ['10', '20'], hasVisualMedia: true }
+        ]
+      },
+      { tab: { id: 77, windowId: 11, url: 'https://www.coursera.org/learn/ml/exam/123' } }
+    );
+    assert.strictEqual(visionRes.ok, true, visionRes.error || 'SOLVE_QUESTIONS vision check failed');
+    assert.strictEqual(captureVisibleTabCalls.length, 1);
+    assert.strictEqual(captureVisibleTabCalls[0].windowId, 11);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(captureVisibleTabCalls[0].opts)), { format: 'png' });
+    const visionParts = capturedVisionBody.contents[0].parts;
+    assert.ok(visionParts[0].text.includes('[Visual Media Attached]'));
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(visionParts[1])),
+      { inline_data: { mime_type: 'image/png', data: 'iVBORw0KGgo=' } }
+    );
+
+    // Graceful text-only fallback if captureVisibleTab throws
+    captureVisibleTabCalls = [];
+    captureVisibleTabImpl = async () => {
+      throw new Error('Tabs permission denied');
+    };
+    capturedVisionBody = null;
+    const visionFallbackRes = await sendBgMessage(
+      {
+        type: 'SOLVE_QUESTIONS',
+        questions: [
+          { questionIndex: 0, type: 'single_choice', prompt: 'Inspect diagram', options: ['A', 'B'], hasVisualMedia: true }
+        ]
+      },
+      { tab: { id: 77, windowId: 11, url: 'https://www.coursera.org/learn/ml/exam/123' } }
+    );
+    assert.strictEqual(visionFallbackRes.ok, true);
+    assert.strictEqual(captureVisibleTabCalls.length, 1);
+    assert.strictEqual(capturedVisionBody.contents[0].parts.length, 1, 'Failed screenshot capture must fall back to text-only');
+
+    // Groq provider must skip captureVisibleTab and proceed text-only
+    storageData.llmProvider = 'groq';
+    storageData.groqApiKey = 'gsk_TestGroqVisionSkip123';
+    storageData.groqModel = 'openai/gpt-oss-20b';
+    captureVisibleTabCalls = [];
+    captureVisibleTabImpl = async () => 'data:image/png;base64,iVBORw0KGgo=';
+    let capturedGroqUrl = '';
+    fetchImpl = async (url) => {
+      capturedGroqUrl = url;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            choices: [{ message: { content: JSON.stringify({ answers: [{ questionIndex: 0, selectedIndices: [0] }] }) } }]
+          };
+        }
+      };
+    };
+    const groqVisionSkipRes = await sendBgMessage(
+      {
+        type: 'SOLVE_QUESTIONS',
+        questions: [
+          { questionIndex: 0, type: 'single_choice', prompt: 'Inspect plot', options: ['X', 'Y'], hasVisualMedia: true }
+        ]
+      },
+      { tab: { id: 77, windowId: 11, url: 'https://www.coursera.org/learn/ml/exam/123' } }
+    );
+    assert.strictEqual(groqVisionSkipRes.ok, true);
+    assert.ok(capturedGroqUrl.includes('groq.com'));
+    assert.strictEqual(captureVisibleTabCalls.length, 0, 'Groq provider must NOT call captureVisibleTab');
   }),
 
   test('Content scripts re-inject cleanly twice with __cqsCleanup leaving 1 listener and clearing Auto-Advance pill/observers without clobbering storage', async () => {
@@ -1997,9 +2198,8 @@ const tests = [
     assert.ok(toast && toast.textContent.includes('Review before submitting.'));
 
     // Verify INSERT_DRAFT for Q8 (contenteditable)
-    let insertRes = null;
-    listener({ type: 'INSERT_DRAFT', questionIndex: 8, content: 'Line one\nLine two' }, null, (r) => {
-      insertRes = r;
+    let insertRes = await new Promise((resolve) => {
+      listener({ type: 'INSERT_DRAFT', questionIndex: 8, content: 'Line one\nLine two' }, null, resolve);
     });
     assert.strictEqual(insertRes.ok, true);
     assert.strictEqual(richEditor.children.length, 2);
@@ -2009,15 +2209,15 @@ const tests = [
     assert.ok(richEditor.events.includes('beforeinput') && richEditor.events.includes('input'));
 
     // Verify INSERT_DRAFT for Q9 (code_block textarea)
-    listener({ type: 'INSERT_DRAFT', questionIndex: 9, content: 'def add(a, b):\n    return a + b' }, null, (r) => {
-      insertRes = r;
+    insertRes = await new Promise((resolve) => {
+      listener({ type: 'INSERT_DRAFT', questionIndex: 9, content: 'def add(a, b):\n    return a + b' }, null, resolve);
     });
     assert.strictEqual(insertRes.ok, true);
     assert.strictEqual(codeTa.value, 'def add(a, b):\n    return a + b');
 
     // Verify INSERT_DRAFT rejects Q10 (lab iframe) safely
-    listener({ type: 'INSERT_DRAFT', questionIndex: 10, content: 'print("lab")' }, null, (r) => {
-      insertRes = r;
+    insertRes = await new Promise((resolve) => {
+      listener({ type: 'INSERT_DRAFT', questionIndex: 10, content: 'print("lab")' }, null, resolve);
     });
     assert.strictEqual(insertRes.ok, false);
     assert.ok(insertRes.error.includes('manual paste'));
@@ -2272,9 +2472,8 @@ const tests = [
     assert.strictEqual(q0bDraft.type, 'essay');
     assert.strictEqual(q0bDraft.canInsert, true);
 
-    let insertRes = null;
-    listener({ type: 'INSERT_DRAFT', questionIndex: 0, content: essayDraft.content }, null, (r) => {
-      insertRes = r;
+    let insertRes = await new Promise((resolve) => {
+      listener({ type: 'INSERT_DRAFT', questionIndex: 0, content: essayDraft.content }, null, resolve);
     });
     assert.strictEqual(insertRes.ok, true);
     assert.strictEqual(ceDiv.textContent, 'Versioning code, conda.yml, and data ensures full reproducibility.');
@@ -2317,7 +2516,7 @@ const tests = [
     pasteCe.addEventListener('paste', (evt) => {
       pasteCe.textContent = evt.clipboardData.getData('text/plain');
     });
-    const pasteRes = env.window.CQS.injectors.insertDraftContent({ elements: [pasteCe] }, 'Pasted via Lexical mock');
+    const pasteRes = await env.window.CQS.injectors.insertDraftContent({ elements: [pasteCe] }, 'Pasted via Lexical mock');
     assert.strictEqual(pasteRes.ok, true);
     assert.strictEqual(pasteCe.textContent, 'Pasted via Lexical mock');
 
@@ -2328,7 +2527,7 @@ const tests = [
     stubbornCe.addEventListener('input', () => {
       stubbornCe.childNodes = [];
     });
-    const rejectedRes = env.window.CQS.injectors.insertDraftContent({ elements: [stubbornCe] }, 'Should fail verification');
+    const rejectedRes = await env.window.CQS.injectors.insertDraftContent({ elements: [stubbornCe] }, 'Should fail verification');
     assert.strictEqual(rejectedRes.ok, false);
     assert.ok(rejectedRes.error.includes('Ctrl+V'));
   }),
@@ -4128,6 +4327,477 @@ const tests = [
     dialogueAgent.cleanup();
     peerAgent.cleanup();
     archiveExporter.cleanup();
+  }),
+
+  test('Section K: Phase 3 — MAIN-world bridge, visual media, code_block/CM6 & embedded code self-debug loop', async () => {
+    // ------------------------------------------------------------------
+    // K1. content/main_world_bridge.js — double-load idempotency & all adapters
+    // ------------------------------------------------------------------
+    const mwEnv = createMockDomEnv();
+    const mwWin = mwEnv.window;
+    const mwDoc = mwEnv.document;
+    vm.createContext(mwWin);
+
+    const bridgeSrc = readRepoFile('content/main_world_bridge.js');
+    vm.runInContext(bridgeSrc, mwWin, { filename: 'content/main_world_bridge.js' });
+    vm.runInContext(bridgeSrc, mwWin, { filename: 'content/main_world_bridge.js' });
+    const bridge = mwWin.__CQS_MAIN_WORLD__;
+    assert.ok(bridge && typeof bridge.injectEditor === 'function' && typeof bridge.readEditor === 'function');
+
+    // Monaco adapter
+    let monacoText = 'starter';
+    mwWin.monaco = {
+      editor: {
+        getEditors() { return []; },
+        getModels() {
+          return [{
+            getValue() { return monacoText; },
+            setValue(v) { monacoText = String(v); }
+          }];
+        }
+      }
+    };
+    const mwMonacoInj = bridge.injectEditor({ editorType: 'monaco', codeOrText: 'print("monaco")' });
+    assert.strictEqual(mwMonacoInj.ok, true);
+    assert.strictEqual(mwMonacoInj.injected, true);
+    assert.strictEqual(mwMonacoInj.method, 'monaco.model.setValue');
+    assert.strictEqual(bridge.readEditor({ editorType: 'monaco' }).value, 'print("monaco")');
+
+    // CodeMirror 5 adapter
+    const cm5El = mwDoc.createElement('div');
+    cm5El.className = 'CodeMirror';
+    let cm5Val = '';
+    cm5El.CodeMirror = {
+      getValue() { return cm5Val; },
+      setValue(v) { cm5Val = String(v); }
+    };
+    mwDoc.body.appendChild(cm5El);
+    const mwCm5Inj = bridge.injectEditor({ editorType: 'codemirror', selector: '.CodeMirror', codeOrText: 'x = 10' });
+    assert.strictEqual(mwCm5Inj.ok, true);
+    assert.strictEqual(mwCm5Inj.injected, true);
+    assert.strictEqual(mwCm5Inj.method, 'codemirror5.setValue');
+    assert.strictEqual(bridge.readEditor({ editorType: 'codemirror', selector: '.CodeMirror' }).value, 'x = 10');
+
+    // CodeMirror 6 adapter
+    const cm6El = mwDoc.createElement('div');
+    cm6El.className = 'cm-editor';
+    let cm6Doc = 'old';
+    cm6El.cmView = {
+      view: {
+        state: {
+          doc: {
+            get length() { return cm6Doc.length; },
+            toString() { return cm6Doc; }
+          }
+        },
+        dispatch(tr) {
+          if (tr && tr.changes) {
+            cm6Doc = cm6Doc.slice(0, tr.changes.from) + tr.changes.insert + cm6Doc.slice(tr.changes.to);
+          }
+        }
+      }
+    };
+    mwDoc.body.appendChild(cm6El);
+    const mwCm6Inj = bridge.injectEditor({ editorType: 'codemirror', selector: '.cm-editor', codeOrText: 'def cm6(): return 1' });
+    assert.strictEqual(mwCm6Inj.ok, true);
+    assert.strictEqual(mwCm6Inj.injected, true);
+    assert.strictEqual(mwCm6Inj.method, 'codemirror6.dispatch');
+    assert.strictEqual(bridge.readEditor({ editorType: 'codemirror', selector: '.cm-editor' }).value, 'def cm6(): return 1');
+
+    // MathQuill adapter
+    const mqFieldEl = mwDoc.createElement('span');
+    mqFieldEl.className = 'mq-editable-field';
+    mwDoc.body.appendChild(mqFieldEl);
+    let mqLatex = '';
+    mwWin.MathQuill = {
+      getInterface(version) {
+        assert.strictEqual(version, 2);
+        return {
+          MathField() {
+            return {
+              latex(val) {
+                if (val !== undefined) mqLatex = String(val);
+                return mqLatex;
+              }
+            };
+          }
+        };
+      }
+    };
+    const mwMqInj = bridge.injectEditor({ editorType: 'mathquill', codeOrText: '\\frac{a}{b}' });
+    assert.strictEqual(mwMqInj.ok, true);
+    assert.strictEqual(mwMqInj.injected, true);
+    assert.strictEqual(mwMqInj.method, 'mathquill.latex');
+    assert.strictEqual(bridge.readEditor({ editorType: 'mathquill' }).value, '\\frac{a}{b}');
+
+    // Quill rich-text adapter
+    const qlEl = mwDoc.createElement('div');
+    qlEl.className = 'ql-editor';
+    qlEl.setAttribute('contenteditable', 'true');
+    let qlText = '';
+    qlEl.__quill = {
+      setText(t) {
+        qlText = String(t);
+        qlEl.textContent = qlText;
+      },
+      getText() {
+        return qlText;
+      }
+    };
+    mwDoc.body.appendChild(qlEl);
+    const mwQuillInj = bridge.injectEditor({ editorType: 'richtext', codeOrText: 'Essay via Quill adapter' });
+    assert.strictEqual(mwQuillInj.ok, true);
+    assert.strictEqual(mwQuillInj.injected, true);
+    assert.strictEqual(mwQuillInj.method, 'quill.setText');
+    assert.strictEqual(bridge.readEditor({ editorType: 'richtext' }).value, 'Essay via Quill adapter');
+
+    // 'auto' mode detection & injection
+    mwWin.monaco = null;
+    const autoCmInj = bridge.injectEditor({ editorType: 'auto', selector: '.cm-editor', codeOrText: 'auto_cm6 = True' });
+    assert.strictEqual(autoCmInj.ok, true);
+    assert.strictEqual(autoCmInj.editorType, 'codemirror');
+    assert.strictEqual(bridge.readEditor({ editorType: 'auto', selector: '.cm-editor' }).value, 'auto_cm6 = True');
+
+    // ------------------------------------------------------------------
+    // K2–K4. Full content script pipeline in mock DOM environment
+    // ------------------------------------------------------------------
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+    for (const f of CONTENT_SCRIPT_FILES) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+
+    const { extractors, injectors, automator } = env.window.CQS;
+    const listener = env.listeners[0];
+    function sendIpc(msg) {
+      return new Promise((resolve) => {
+        let settled = false;
+        const isAsync = listener(msg, null, (res) => {
+          settled = true;
+          resolve(res);
+        });
+        if (!isAsync && !settled) {
+          resolve({ ok: false, error: 'Listener did not respond' });
+        }
+      });
+    }
+    function resetDom() {
+      for (const ch of document.body.childNodes.slice()) {
+        document.body.removeChild(ch);
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // K2. content/extractors.js — hasVisualDiagramMedia & .cm-editor -> code_block
+    // ------------------------------------------------------------------
+    resetDom();
+    const qImgBox = document.createElement('div');
+    qImgBox.setAttribute('data-testid', 'assessment-question');
+    const qImgPrompt = document.createElement('p');
+    qImgPrompt.textContent = '1. What is the slope in the chart?';
+    const diagramImg = document.createElement('img');
+    diagramImg.setAttribute('width', '320');
+    diagramImg.setAttribute('height', '180');
+    const qImgR1 = document.createElement('input');
+    qImgR1.type = 'radio';
+    qImgR1.setAttribute('aria-label', 'Positive');
+    qImgBox.appendChild(qImgPrompt);
+    qImgBox.appendChild(diagramImg);
+    qImgBox.appendChild(qImgR1);
+    document.body.appendChild(qImgBox);
+    assert.strictEqual(extractors.hasVisualDiagramMedia(qImgBox), true);
+    const extractedImgQ = extractors.extractQuestions();
+    assert.strictEqual(extractedImgQ.length, 1);
+    assert.strictEqual(extractedImgQ[0].hasVisualMedia, true);
+
+    // Canvas diagram (> 24px)
+    const canvasBox = document.createElement('div');
+    const diagCanvas = document.createElement('canvas');
+    diagCanvas.setAttribute('width', '200');
+    diagCanvas.setAttribute('height', '150');
+    canvasBox.appendChild(diagCanvas);
+    assert.strictEqual(extractors.hasVisualDiagramMedia(canvasBox), true);
+
+    // Non-icon SVG diagram (> 24px via viewBox)
+    const svgBox = document.createElement('div');
+    const diagSvg = document.createElement('svg');
+    diagSvg.setAttribute('viewBox', '0 0 120 80');
+    svgBox.appendChild(diagSvg);
+    assert.strictEqual(extractors.hasVisualDiagramMedia(svgBox), true);
+
+    // Tiny <= 24px icons, icon-* classes, and hidden images must be ignored
+    const ignoreBox = document.createElement('div');
+    ignoreBox.setAttribute('data-testid', 'assessment-question');
+    const tinyImg = document.createElement('img');
+    tinyImg.setAttribute('width', '16');
+    tinyImg.setAttribute('height', '16');
+    const hiddenImg = document.createElement('img');
+    hiddenImg.setAttribute('width', '300');
+    hiddenImg.setAttribute('height', '200');
+    hiddenImg.style.display = 'none';
+    const iconSvg = document.createElement('svg');
+    iconSvg.setAttribute('class', 'icon-info');
+    iconSvg.setAttribute('viewBox', '0 0 64 64');
+    const tinySvg = document.createElement('svg');
+    tinySvg.setAttribute('width', '24');
+    tinySvg.setAttribute('height', '24');
+    const ignorePrompt = document.createElement('p');
+    ignorePrompt.textContent = '2. Plain question without diagrams.';
+    const ignoreRadio = document.createElement('input');
+    ignoreRadio.type = 'radio';
+    ignoreRadio.setAttribute('aria-label', 'Option A');
+    ignoreBox.appendChild(ignorePrompt);
+    ignoreBox.appendChild(tinyImg);
+    ignoreBox.appendChild(hiddenImg);
+    ignoreBox.appendChild(iconSvg);
+    ignoreBox.appendChild(tinySvg);
+    ignoreBox.appendChild(ignoreRadio);
+    assert.strictEqual(extractors.hasVisualDiagramMedia(ignoreBox), false);
+    resetDom();
+    document.body.appendChild(ignoreBox);
+    const extractedIgnoreQ = extractors.extractQuestions();
+    assert.strictEqual(extractedIgnoreQ.length, 1);
+    assert.strictEqual(extractedIgnoreQ[0].hasVisualMedia, undefined);
+
+    // .cm-editor classifies as code_block
+    resetDom();
+    const cm6Q = document.createElement('div');
+    cm6Q.setAttribute('data-testid', 'assessment-question');
+    const cm6Prompt = document.createElement('p');
+    cm6Prompt.textContent = 'Write a Python function.';
+    const cm6Node = document.createElement('div');
+    cm6Node.className = 'cm-editor';
+    const cm6Content = document.createElement('div');
+    cm6Content.className = 'cm-content';
+    cm6Content.textContent = 'def f(): pass';
+    cm6Node.appendChild(cm6Content);
+    cm6Q.appendChild(cm6Prompt);
+    cm6Q.appendChild(cm6Node);
+    document.body.appendChild(cm6Q);
+    const cm6Extracted = extractors.extractQuestions();
+    assert.strictEqual(cm6Extracted.length, 1);
+    assert.strictEqual(cm6Extracted[0].type, 'code_block');
+    assert.strictEqual(cm6Extracted[0].elements[0], cm6Node);
+
+    // ------------------------------------------------------------------
+    // K3. content/injectors.js — applyMath & insertDraftContent MAIN-world routing
+    // ------------------------------------------------------------------
+    resetDom();
+    const mqEl = document.createElement('span');
+    mqEl.className = 'mq-editable-field';
+    document.body.appendChild(mqEl);
+    const monacoEl = document.createElement('div');
+    monacoEl.className = 'monaco-editor';
+    document.body.appendChild(monacoEl);
+    const cm5Node = document.createElement('div');
+    cm5Node.className = 'CodeMirror';
+    document.body.appendChild(cm5Node);
+    const cm6DomNode = document.createElement('div');
+    cm6DomNode.className = 'cm-editor';
+    document.body.appendChild(cm6DomNode);
+    const stubbornRich = document.createElement('div');
+    stubbornRich.setAttribute('contenteditable', 'true');
+    stubbornRich.addEventListener('input', () => {
+      stubbornRich.childNodes = [];
+    });
+    document.body.appendChild(stubbornRich);
+
+    const mwRequests = [];
+    let mwShouldSucceed = true;
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'INJECT_MAIN_WORLD_EDITOR') {
+        mwRequests.push(msg);
+        if (!mwShouldSucceed) {
+          return { ok: false, injected: false, editorType: msg.editorType, error: 'Bridge error' };
+        }
+        return { ok: true, injected: true, editorType: msg.editorType, method: `mock.${msg.editorType}` };
+      }
+      return { ok: false };
+    });
+
+    // applyMath -> MathQuill fallback (applied on success, draft on failure)
+    const mqApplied = await injectors.applyMath(
+      { type: 'math', fields: [{ fieldIndex: 0, isCustomMathWidget: true }], elements: [mqEl] },
+      { mathAnswer: '\\sqrt{x}' }
+    );
+    assert.strictEqual(mqApplied.status, 'applied');
+    assert.strictEqual(mwRequests[0].editorType, 'mathquill');
+    assert.strictEqual(mwRequests[0].codeOrText, '\\sqrt{x}');
+
+    mwShouldSucceed = false;
+    const mqDraft = await injectors.applyMath(
+      { type: 'math', fields: [{ fieldIndex: 0, isCustomMathWidget: true }], elements: [mqEl] },
+      { mathAnswer: '\\sqrt{x}' }
+    );
+    assert.strictEqual(mqDraft.status, 'draft');
+    assert.strictEqual(mqDraft.content, '\\sqrt{x}');
+
+    // insertDraftContent -> Monaco, CM5, CM6 & failed isolated-world rich-text
+    mwShouldSucceed = true;
+    mwRequests.length = 0;
+    const monacoDraftRes = await injectors.insertDraftContent({ type: 'code_block', elements: [monacoEl] }, 'return 1');
+    assert.strictEqual(monacoDraftRes.ok, true);
+    assert.strictEqual(mwRequests[0].editorType, 'monaco');
+
+    const cm5DraftRes = await injectors.insertDraftContent({ type: 'code_block', elements: [cm5Node] }, 'return 2');
+    assert.strictEqual(cm5DraftRes.ok, true);
+    assert.strictEqual(mwRequests[1].editorType, 'codemirror');
+    assert.strictEqual(mwRequests[1].editorIndex, 0);
+
+    const cm6DraftRes = await injectors.insertDraftContent({ type: 'code_block', elements: [cm6DomNode] }, 'return 3');
+    assert.strictEqual(cm6DraftRes.ok, true);
+    assert.strictEqual(mwRequests[2].editorType, 'codemirror');
+    assert.strictEqual(mwRequests[2].editorIndex, 1);
+
+    const richFallbackRes = await injectors.insertDraftContent({ type: 'essay', elements: [stubbornRich] }, 'Fallback rich text');
+    assert.strictEqual(richFallbackRes.ok, true);
+    assert.strictEqual(mwRequests[3].editorType, 'richtext');
+
+    // ------------------------------------------------------------------
+    // K4. content/course_automator.js + content.js — runEmbeddedCodeLoop & RUN_EMBEDDED_CODE_LOOP IPC
+    // ------------------------------------------------------------------
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/python/programming/lab-1';
+    const labMain = document.createElement('main');
+    const labPrompt = document.createElement('div');
+    labPrompt.setAttribute('data-testid', 'cml-viewer');
+    labPrompt.textContent = 'Implement add(a, b) returning a + b.';
+    const labMonaco = document.createElement('div');
+    labMonaco.className = 'monaco-editor';
+    const labRunBtn = document.createElement('button');
+    labRunBtn.setAttribute('data-testid', 'run-code-button');
+    labRunBtn.textContent = 'Run';
+    const labOutput = document.createElement('div');
+    labOutput.setAttribute('data-testid', 'code-output');
+    const labHonor = document.createElement('input');
+    labHonor.type = 'checkbox';
+    labHonor.setAttribute('aria-label', 'Honor Code agreement');
+    const labSubmit = document.createElement('button');
+    labSubmit.setAttribute('data-testid', 'submit-code-button');
+    labSubmit.textContent = 'Submit';
+    labMain.appendChild(labPrompt);
+    labMain.appendChild(labMonaco);
+    labMain.appendChild(labRunBtn);
+    labMain.appendChild(labOutput);
+    labMain.appendChild(labHonor);
+    labMain.appendChild(labSubmit);
+    document.body.appendChild(labMain);
+
+    let injectedCodeHistory = [];
+    let debugUserPrompts = [];
+    let runClickCount = 0;
+    labRunBtn.addEventListener('click', () => {
+      runClickCount++;
+      if (runClickCount === 1) {
+        labOutput.textContent = 'AssertionError: expected 5, got -1 (1 failed)';
+      } else {
+        labOutput.textContent = 'All tests passed!';
+      }
+    });
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        debugUserPrompts.push(msg.userPrompt);
+        if (debugUserPrompts.length === 1) {
+          return { ok: true, parsed: { code: 'def add(a, b):\n    return a - b', language: 'python' } };
+        }
+        return { ok: true, parsed: { code: 'def add(a, b):\n    return a + b', language: 'python' } };
+      }
+      if (msg.type === 'INJECT_MAIN_WORLD_EDITOR') {
+        injectedCodeHistory.push(msg.codeOrText);
+        return { ok: true, injected: true, editorType: msg.editorType, method: 'monaco.model.setValue' };
+      }
+      return { ok: true };
+    });
+
+    // Co-Pilot default (autoSubmit: false): self-debugs from fail -> pass, never clicks Honor Code or Submit
+    Object.assign(env.storageData, {
+      autopilotMode: 'copilot',
+      autoSubmitQuizzes: false
+    });
+    const copilotCodeRes = await automator.runEmbeddedCodeLoop({ autoSubmit: false, runWaitMs: 120 });
+    assert.strictEqual(copilotCodeRes.ok, true);
+    assert.strictEqual(copilotCodeRes.status, 'drafted');
+    assert.strictEqual(copilotCodeRes.passed, true);
+    assert.strictEqual(copilotCodeRes.attemptsUsed, 2);
+    assert.strictEqual(injectedCodeHistory.length, 2);
+    assert.ok(injectedCodeHistory[0].includes('a - b'));
+    assert.ok(injectedCodeHistory[1].includes('a + b'));
+    assert.ok(debugUserPrompts[1].includes('AssertionError'), 'Second attempt prompt must include failure stderr/output');
+    assert.strictEqual(labHonor.checked, false, 'Co-Pilot must NEVER check Honor Code');
+    assert.strictEqual(labSubmit.clicked || 0, 0, 'Co-Pilot must NEVER click Submit');
+
+    // Full Autopilot with autoSubmit: true AND passed: true via RUN_EMBEDDED_CODE_LOOP IPC -> submits
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      autoSubmitQuizzes: true
+    });
+    runClickCount = 0;
+    debugUserPrompts = [];
+    injectedCodeHistory = [];
+    labOutput.textContent = '';
+    const autoCodeRes = await sendIpc({
+      type: 'RUN_EMBEDDED_CODE_LOOP',
+      autoSubmit: true,
+      settings: { autopilotMode: 'full_autopilot', autoSubmitQuizzes: true },
+      runWaitMs: 120
+    });
+    assert.strictEqual(autoCodeRes.ok, true);
+    assert.strictEqual(autoCodeRes.status, 'submitted');
+    assert.strictEqual(autoCodeRes.passed, true);
+    assert.strictEqual(autoCodeRes.attemptsUsed, 2);
+    assert.strictEqual(labHonor.checked, true, 'Full Autopilot + passed must check Honor Code');
+    assert.strictEqual(labSubmit.clicked, 1, 'Full Autopilot + passed must click Submit');
+
+    // Full Autopilot with autoSubmit: true MUST NOT submit when tests still fail (passed: false)
+    labHonor.checked = false;
+    labSubmit.clicked = 0;
+    labOutput.textContent = '';
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, parsed: { code: 'def add(a, b): return 0', language: 'python' } };
+      }
+      if (msg.type === 'INJECT_MAIN_WORLD_EDITOR') {
+        return { ok: true, injected: true, editorType: msg.editorType, method: 'monaco.model.setValue' };
+      }
+      return { ok: true };
+    });
+    const origRunListeners = labRunBtn._listeners.get('click');
+    if (origRunListeners) origRunListeners.length = 0;
+    labRunBtn.addEventListener('click', () => {
+      labOutput.textContent = 'AssertionError: still failing (1 failed)';
+    });
+    const failedAutoRes = await sendIpc({
+      type: 'RUN_EMBEDDED_CODE_LOOP',
+      autoSubmit: true,
+      maxRetries: 2,
+      settings: { autopilotMode: 'full_autopilot', autoSubmitQuizzes: true },
+      runWaitMs: 120
+    });
+    assert.strictEqual(failedAutoRes.ok, true);
+    assert.strictEqual(failedAutoRes.status, 'drafted');
+    assert.strictEqual(failedAutoRes.passed, false);
+    assert.strictEqual(failedAutoRes.attemptsUsed, 2);
+    assert.strictEqual(labHonor.checked, false, 'Failed tests must NEVER check Honor Code');
+    assert.strictEqual(labSubmit.clicked, 0, 'Failed tests must NEVER click Submit');
+
+    // Cross-origin external lab iframe pauses/skips cleanly
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/python/ungradedLti/ext1/lab';
+    const extMain = document.createElement('main');
+    const extIframe = document.createElement('iframe');
+    extIframe.setAttribute('src', 'https://labs.vocareum.com/lab1');
+    extMain.appendChild(extIframe);
+    document.body.appendChild(extMain);
+
+    const extLabRes = await sendIpc({ type: 'RUN_EMBEDDED_CODE_LOOP', autoSubmit: true });
+    assert.strictEqual(extLabRes.ok, false);
+    assert.strictEqual(extLabRes.status, 'paused');
+    assert.strictEqual(extLabRes.passed, false);
+    assert.strictEqual(extLabRes.isExternalLab, true);
+
+    automator.cleanup();
   })
 ];
 

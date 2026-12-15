@@ -156,7 +156,7 @@ async function run() {
   }
   console.log(`PASS: All ${optionsJsIds.length} DOM IDs and ${optionsDataTargets.length} data-target attributes exist in options.html.`);
 
-  // 2. Verify Forbidden Patterns Scan across all 17 extension JS and HTML files
+  // 2. Verify Forbidden Patterns Scan across all 18 extension JS and HTML files
   const scanFiles = [
     'defaults.js',
     'background.js',
@@ -166,6 +166,7 @@ async function run() {
     'content/dom_utils.js',
     'content/extractors.js',
     'content/injectors.js',
+    'content/main_world_bridge.js',
     'content/dialogue_agent.js',
     'content/peer_agent.js',
     'content/archive_exporter.js',
@@ -176,7 +177,7 @@ async function run() {
     'popup.html',
     'options.html'
   ];
-  assert.strictEqual(scanFiles.length, 17, 'Expected 17 runtime JS/HTML files in security scan');
+  assert.strictEqual(scanFiles.length, 18, 'Expected 18 runtime JS/HTML files in security scan');
   const forbidden = [
     { name: '.innerHTML', re: /\.innerHTML\b/ },
     { name: '.outerHTML', re: /\.outerHTML\b/ },
@@ -395,6 +396,11 @@ async function run() {
     manifest.content_scripts[0].js,
     expectedContentScriptFiles,
     'manifest.json content_scripts[0].js must match 8-file load order'
+  );
+  assert.strictEqual(
+    manifest.content_scripts[0].js.includes('content/main_world_bridge.js'),
+    false,
+    'content/main_world_bridge.js must NOT be listed in manifest.json content_scripts[0].js'
   );
   assert.deepStrictEqual(
     Array.from(CONTENT_SCRIPT_FILES),

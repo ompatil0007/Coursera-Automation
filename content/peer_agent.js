@@ -456,7 +456,7 @@
     });
   }
 
-  function setTextFieldValue(el, text) {
+  async function setTextFieldValue(el, text) {
     const value = typeof text === 'string' ? text : String(text || '');
     const injectors = window.CQS && window.CQS.injectors;
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
@@ -472,7 +472,7 @@
       return { ok: true };
     }
     if (injectors && typeof injectors.insertDraftContent === 'function') {
-      return injectors.insertDraftContent({ elements: [el], type: 'essay' }, value);
+      return await injectors.insertDraftContent({ elements: [el], type: 'essay' }, value);
     }
     const doc = el.ownerDocument || document;
     while (el.firstChild) el.removeChild(el.firstChild);
@@ -655,7 +655,7 @@
         ? match.value.trim()
         : (form.textInputs.length === 1 && llmRes.text ? llmRes.text.trim() : '');
       if (value) {
-        const res = setTextFieldValue(form.textInputs[i].element, value);
+        const res = await setTextFieldValue(form.textInputs[i].element, value);
         if (res.ok) filledTextCount++;
       }
     }
@@ -713,7 +713,7 @@
       const learnerName = typeof options.learnerName === 'string' && options.learnerName.trim()
         ? options.learnerName.trim()
         : 'Learner';
-      setTextFieldValue(form.honorNameInput, learnerName);
+      await setTextFieldValue(form.honorNameInput, learnerName);
     }
 
     const submitBtn = findMatchingButton(
@@ -932,7 +932,7 @@
         const text = fb && typeof fb.text === 'string' && fb.text.trim()
           ? fb.text.trim()
           : 'Clear and well-structured submission addressing the assignment requirements.';
-        setTextFieldValue(review.feedbackInputs[f].element, text);
+        await setTextFieldValue(review.feedbackInputs[f].element, text);
       }
 
       if (!autoSubmit) {

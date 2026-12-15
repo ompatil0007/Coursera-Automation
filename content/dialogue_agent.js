@@ -376,7 +376,7 @@
     return null;
   }
 
-  function injectComposerText(composer, text) {
+  async function injectComposerText(composer, text) {
     if (!composer) return { ok: false, error: 'Composer not found.' };
     const value = typeof text === 'string' ? text : String(text || '');
     const injectors = window.CQS && window.CQS.injectors;
@@ -395,7 +395,7 @@
     }
 
     if (injectors && typeof injectors.insertDraftContent === 'function') {
-      return injectors.insertDraftContent({ elements: [composer], type: 'discussion' }, value);
+      return await injectors.insertDraftContent({ elements: [composer], type: 'discussion' }, value);
     }
 
     // Minimal safe DOM fallback if injectors module is not loaded
@@ -574,7 +574,7 @@
       }
 
       const replyText = llmRes.text.trim();
-      const injectRes = injectComposerText(composer, replyText);
+      const injectRes = await injectComposerText(composer, replyText);
       if (!injectRes.ok) {
         return {
           ok: false,
@@ -722,7 +722,7 @@
     }
 
     const draftText = llmRes.text.trim();
-    const injectRes = injectComposerText(composer, draftText);
+    const injectRes = await injectComposerText(composer, draftText);
     if (!injectRes.ok) {
       return {
         ok: false,
