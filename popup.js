@@ -198,6 +198,15 @@
         });
         if (res && res.session) {
           syncedSession = res.session;
+        } else if (autoAdvanceActive && targetTabId !== null) {
+          const startRes = await chrome.runtime.sendMessage({
+            type: 'START_AUTOPILOT',
+            tabId: targetTabId,
+            mode: nextMode
+          });
+          if (startRes && startRes.session) {
+            syncedSession = startRes.session;
+          }
         }
       }
     } catch {
@@ -824,9 +833,14 @@
       if (!tab) return;
 
       const nextEnabled = !autoAdvanceActive;
+      if (nextEnabled && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === 'function') {
+        await chrome.storage.local.set({ autopilotMode: settings.autopilotMode });
+      }
       const res = await sendTabMessageWithInject(tab.id, {
         type: 'SET_AUTO_ADVANCE',
-        enabled: nextEnabled
+        enabled: nextEnabled,
+        mode: settings.autopilotMode,
+        fromPopup: true
       });
 
       let fsmRes = null;
@@ -834,7 +848,7 @@
         if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
           fsmRes = await chrome.runtime.sendMessage(
             nextEnabled
-              ? { type: 'START_AUTOPILOT', tabId: tab.id, url: tab.url }
+              ? { type: 'START_AUTOPILOT', tabId: tab.id, url: tab.url, mode: settings.autopilotMode }
               : { type: 'STOP_AUTOPILOT', tabId: tab.id }
           );
         }
@@ -1048,6 +1062,9 @@
             const fsmActive = Boolean(session.active) || (Boolean(fsmState) && !INACTIVE_FSM_STATES.has(fsmState));
             if (contentEnabled === null && fsmActive) {
               updateAutoAdvanceUi(true);
+            }
+            if (fsmActive && (session.mode === 'full_autopilot' || session.mode === 'copilot')) {
+              settings.autopilotMode = session.mode;
             }
             updateAutopilotBadge(session);
             if (session.permissionRequired) {

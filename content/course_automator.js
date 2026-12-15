@@ -46,7 +46,8 @@
   const HONOR_CODE_TEXT_RE = /honor code|academic integrity|understand.*submitting|agree/i;
   const MARK_COMPLETE_TEXT_RE = /^mark as completed?$|^complete$/i;
   const COMPLETED_BADGE_TEXT_RE = /^completed$/i;
-  const NEXT_ITEM_TEXT_RE = /^(?:go to next item|next item|next module|next|continue)$/i;
+  const NEXT_ITEM_TEXT_RE = /^(?:go\s+to\s+next\s+item|next\s+item|next\s+module|next|continue)(?:\s*(?:→|➜|›|»|->))?$/i;
+  const GO_TO_NEXT_ITEM_RE = /^(?:go\s+to\s+next\s+item|next\s+item)(?:\s*(?:→|➜|›|»|->))?$/i;
 
   const PEER_URL_RE = /^https:\/\/(?:www\.)?coursera\.org\/learn\/([^/?#]+)\/peer\/([^/?#]+)\/([^/?#]+)/i;
   const PEER_PATH_RE = /^\/learn\/([^/?#]+)\/peer\/([^/?#]+)\/([^/?#]+)/i;
@@ -78,6 +79,7 @@
   let localRetriesByUrl = {};
   let sessionEpoch = 0;
   let stepEpoch = 0;
+  let activeSessionMode = '';
   let navListener = null;
   let hashListener = null;
   let urlObserver = null;
@@ -183,27 +185,96 @@
     toast.textContent = text;
   }
 
+  function normalizeBool(val, fallback) {
+    if (typeof val === 'boolean') return val;
+    if (val === 'true' || val === 1 || val === '1') return true;
+    if (val === 'false' || val === 0 || val === '0') return false;
+    if (val === undefined || val === null) return Boolean(fallback);
+    return Boolean(val);
+  }
+
+  function isFsmSessionActive(session) {
+    if (!session || typeof session !== 'object') return false;
+    if (session.active === true) return true;
+    const state = typeof session.state === 'string' ? session.state.toUpperCase() : '';
+    return Boolean(state && ACTIVE_FSM_STATES.has(state));
+  }
+
+  function syncSessionModeFromSession(session) {
+    if (!session || typeof session !== 'object') return;
+    if (!isFsmSessionActive(session)) {
+      if (typeof session.state === 'string' && session.state) {
+        activeSessionMode = '';
+      }
+      return;
+    }
+    if (session.mode === 'full_autopilot' || session.mode === 'copilot') {
+      activeSessionMode = session.mode;
+    }
+  }
+
+  function formatStepDiagnostics(settings, itemType) {
+    const s = settings || AUTOMATOR_DEFAULTS;
+    const item = itemType || 'unknown';
+    return `mode=${s.autopilotMode} item=${item} submit=${Boolean(s.autoSubmitQuizzes)} coach=${Boolean(s.automateCoachDialogues)} labs=${Boolean(s.automateLabsAndLti)}`;
+  }
+
   async function readSettings(options) {
-    const override = options && options.settings && typeof options.settings === 'object'
+    const preResolvedSettings = options && options.settings && typeof options.settings === 'object'
       ? options.settings
-      : (options && typeof options === 'object' ? options : null);
+      : null;
+
+    const optionOverrides = {};
+    if (!preResolvedSettings && options && typeof options === 'object') {
+      for (const key of Object.keys(AUTOMATOR_DEFAULTS)) {
+        if (Object.prototype.hasOwnProperty.call(options, key) && options[key] !== undefined) {
+          optionOverrides[key] = options[key];
+        }
+      }
+    }
 
     let stored = {};
-    if (!override && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === 'function') {
+    if (!preResolvedSettings && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === 'function') {
       try {
-        stored = await chrome.storage.local.get(Object.keys(AUTOMATOR_DEFAULTS));
+        stored = (await chrome.storage.local.get(null)) || {};
       } catch {
         stored = {};
       }
     }
 
+    const baseSource = preResolvedSettings || { ...(stored || {}), ...optionOverrides };
     const merged = {
       ...AUTOMATOR_DEFAULTS,
-      ...(stored || {}),
-      ...(override || {})
+      ...baseSource
     };
     merged.llmProvider = merged.llmProvider === 'groq' ? 'groq' : 'gemini';
     merged.autopilotMode = merged.autopilotMode === 'full_autopilot' ? 'full_autopilot' : 'copilot';
+
+    const hasExplicitModeOverride = Boolean(
+      (preResolvedSettings && Object.prototype.hasOwnProperty.call(preResolvedSettings, 'autopilotMode')) ||
+      Object.prototype.hasOwnProperty.call(optionOverrides, 'autopilotMode')
+    );
+
+    if (!hasExplicitModeOverride && merged.autopilotMode !== 'full_autopilot') {
+      let stateChecked = false;
+      try {
+        const stateRes = await sendRuntimeMessageSafe({ type: 'GET_AUTOPILOT_STATE' });
+        if (stateRes && typeof stateRes === 'object' && 'session' in stateRes) {
+          stateChecked = true;
+          const session = stateRes.session;
+          syncSessionModeFromSession(session);
+          if (session && isFsmSessionActive(session) && session.mode === 'full_autopilot') {
+            merged.autopilotMode = 'full_autopilot';
+          }
+        }
+      } catch {
+        // Ignore runtime state lookup errors in restricted/mock contexts
+      }
+      if (!stateChecked && activeSessionMode === 'full_autopilot') {
+        merged.autopilotMode = 'full_autopilot';
+      }
+    }
+
     merged.autoAdvanceDelayMs = clampDelayMs(merged.autoAdvanceDelayMs);
     merged.minConfidenceToSubmit = clampConfidenceVal(merged.minConfidenceToSubmit);
     merged.minQuizDwellSec = clampIntRange(merged.minQuizDwellSec, 0, 180, AUTOMATOR_DEFAULTS.minQuizDwellSec);
@@ -218,18 +289,18 @@
     merged.maxComputerUseTurns = clampIntRange(merged.maxComputerUseTurns, 5, 40, AUTOMATOR_DEFAULTS.maxComputerUseTurns);
     merged.maxApiCallsPerRun = clampIntRange(merged.maxApiCallsPerRun, 10, 300, AUTOMATOR_DEFAULTS.maxApiCallsPerRun);
 
-    merged.includeReasoning = Boolean(merged.includeReasoning);
-    merged.automateVideosAudio = Boolean(merged.automateVideosAudio);
-    merged.automateReadings = Boolean(merged.automateReadings);
-    merged.automateUngradedPlugins = Boolean(merged.automateUngradedPlugins);
-    merged.pauseOnAssignments = Boolean(merged.pauseOnAssignments);
-    merged.autoAdvanceEnabled = Boolean(merged.autoAdvanceEnabled);
-    merged.autoSubmitQuizzes = Boolean(merged.autoSubmitQuizzes);
-    merged.enablePlaybackFallback16x = merged.enablePlaybackFallback16x !== false;
-    merged.automateCoachDialogues = merged.automateCoachDialogues !== false;
-    merged.automateDiscussions = merged.automateDiscussions !== false;
-    merged.automatePeerAssignments = Boolean(merged.automatePeerAssignments);
-    merged.automateLabsAndLti = Boolean(merged.automateLabsAndLti);
+    merged.includeReasoning = normalizeBool(merged.includeReasoning, AUTOMATOR_DEFAULTS.includeReasoning);
+    merged.automateVideosAudio = normalizeBool(merged.automateVideosAudio, AUTOMATOR_DEFAULTS.automateVideosAudio);
+    merged.automateReadings = normalizeBool(merged.automateReadings, AUTOMATOR_DEFAULTS.automateReadings);
+    merged.automateUngradedPlugins = normalizeBool(merged.automateUngradedPlugins, AUTOMATOR_DEFAULTS.automateUngradedPlugins);
+    merged.pauseOnAssignments = normalizeBool(merged.pauseOnAssignments, AUTOMATOR_DEFAULTS.pauseOnAssignments);
+    merged.autoAdvanceEnabled = normalizeBool(merged.autoAdvanceEnabled, AUTOMATOR_DEFAULTS.autoAdvanceEnabled);
+    merged.autoSubmitQuizzes = normalizeBool(merged.autoSubmitQuizzes, AUTOMATOR_DEFAULTS.autoSubmitQuizzes);
+    merged.enablePlaybackFallback16x = normalizeBool(merged.enablePlaybackFallback16x, AUTOMATOR_DEFAULTS.enablePlaybackFallback16x);
+    merged.automateCoachDialogues = normalizeBool(merged.automateCoachDialogues, AUTOMATOR_DEFAULTS.automateCoachDialogues);
+    merged.automateDiscussions = normalizeBool(merged.automateDiscussions, AUTOMATOR_DEFAULTS.automateDiscussions);
+    merged.automatePeerAssignments = normalizeBool(merged.automatePeerAssignments, AUTOMATOR_DEFAULTS.automatePeerAssignments);
+    merged.automateLabsAndLti = normalizeBool(merged.automateLabsAndLti, AUTOMATOR_DEFAULTS.automateLabsAndLti);
     return merged;
   }
 
@@ -1303,29 +1374,49 @@
     };
   }
 
+  function dispatchScrollEvent(target) {
+    if (!target || typeof target.dispatchEvent !== 'function') return;
+    try {
+      target.dispatchEvent(createSafeEvent(target, 'scroll'));
+    } catch {
+      // Ignore scroll dispatch errors on synthetic elements
+    }
+  }
+
   function scrollPageToBottom() {
     if (typeof document !== 'undefined') {
       const scrollTargets = findVisibleElements('.rc-ReadingItem, [data-testid="reading-item"], main, [role="main"]');
       for (const el of scrollTargets) {
         try {
-          if (el.scrollHeight > el.clientHeight) {
+          const maxScroll = Number.isFinite(el.scrollHeight) ? el.scrollHeight : 0;
+          const clientH = Number.isFinite(el.clientHeight) ? el.clientHeight : 0;
+          if (maxScroll > clientH) {
+            const mid = Math.floor(maxScroll / 2);
             if (typeof el.scrollTo === 'function') {
-              el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-            } else {
-              el.scrollTop = el.scrollHeight;
+              el.scrollTo({ top: mid, behavior: 'smooth' });
+              el.scrollTo({ top: maxScroll, behavior: 'smooth' });
             }
+            el.scrollTop = maxScroll;
           }
+          dispatchScrollEvent(el);
         } catch {
           // Ignore scroll errors on synthetic elements
         }
       }
+      dispatchScrollEvent(document);
     }
 
-    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function' && typeof document !== 'undefined') {
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       try {
         const docHeight = (document.documentElement && document.documentElement.scrollHeight) ||
           (document.body && document.body.scrollHeight) || 0;
-        window.scrollTo({ top: docHeight, behavior: 'smooth' });
+        if (typeof window.scrollTo === 'function') {
+          if (docHeight > 0) {
+            window.scrollTo(0, Math.floor(docHeight / 2));
+          }
+          window.scrollTo(0, docHeight);
+        }
+        dispatchScrollEvent(window);
       } catch {
         // Ignore scroll failures
       }
@@ -1336,7 +1427,9 @@
    * Complete a reading, supplement, or ungraded plugin/dialogue item.
    */
   async function completeReadingOrSupplement(itemType, options) {
-    const resolvedType = itemType || 'reading';
+    const resolvedType = typeof itemType === 'string' && itemType ? itemType : 'reading';
+    const resolvedOptions = (itemType && typeof itemType === 'object') ? itemType : options;
+    const settings = (resolvedOptions && resolvedOptions.settings) || await readSettings(resolvedOptions);
 
     await waitForPageNotLoading(12000);
 
@@ -1349,11 +1442,28 @@
       };
     }
 
-    if (!findCompletionButton() && hasCourseraProgressUi()) {
-      const waitBtnDeadline = Date.now() + (options && Number.isFinite(options.waitForButtonMs) ? options.waitForButtonMs : 5000);
+    const mainRoot = getMainContentRoot();
+    const mediaSearchRoot = mainRoot && typeof mainRoot.querySelectorAll === 'function' ? mainRoot : document;
+    const embeddedMedia = mediaSearchRoot && typeof mediaSearchRoot.querySelectorAll === 'function'
+      ? Array.from(mediaSearchRoot.querySelectorAll('video, audio')).filter((el) => {
+          if (isInsideSidebarOrNav(el) || !isVisibleNode(el)) return false;
+          return (Number.isFinite(el.duration) && el.duration > 0) ||
+            Number(el.readyState) > 0 ||
+            Boolean(el.currentSrc || el.src);
+        })
+      : [];
+    for (const mediaEl of embeddedMedia) {
+      await completeMediaElement(mediaEl, undefined, { ...(resolvedOptions || {}), settings });
+    }
+
+    if (!findCompletionButton() && hasCourseraProgressUi() && !isCurrentSidebarItemCompleted()) {
+      const waitForButtonMs = resolvedOptions && Number.isFinite(resolvedOptions.waitForButtonMs)
+        ? Math.max(0, resolvedOptions.waitForButtonMs)
+        : 800;
+      const waitBtnDeadline = Date.now() + waitForButtonMs;
       while (Date.now() < waitBtnDeadline) {
         if (findCompletionButton() || isCurrentSidebarItemCompleted()) break;
-        await waitCancellable(250);
+        await waitCancellable(200);
       }
     }
 
@@ -1366,21 +1476,9 @@
       };
     }
 
-    scrollPageToBottom();
-
-    const mainRoot = getMainContentRoot();
-    const mediaSearchRoot = mainRoot && typeof mainRoot.querySelectorAll === 'function' ? mainRoot : document;
-    const embeddedMedia = mediaSearchRoot && typeof mediaSearchRoot.querySelectorAll === 'function'
-      ? Array.from(mediaSearchRoot.querySelectorAll('video, audio')).filter(
-          (el) => !isInsideSidebarOrNav(el) && isVisibleNode(el)
-        )
-      : [];
-    for (const mediaEl of embeddedMedia) {
-      await completeMediaElement(mediaEl, undefined, options);
-    }
-
     const btn = findCompletionButton();
     if (btn && !isBlockedControl(btn)) {
+      scrollPageToBottom();
       if (typeof btn.scrollIntoView === 'function') {
         try {
           btn.scrollIntoView({ block: 'center' });
@@ -1391,7 +1489,9 @@
       if (typeof btn.click === 'function') {
         btn.click();
       }
-      const confirmLimit = options && Number.isFinite(options.confirmTimeoutMs) ? options.confirmTimeoutMs : 4500;
+      const confirmLimit = resolvedOptions && Number.isFinite(resolvedOptions.confirmTimeoutMs)
+        ? resolvedOptions.confirmTimeoutMs
+        : 4500;
       const confirmDeadline = Date.now() + confirmLimit;
       while (Date.now() < confirmDeadline) {
         const flippedText = COMPLETED_BADGE_TEXT_RE.test(normalizeText(btn.textContent));
@@ -1409,11 +1509,26 @@
       };
     }
 
+    scrollPageToBottom();
+    const telemetryWaitMs = resolvedOptions && Number.isFinite(resolvedOptions.telemetryWaitMs)
+      ? Math.max(0, resolvedOptions.telemetryWaitMs)
+      : 1200;
+    if (telemetryWaitMs > 0 && !isCurrentSidebarItemCompleted()) {
+      const telemetryDeadline = Date.now() + telemetryWaitMs;
+      while (Date.now() < telemetryDeadline) {
+        if (isCurrentSidebarItemCompleted()) break;
+        await waitCancellable(Math.min(200, Math.max(10, telemetryDeadline - Date.now())));
+      }
+    }
+
+    const completedNow = isCurrentSidebarItemCompleted();
     return {
       ok: true,
       itemType: resolvedType,
-      status: 'scrolled',
-      message: 'Scrolled item (no Mark Complete button found).'
+      status: completedNow ? 'completed' : 'scrolled',
+      message: completedNow
+        ? 'Marked item as completed.'
+        : 'Scrolled item (no Mark Complete button found).'
     };
   }
 
@@ -1429,10 +1544,14 @@
   }
 
   async function reportFsmStep(report) {
-    return await sendRuntimeMessageSafe({
+    const res = await sendRuntimeMessageSafe({
       type: 'FSM_STEP_REPORT',
       report
     });
+    if (res && res.session) {
+      syncSessionModeFromSession(res.session);
+    }
+    return res;
   }
 
   function findQuizActionButton(textRegex, prioritySelectors = []) {
@@ -1847,7 +1966,8 @@
         event: 'QUIZ_LANDING',
         itemType: 'quiz_or_assignment',
         url,
-        hasEntryButton: true
+        hasEntryButton: true,
+        details: formatStepDiagnostics(settings, 'quiz_or_assignment')
       });
       if (fsmRes && fsmRes.ok && (fsmRes.nextAction === 'PAUSE' || fsmRes.nextAction === 'STOP')) {
         const msg = (fsmRes.session && fsmRes.session.lastError) || 'Autopilot paused before entering quiz.';
@@ -1919,7 +2039,8 @@
         event: 'QUIZ_ATTEMPT',
         itemType: 'quiz_or_assignment',
         url: getEffectiveLocation().href,
-        hasQuizQuestions: true
+        hasQuizQuestions: true,
+        details: formatStepDiagnostics(settings, 'quiz_or_assignment')
       });
       if (attemptFsm && attemptFsm.ok && attemptFsm.nextAction === 'PAUSE') {
         const err = (attemptFsm.session && attemptFsm.session.lastError) || 'Autopilot paused by FSM.';
@@ -1935,7 +2056,7 @@
 
       if (!solveRes || !solveRes.ok) {
         const errMsg = (solveRes && solveRes.error) || 'Failed to solve quiz questions.';
-        await reportFsmStep({ event: 'ERROR', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: errMsg });
+        await reportFsmStep({ event: 'ERROR', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: errMsg, details: formatStepDiagnostics(settings, 'quiz_or_assignment') });
         return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: errMsg, error: errMsg };
       }
 
@@ -1953,7 +2074,8 @@
         totalQuestions: questions.length,
         applied: applyRes.applied,
         skipped: applyRes.skipped,
-        draftCount
+        draftCount,
+        details: formatStepDiagnostics(settings, 'quiz_or_assignment')
       });
 
       const localGate = evaluateLocalConfidenceGate(solveRes.answers || [], questions.length, settings);
@@ -2029,7 +2151,8 @@
       await reportFsmStep({
         event: 'QUIZ_SUBMITTED',
         itemType: 'quiz_or_assignment',
-        url: getEffectiveLocation().href
+        url: getEffectiveLocation().href,
+        details: formatStepDiagnostics(settings, 'quiz_or_assignment')
       });
       quizAttemptEnteredAt = 0;
 
@@ -2037,7 +2160,7 @@
       const evalRes = await waitForSubmissionEvaluation(90000);
       if (!evalRes.evaluated) {
         const evalErr = evalRes.error || 'Submission evaluation did not complete.';
-        await reportFsmStep({ event: 'ERROR', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: evalErr });
+        await reportFsmStep({ event: 'ERROR', itemType: 'quiz_or_assignment', url: getEffectiveLocation().href, error: evalErr, details: formatStepDiagnostics(settings, 'quiz_or_assignment') });
         return { ok: false, itemType: 'quiz_or_assignment', status: 'paused', pauseImmediately: true, message: evalErr, error: evalErr };
       }
 
@@ -2067,7 +2190,8 @@
         itemType: 'quiz_or_assignment',
         url,
         quizPassed: phaseInfo.quizPassed,
-        canRetry: Boolean(phaseInfo.retryBtn)
+        canRetry: Boolean(phaseInfo.retryBtn),
+        details: formatStepDiagnostics(settings, 'quiz_or_assignment')
       });
 
       if (phaseInfo.quizPassed === true) {
@@ -2299,6 +2423,7 @@
           itemType,
           url: getEffectiveLocation().href,
           status: res && res.status,
+          details: formatStepDiagnostics(settings, itemType),
           error: res && !res.ok ? (res.error || res.message) : undefined
         });
         if (!res || !res.ok) {
@@ -2340,6 +2465,7 @@
           itemType,
           url: getEffectiveLocation().href,
           status: res && res.status,
+          details: formatStepDiagnostics(settings, itemType),
           error: res && !res.ok ? (res.error || res.message) : undefined
         });
         if (!res || !res.ok) {
@@ -2414,6 +2540,7 @@
           itemType,
           url: getEffectiveLocation().href,
           status: res && res.status,
+          details: formatStepDiagnostics(settings, itemType),
           error: res && !res.ok ? (res.error || res.message) : undefined
         });
         if (!res || !res.ok) {
@@ -2497,6 +2624,7 @@
           url: getEffectiveLocation().href,
           status: loopRes && loopRes.status,
           passed: Boolean(loopRes && loopRes.passed),
+          details: formatStepDiagnostics(settings, itemType),
           error: loopRes && !loopRes.ok ? (loopRes.error || loopRes.message) : undefined
         });
         if (!loopRes || !loopRes.ok) {
@@ -2689,45 +2817,68 @@
   function findNextItemButton() {
     if (typeof document === 'undefined') return null;
 
+    const mainRoot = getMainContentRoot();
+    const searchRoots = mainRoot && mainRoot !== document && mainRoot !== document.body
+      ? [mainRoot, document]
+      : [mainRoot || document];
+
     const prioritySelectors = [
       'button[data-testid="next-item-button"]',
       'a[data-testid="next-item-link"]',
       'a[data-testid="next-item-button"]',
+      'button[data-testid="go-to-next-item"]',
+      'a[data-testid="go-to-next-item"]',
       'button[data-testid="next-module-button"]',
       'a[data-testid="next-module-button"]'
     ];
 
-    for (const sel of prioritySelectors) {
-      const candidates = Array.from(document.querySelectorAll(sel));
-      for (const el of candidates) {
-        if (isControlEnabled(el) && !isBlockedControl(el)) {
+    for (const root of searchRoots) {
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      for (const sel of prioritySelectors) {
+        const candidates = Array.from(root.querySelectorAll(sel));
+        for (const el of candidates) {
+          if (!isInsideSidebarOrNav(el) && isControlEnabled(el) && !isBlockedControl(el)) {
+            return el;
+          }
+        }
+      }
+    }
+
+    let fallbackMatch = null;
+    const curType = detectCurrentCourseItem().itemType;
+    for (const root of searchRoots) {
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      const controls = Array.from(root.querySelectorAll('button, a, [role="button"]'));
+      for (const el of controls) {
+        if (isInsideSidebarOrNav(el) || !isControlEnabled(el) || isBlockedControl(el)) continue;
+        const text = normalizeText(el.textContent);
+        const aria = normalizeText(el.getAttribute ? el.getAttribute('aria-label') : '');
+        const testId = normalizeText(el.getAttribute ? el.getAttribute('data-testid') : '');
+        if (/^(?:back|previous|prev|continue\s+(?:attempt|dialogue))$/i.test(text)) continue;
+
+        if (GO_TO_NEXT_ITEM_RE.test(text) || GO_TO_NEXT_ITEM_RE.test(aria) || /(?:next-item|go-to-next)/i.test(testId)) {
           return el;
         }
-      }
-    }
 
-    const controls = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-    for (const el of controls) {
-      if (isInsideSidebarOrNav(el) || !isControlEnabled(el) || isBlockedControl(el)) continue;
-      const text = normalizeText(el.textContent);
-      const aria = normalizeText(el.getAttribute ? el.getAttribute('aria-label') : '');
-      if (/^(?:back|previous|prev|continue\s+(?:attempt|dialogue))$/i.test(text)) continue;
-      const matchedText = NEXT_ITEM_TEXT_RE.test(text) ? text : (NEXT_ITEM_TEXT_RE.test(aria) ? aria : '');
-      if (!matchedText) continue;
-      if (/^continue$/i.test(matchedText)) {
-        const inNavBar = Boolean(
-          typeof el.closest === 'function' &&
-          el.closest('[data-testid*="next" i], [class*="next" i], [class*="footer" i], [class*="navigation" i]')
-        );
-        const curType = detectCurrentCourseItem().itemType;
-        if (!inNavBar && (curType === 'quiz_or_assignment' || curType === 'coach_dialogue')) {
-          continue;
+        if (!fallbackMatch) {
+          const matchedText = NEXT_ITEM_TEXT_RE.test(text) ? text : (NEXT_ITEM_TEXT_RE.test(aria) ? aria : '');
+          if (!matchedText) continue;
+          if (/^continue/i.test(matchedText)) {
+            const inNavBar = Boolean(
+              typeof el.closest === 'function' &&
+              el.closest('[data-testid*="next" i], [class*="next" i], [class*="footer" i], [class*="navigation" i]')
+            );
+            if (!inNavBar && (curType === 'quiz_or_assignment' || curType === 'coach_dialogue')) {
+              continue;
+            }
+          }
+          fallbackMatch = el;
         }
       }
-      return el;
+      if (fallbackMatch) return fallbackMatch;
     }
 
-    return null;
+    return fallbackMatch;
   }
 
   function clickNextItem(nextBtn) {
@@ -3086,6 +3237,16 @@
 
       renderAutoPill('Auto-Advance: Working...');
       const settings = await readSettings();
+      const detectedBeforeStep = detectCurrentCourseItem();
+      const stepLogRes = await reportFsmStep({
+        event: 'STEP_LOG',
+        itemType: detectedBeforeStep.itemType,
+        url: currentUrl,
+        details: formatStepDiagnostics(settings, detectedBeforeStep.itemType)
+      });
+      if (stepLogRes && stepLogRes.session && isFsmSessionActive(stepLogRes.session) && stepLogRes.session.mode === 'full_autopilot') {
+        settings.autopilotMode = 'full_autopilot';
+      }
       const res = await completeCurrentItem({ settings, fromAutoAdvance: true });
 
       if (!autoAdvanceRunning || sessionEpoch !== startEpoch || stepEpoch !== myStepEpoch) {
@@ -3161,7 +3322,12 @@
       const navResult = await findAndClickNextItem();
       if (!navResult.ok) {
         awaitingNavigationFromUrl = '';
-        await reportFsmStep({ event: 'END_OF_COURSE', itemType: res.itemType, url: currentUrl });
+        await reportFsmStep({
+          event: 'END_OF_COURSE',
+          itemType: res.itemType,
+          url: currentUrl,
+          details: formatStepDiagnostics(settings, res.itemType)
+        });
         await stopAutoAdvance('Course completed! Reached the final item.');
         return res;
       }
@@ -3194,6 +3360,16 @@
   }
 
   async function startAutoAdvance(options) {
+    if (options && options.session) {
+      syncSessionModeFromSession(options.session);
+    } else if (options && (options.mode === 'full_autopilot' || options.mode === 'copilot')) {
+      activeSessionMode = options.mode;
+    }
+
+    if (autoAdvanceRunning && options && options.fromBackground) {
+      return { ok: true, enabled: true, message: 'Auto-Advance started.' };
+    }
+
     autoAdvanceRunning = true;
     inFlightStep = false;
     lastCompletedUrl = '';
@@ -3211,11 +3387,19 @@
     attachInVideoQuizObserver();
     notifyToast('Auto-Advance enabled.', 'info');
 
-    if (!options || !options.fromBackground) {
-      void sendRuntimeMessageSafe({
+    if (!options || (!options.fromBackground && !options.fromPopup)) {
+      const startPayload = {
         type: 'START_AUTOPILOT',
         url: getEffectiveLocation().href,
         fromContent: true
+      };
+      if (activeSessionMode === 'full_autopilot' || activeSessionMode === 'copilot') {
+        startPayload.mode = activeSessionMode;
+      }
+      void sendRuntimeMessageSafe(startPayload).then((res) => {
+        if (res && res.session) {
+          syncSessionModeFromSession(res.session);
+        }
       });
     }
 
@@ -3247,6 +3431,7 @@
     inFlightStep = false;
     awaitingNavigationFromUrl = '';
     quizAttemptEnteredAt = 0;
+    activeSessionMode = '';
     sessionEpoch += 1;
     stepEpoch += 1;
     abortSubAgents();
@@ -3289,9 +3474,10 @@
       fsmSession = null;
     }
 
-    const fsmActive = Boolean(
-      fsmSession && typeof fsmSession.state === 'string' && ACTIVE_FSM_STATES.has(fsmSession.state.toUpperCase())
-    );
+    const fsmActive = isFsmSessionActive(fsmSession);
+    if (fsmSession) {
+      syncSessionModeFromSession(fsmSession);
+    }
     if (!settings.autoAdvanceEnabled && !fsmActive) {
       return { ok: true, resumed: false };
     }
@@ -3559,7 +3745,8 @@
         event: 'ITEM_COMPLETED',
         itemType,
         url: getEffectiveLocation().href,
-        status: 'completed'
+        status: 'completed',
+        details: formatStepDiagnostics(settings, itemType)
       });
       return {
         ...cuRes,
@@ -3677,7 +3864,8 @@
         itemType: 'code_lab',
         url: getEffectiveLocation().href,
         status: solverRes.status || 'completed',
-        passed: true
+        passed: true,
+        details: formatStepDiagnostics(settings, 'code_lab')
       });
       return {
         ...solverRes,
@@ -4142,6 +4330,7 @@
     awaitingNavigationFromUrl = '';
     lastCompletedMediaSrc = '';
     quizAttemptEnteredAt = 0;
+    activeSessionMode = '';
     localRetriesByUrl = {};
     handledInVideoOverlays = new WeakSet();
     removeAutoPill();

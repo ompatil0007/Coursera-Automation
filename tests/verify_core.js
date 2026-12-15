@@ -7066,6 +7066,265 @@ const tests = [
     assert.strictEqual(cuCalls[0], 89);
 
     automator.cleanup();
+  }),
+
+  test('Section O: Hotfix v5.0.0 — Settings Sync without DEFAULT_SETTINGS & /supplement/ Reading Completion', async () => {
+    const defaults = require(path.join(ROOT, 'defaults.js'));
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+    for (const f of CONTENT_SCRIPT_FILES) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+    const { automator } = env.window.CQS;
+
+    // 1. Verify defaults.js globals are NOT present in the content-script sandbox
+    assert.strictEqual(env.window.DEFAULT_SETTINGS, undefined, 'DEFAULT_SETTINGS must NOT exist globally in content-script sandbox');
+    assert.strictEqual(env.window.CourseraSolverDefaults, undefined, 'CourseraSolverDefaults must NOT exist globally in content-script sandbox');
+
+    // Verify all 29 DEFAULT_SETTINGS keys are resolved by automator.readSettings()
+    const defaultResolved = await automator.readSettings();
+    assert.strictEqual(Object.keys(defaultResolved).length, Object.keys(defaults.DEFAULT_SETTINGS).length);
+    for (const k of Object.keys(defaults.DEFAULT_SETTINGS)) {
+      assert.ok(Object.prototype.hasOwnProperty.call(defaultResolved, k), `automator.readSettings() missing key: ${k}`);
+    }
+
+    function resetDom() {
+      for (const ch of document.body.childNodes.slice()) {
+        if (ch.id === 'cqs-auto-pill' || ch.id === 'cqs-toast-root') continue;
+        document.body.removeChild(ch);
+      }
+    }
+
+    // 2. readSettings({ fromAutoAdvance: true }) MUST still read chrome.storage.local.get(null)
+    //    and preserve autopilotMode='full_autopilot', automateCoachDialogues=true, automateLabsAndLti=true, autoSubmitQuizzes=true
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateCoachDialogues: true,
+      automateLabsAndLti: true,
+      autoSubmitQuizzes: true,
+      automateReadings: true,
+      pauseOnAssignments: false,
+      autoAdvanceDelayMs: 1000,
+      minItemDelayMs: 1000,
+      maxItemDelayMs: 1000
+    });
+    const resolvedWithNonSettingsOpt = await automator.readSettings({ fromAutoAdvance: true });
+    assert.strictEqual(resolvedWithNonSettingsOpt.autopilotMode, 'full_autopilot');
+    assert.strictEqual(resolvedWithNonSettingsOpt.automateCoachDialogues, true);
+    assert.strictEqual(resolvedWithNonSettingsOpt.automateLabsAndLti, true);
+    assert.strictEqual(resolvedWithNonSettingsOpt.autoSubmitQuizzes, true);
+
+    // 3. Active FSM session mode === 'full_autopilot' must be honored even if storage lagged on 'copilot'
+    env.storageData.autopilotMode = 'copilot';
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GET_AUTOPILOT_STATE') {
+        return {
+          ok: true,
+          session: { state: 'INSPECTING', active: true, mode: 'full_autopilot' }
+        };
+      }
+      return { ok: true };
+    });
+    const laggedResolved = await automator.readSettings();
+    assert.strictEqual(laggedResolved.autopilotMode, 'full_autopilot', 'Active FSM full_autopilot session must override lagged storage');
+
+    // 4. Auto-Advance on coach_dialogue in Full Autopilot MUST execute dialogue (NOT log "Skipping coach_dialogue")
+    //    and include resolved settings diagnostics in FSM_STEP_REPORT details
+    resetDom();
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      automateCoachDialogues: true,
+      automateLabsAndLti: true,
+      autoSubmitQuizzes: true,
+      automateReadings: true,
+      pauseOnAssignments: false
+    });
+    const observedToasts = [];
+    const origShowToast = env.window.CQS.showToast;
+    env.window.CQS.showToast = (msg, type) => {
+      observedToasts.push(String(msg || ''));
+      if (typeof origShowToast === 'function') {
+        origShowToast(msg, type);
+      }
+    };
+
+    const fsmStepReports = [];
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'GET_AUTOPILOT_STATE') {
+        return {
+          ok: true,
+          session: { state: 'INSPECTING', active: true, mode: 'full_autopilot' }
+        };
+      }
+      if (msg.type === 'GENERATE_AGENT_COMPLETION') {
+        return { ok: true, text: 'Detailed coach dialogue response under Full Autopilot.' };
+      }
+      if (msg.type === 'FSM_STEP_REPORT') {
+        fsmStepReports.push(msg.report || {});
+        return {
+          ok: true,
+          nextAction: 'ADVANCE_NEXT',
+          session: { state: 'ADVANCING', active: true, mode: 'full_autopilot' }
+        };
+      }
+      return { ok: true };
+    });
+
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/coach/dlg-sync/practice';
+    const oCoachMain = document.createElement('main');
+    const oCoachH1 = document.createElement('h1');
+    oCoachH1.textContent = 'Coach Dialogue Practice';
+    const oCoachTa = document.createElement('textarea');
+    const oCoachSend = document.createElement('button');
+    oCoachSend.textContent = 'Send';
+    oCoachSend.addEventListener('click', () => {
+      const doneDiv = document.createElement('div');
+      doneDiv.setAttribute('role', 'status');
+      doneDiv.textContent = 'All milestones completed';
+      oCoachMain.appendChild(doneDiv);
+      const completeDlgBtn = document.createElement('button');
+      completeDlgBtn.textContent = 'Complete Dialogue';
+      oCoachMain.appendChild(completeDlgBtn);
+      for (const obs of Array.from(env.activeObservers)) obs.cb([]);
+    });
+    let advancedFromCoach = false;
+    const oCoachNext = document.createElement('button');
+    oCoachNext.textContent = 'Go to next item ->';
+    oCoachNext.addEventListener('click', () => {
+      advancedFromCoach = true;
+      resetDom();
+      env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/done-o/reading';
+      const doneMain = document.createElement('main');
+      const doneH1 = document.createElement('h1');
+      doneH1.textContent = 'Done';
+      const doneBadge = document.createElement('span');
+      doneBadge.setAttribute('data-testid', 'item-completed-badge');
+      doneBadge.textContent = 'Completed';
+      doneMain.appendChild(doneH1);
+      doneMain.appendChild(doneBadge);
+      document.body.appendChild(doneMain);
+    });
+    oCoachMain.appendChild(oCoachH1);
+    oCoachMain.appendChild(oCoachTa);
+    oCoachMain.appendChild(oCoachSend);
+    oCoachMain.appendChild(oCoachNext);
+    document.body.appendChild(oCoachMain);
+
+    await automator.startAutoAdvance();
+    const coachFinished = await waitUntil(
+      () => advancedFromCoach && !automator.getAutoAdvanceStatus().enabled,
+      10000
+    );
+    assert.strictEqual(coachFinished, true, 'Full Autopilot must execute coach_dialogue and advance');
+    assert.strictEqual(oCoachSend.clicked, 1, 'Coach Send button must be clicked in Full Autopilot');
+    assert.strictEqual(
+      observedToasts.some((t) => /Skipping coach_dialogue/i.test(t)),
+      false,
+      'Full Autopilot must NEVER toast "Skipping coach_dialogue"'
+    );
+    assert.ok(
+      fsmStepReports.some((r) =>
+        typeof r.details === 'string' &&
+        r.details.includes('mode=full_autopilot') &&
+        r.details.includes('item=coach_dialogue') &&
+        r.details.includes('submit=true') &&
+        r.details.includes('coach=true') &&
+        r.details.includes('labs=true')
+      ),
+      'FSM_STEP_REPORT must include resolved settings diagnostics string'
+    );
+
+    // 5. /supplement/ reading WITHOUT "Mark as completed":
+    //    completes embedded <audio>, scrolls <main> & window with bubbling scroll event,
+    //    waits telemetry, and prioritizes native "Go to next item" over left-sidebar link
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/modern-read/overview';
+
+    let sidebarNextClicked = false;
+    const suppAside = document.createElement('aside');
+    const suppCurLink = document.createElement('a');
+    suppCurLink.setAttribute('href', '/learn/agentic/supplement/modern-read/overview');
+    suppCurLink.setAttribute('aria-current', 'page');
+    suppCurLink.textContent = 'Modern Reading';
+    const suppNextSidebarLink = document.createElement('a');
+    suppNextSidebarLink.setAttribute('href', '/learn/agentic/supplement/next-from-sidebar/item');
+    suppNextSidebarLink.textContent = 'Next Item in Sidebar';
+    suppNextSidebarLink.addEventListener('click', () => {
+      sidebarNextClicked = true;
+    });
+    suppAside.appendChild(suppCurLink);
+    suppAside.appendChild(suppNextSidebarLink);
+    document.body.appendChild(suppAside);
+
+    const suppMain = document.createElement('main');
+    suppMain.scrollHeight = 1600;
+    suppMain.clientHeight = 400;
+    suppMain.scrollTop = 0;
+    let mainScrollEvents = 0;
+    suppMain.addEventListener('scroll', () => {
+      mainScrollEvents++;
+    });
+
+    const suppH1 = document.createElement('h1');
+    suppH1.textContent = 'Modern Supplement with Audio';
+    const suppAudio = document.createElement('audio');
+    suppAudio.readyState = 4;
+    suppAudio.duration = 15;
+    suppAudio.play = async () => {
+      suppAudio.dispatchEvent(new env.window.Event('ended', { bubbles: true }));
+    };
+    const suppBody = document.createElement('div');
+    suppBody.className = 'rc-ReadingItem';
+    suppBody.textContent = 'This modern Coursera reading has an embedded audio walkthrough and no Mark as completed button.';
+
+    let nativeGoNextClicked = false;
+    const goToNextBtn = document.createElement('button');
+    goToNextBtn.textContent = 'Go to next item →';
+    goToNextBtn.addEventListener('click', () => {
+      nativeGoNextClicked = true;
+      resetDom();
+      env.window.location.href = 'https://www.coursera.org/learn/agentic/supplement/after-modern/done';
+      const afterMain = document.createElement('main');
+      const afterH1 = document.createElement('h1');
+      afterH1.textContent = 'After Modern Supplement';
+      const afterBadge = document.createElement('span');
+      afterBadge.setAttribute('data-testid', 'item-completed-badge');
+      afterBadge.textContent = 'Completed';
+      afterMain.appendChild(afterH1);
+      afterMain.appendChild(afterBadge);
+      document.body.appendChild(afterMain);
+    });
+
+    suppMain.appendChild(suppH1);
+    suppMain.appendChild(suppAudio);
+    suppMain.appendChild(suppBody);
+    suppMain.appendChild(goToNextBtn);
+    document.body.appendChild(suppMain);
+
+    const windowScrollCalls = [];
+    const origWindowScrollTo = env.window.scrollTo;
+    env.window.scrollTo = (x, y) => {
+      windowScrollCalls.push({ x, y });
+      if (typeof origWindowScrollTo === 'function') {
+        origWindowScrollTo(x, y);
+      }
+    };
+
+    await automator.startAutoAdvance();
+    const suppDone = await waitUntil(
+      () => nativeGoNextClicked && !automator.getAutoAdvanceStatus().enabled,
+      10000
+    );
+    assert.strictEqual(suppDone, true, '/supplement/ reading must complete audio, scroll, and click Go to next item');
+    assert.ok(suppAudio.events.includes('ended'), 'Embedded <audio> on /supplement/ must complete before advancing');
+    assert.strictEqual(suppMain.scrollTop, 1600, '<main> must scroll to scrollHeight');
+    assert.ok(mainScrollEvents >= 1, 'Bubbling scroll event must be dispatched on <main>');
+    assert.ok(windowScrollCalls.length >= 1, 'window.scrollTo must be invoked');
+    assert.strictEqual(nativeGoNextClicked, true, 'Native Go to next item button must be clicked');
+    assert.strictEqual(sidebarNextClicked, false, 'Sidebar link must NOT be clicked when native Go to next item exists');
+
+    automator.cleanup();
   })
 ];
 

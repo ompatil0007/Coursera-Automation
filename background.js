@@ -627,11 +627,29 @@ async function handleStartAutopilot(message, sender) {
   const mode = message.mode === 'full_autopilot' || message.mode === 'copilot'
     ? message.mode
     : settings.autopilotMode;
-  const session = autopilotFsm.createSession(tab.id, mode, message.url || tab.url || '');
-  await autopilotFsm.saveSession(session);
+  if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === 'function') {
+    try {
+      await chrome.storage.local.set({ autopilotMode: mode });
+    } catch {
+      // Ignore storage write errors in restricted contexts
+    }
+  }
+  const existing = await autopilotFsm.getSession(tab.id);
+  let session;
+  if (message.fromContent && existing && autopilotFsm.isSessionActive(existing)) {
+    existing.mode = mode;
+    if (message.url || tab.url) {
+      existing.url = message.url || tab.url;
+    }
+    autopilotFsm.appendLog(existing, 'info', `Refreshed autopilot session in ${mode} mode.`);
+    session = await autopilotFsm.saveSession(existing);
+  } else {
+    session = autopilotFsm.createSession(tab.id, mode, message.url || tab.url || '');
+    await autopilotFsm.saveSession(session);
+  }
   await syncAutopilotAlarm();
 
-  if (isCourseraUrl(tab.url || message.url || '')) {
+  if (!message.fromContent && isCourseraUrl(tab.url || message.url || '')) {
     try {
       await sendMessageWithContentFallback(tab.id, {
         type: 'SET_AUTO_ADVANCE',
@@ -786,11 +804,30 @@ async function handleFsmStepReport(message, sender) {
   if (!session) {
     session = autopilotFsm.createSession(tab.id, settings.autopilotMode, (message.report && message.report.url) || tab.url || '');
   }
+  const report = message.report || {};
+  const detailsText = typeof report.details === 'string' ? report.details.trim() : '';
+
+  if (report.event === 'STEP_LOG') {
+    if (detailsText) {
+      autopilotFsm.appendLog(session, report.level || 'info', detailsText);
+    }
+    const saved = await autopilotFsm.saveSession(session);
+    await syncAutopilotAlarm();
+    return { ok: true, nextAction: 'CONTINUE', session: saved };
+  }
+
   const { session: nextSession, nextAction } = autopilotFsm.transitionStep(
     session,
-    message.report || {},
+    report,
     settings
   );
+  if (detailsText) {
+    const logs = Array.isArray(nextSession.logs) ? nextSession.logs : [];
+    const lastMsg = logs.length > 0 && logs[logs.length - 1] ? String(logs[logs.length - 1].message || '') : '';
+    if (!lastMsg.includes(detailsText)) {
+      autopilotFsm.appendLog(nextSession, 'info', detailsText);
+    }
+  }
   const saved = await autopilotFsm.saveSession(nextSession);
   await syncAutopilotAlarm();
   return { ok: true, nextAction, session: saved };
@@ -1354,6 +1391,13 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
 
 async function handleUpdateAutopilotMode(message, sender) {
   const mode = message?.mode === 'full_autopilot' ? 'full_autopilot' : 'copilot';
+  if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === 'function') {
+    try {
+      await chrome.storage.local.set({ autopilotMode: mode });
+    } catch {
+      // Ignore storage write errors in restricted contexts
+    }
+  }
   const tab = await resolveTargetTab(message, sender);
   if (!tab || typeof tab.id !== 'number' || !autopilotFsm) {
     return { ok: true, mode, session: null };
@@ -1493,6 +1537,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const session = await autopilotFsm.getSession(tab.id);
         sendResponse({
           ok: true,
+          state: session && session.state ? session.state : 'IDLE',
+          session: session || null,
           logs: session && Array.isArray(session.logs) ? session.logs : [],
           apiCallsUsed: session && Number.isFinite(session.apiCallsUsed) ? session.apiCallsUsed : 0
         });

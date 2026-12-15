@@ -270,6 +270,7 @@ async function run() {
   let injectedFiles = null;
   let sentTabMessages = [];
   let sentRuntimeMessages = [];
+  let modeSnapshotAtRuntimeSend = [];
   let solveAttempts = 0;
   let diagAttempts = 0;
   let completeAttempts = 0;
@@ -465,6 +466,7 @@ async function run() {
       runtime: {
         async sendMessage(msg) {
           sentRuntimeMessages.push(msg);
+          modeSnapshotAtRuntimeSend.push({ type: msg.type, storageMode: popupStorage.autopilotMode, msgMode: msg.mode });
           if (msg.type === 'START_AUTOPILOT') {
             autopilotRunning = true;
             return {
@@ -652,6 +654,22 @@ async function run() {
     sentRuntimeMessages.some((m) => m.type === 'UPDATE_AUTOPILOT_MODE' && m.tabId === 101 && m.mode === 'full_autopilot'),
     'Clicking #autopilotModeBadge must send UPDATE_AUTOPILOT_MODE with full_autopilot'
   );
+  assert.ok(
+    modeSnapshotAtRuntimeSend.some(
+      (s) => s.type === 'UPDATE_AUTOPILOT_MODE' && s.msgMode === 'full_autopilot' && s.storageMode === 'full_autopilot'
+    ),
+    'Clicking #autopilotModeBadge must await chrome.storage.local.set BEFORE sending UPDATE_AUTOPILOT_MODE'
+  );
+
+  // Toggling Auto-Advance ON while in Full Autopilot must pass mode: full_autopilot in START_AUTOPILOT
+  await popupElements.get('toggleAutoAdvanceBtn').trigger('click');
+  assert.ok(
+    modeSnapshotAtRuntimeSend.some(
+      (s) => s.type === 'START_AUTOPILOT' && s.msgMode === 'full_autopilot' && s.storageMode === 'full_autopilot'
+    ),
+    'START_AUTOPILOT must persist and pass active autopilotMode=full_autopilot'
+  );
+  await popupElements.get('toggleAutoAdvanceBtn').trigger('click');
 
   await popupElements.get('autopilotModeBadge').trigger('click');
   await new Promise((r) => setTimeout(r, 10));
