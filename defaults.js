@@ -27,7 +27,8 @@
     autoAdvanceDelayMs: 2000,
     automateVideosAudio: true,
     automateReadings: true,
-    automateUngradedPlugins: true
+    automateUngradedPlugins: true,
+    pauseOnAssignments: false
   };
 
   /**

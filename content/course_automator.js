@@ -12,7 +12,8 @@
     autoAdvanceDelayMs: 2000,
     automateVideosAudio: true,
     automateReadings: true,
-    automateUngradedPlugins: true
+    automateUngradedPlugins: true,
+    pauseOnAssignments: false
   };
 
   const SAFETY_BLOCKLIST_RE = /submit|honor code|start assignment|resume assignment|try again|reattempt/i;
@@ -29,8 +30,9 @@
 
   let autoAdvanceRunning = false;
   let isStepRunning = false;
-  let lastProcessedUrl = '';
+  let lastCompletedUrl = '';
   let lastObservedHref = '';
+  let sessionEpoch = 0;
   let navListener = null;
   let hashListener = null;
   let urlObserver = null;
@@ -126,6 +128,7 @@
     merged.automateVideosAudio = Boolean(merged.automateVideosAudio);
     merged.automateReadings = Boolean(merged.automateReadings);
     merged.automateUngradedPlugins = Boolean(merged.automateUngradedPlugins);
+    merged.pauseOnAssignments = Boolean(merged.pauseOnAssignments);
     merged.autoAdvanceEnabled = Boolean(merged.autoAdvanceEnabled);
     return merged;
   }
@@ -264,6 +267,46 @@
     return SAFETY_BLOCKLIST_RE.test(text) || SAFETY_BLOCKLIST_RE.test(aria);
   }
 
+  function getMainContentRoot() {
+    if (typeof document === 'undefined') return null;
+    if (typeof document.querySelector === 'function') {
+      return document.querySelector('main, [role="main"], #main-content, .rc-ItemLayout') || document.body || null;
+    }
+    return document.body || null;
+  }
+
+  function isInsideSidebarOrNav(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(
+      el.closest(
+        'nav, aside, [role="navigation"], [data-testid*="sidebar"], [data-testid*="outline"], [class*="ItemList"], [class*="Sidebar"]'
+      )
+    );
+  }
+
+  function isNotHiddenOrDisplayNone(el) {
+    if (!el) return false;
+    if (el.hidden === true || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
+    if (typeof el.closest === 'function' && el.closest('[hidden]')) return false;
+
+    let cur = el;
+    while (cur) {
+      if (cur.style && cur.style.display === 'none') return false;
+      cur = cur.parentElement || (cur.parentNode && cur.parentNode.nodeType === 1 ? cur.parentNode : null);
+    }
+
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
+    if (win && typeof win.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(el);
+        if (cs && cs.display === 'none') return false;
+      } catch {
+        // Ignore computed style errors in synthetic DOMs
+      }
+    }
+    return true;
+  }
+
   function findVisibleElements(selector) {
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
       return [];
@@ -271,8 +314,8 @@
     return Array.from(document.querySelectorAll(selector)).filter(isVisibleNode);
   }
 
-  function findCompletionButton() {
-    if (typeof document === 'undefined') return null;
+  function findEnabledCompletionInRoot(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
 
     const prioritySelectors = [
       'button[data-testid="mark-complete"]',
@@ -280,17 +323,17 @@
     ];
 
     for (const sel of prioritySelectors) {
-      const candidates = Array.from(document.querySelectorAll(sel));
+      const candidates = Array.from(root.querySelectorAll(sel));
       for (const btn of candidates) {
-        if (isControlEnabled(btn) && !isBlockedControl(btn)) {
+        if (!isInsideSidebarOrNav(btn) && isControlEnabled(btn) && !isBlockedControl(btn)) {
           return btn;
         }
       }
     }
 
-    const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+    const buttons = Array.from(root.querySelectorAll('button, [role="button"]'));
     for (const btn of buttons) {
-      if (!isControlEnabled(btn) || isBlockedControl(btn)) continue;
+      if (isInsideSidebarOrNav(btn) || !isControlEnabled(btn) || isBlockedControl(btn)) continue;
       const text = normalizeText(btn.textContent);
       const aria = normalizeText(btn.getAttribute ? btn.getAttribute('aria-label') : '');
       if (MARK_COMPLETE_TEXT_RE.test(text) || MARK_COMPLETE_TEXT_RE.test(aria)) {
@@ -301,8 +344,29 @@
     return null;
   }
 
+  function findCompletionButton() {
+    if (typeof document === 'undefined') return null;
+    const mainRoot = getMainContentRoot();
+    if (mainRoot) {
+      const inMain = findEnabledCompletionInRoot(mainRoot);
+      if (inMain) return inMain;
+    }
+    if (mainRoot !== document && mainRoot !== document.body) {
+      return findEnabledCompletionInRoot(document);
+    }
+    return null;
+  }
+
   function isItemCompleted() {
     if (typeof document === 'undefined') return false;
+
+    // Always prefer an enabled visible "Mark as completed" button over any "Completed" badge
+    if (findCompletionButton()) {
+      return false;
+    }
+
+    const root = getMainContentRoot() || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
 
     const badgeSelectors = [
       '[data-testid="completed-icon"]',
@@ -310,15 +374,15 @@
       '[data-testid="mark-complete-completed"]'
     ];
     for (const sel of badgeSelectors) {
-      const candidates = Array.from(document.querySelectorAll(sel));
-      if (candidates.some(isVisibleNode)) {
+      const candidates = Array.from(root.querySelectorAll(sel));
+      if (candidates.some((el) => isVisibleNode(el) && !isInsideSidebarOrNav(el))) {
         return true;
       }
     }
 
-    const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+    const buttons = Array.from(root.querySelectorAll('button, [role="button"]'));
     for (const btn of buttons) {
-      if (!isVisibleNode(btn)) continue;
+      if (isInsideSidebarOrNav(btn) || !isVisibleNode(btn)) continue;
       const text = normalizeText(btn.textContent);
       const aria = normalizeText(btn.getAttribute ? btn.getAttribute('aria-label') : '');
       const isDisabled = btn.disabled === true ||
@@ -332,6 +396,120 @@
     }
 
     return false;
+  }
+
+  function isMediaMetadataReady(mediaEl) {
+    return Boolean(
+      mediaEl &&
+      Number(mediaEl.readyState) >= 1 &&
+      Number.isFinite(mediaEl.duration) &&
+      mediaEl.duration > 0
+    );
+  }
+
+  function findPlayableMedia(preferType) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+      return null;
+    }
+
+    const mainRoot = getMainContentRoot();
+    const searchRoots = mainRoot && mainRoot !== document && mainRoot !== document.body
+      ? [mainRoot, document]
+      : [mainRoot || document];
+    const isLectureRoute = /\/lecture\//i.test(getEffectiveLocation().pathname);
+
+    const pickVisible = (tagName) => {
+      for (const r of searchRoots) {
+        if (!r || typeof r.querySelectorAll !== 'function') continue;
+        const matches = Array.from(r.querySelectorAll(tagName)).filter(
+          (el) => !isInsideSidebarOrNav(el) && isVisibleNode(el)
+        );
+        if (matches.length > 0) return matches[0];
+      }
+      return null;
+    };
+
+    const pickLectureVideo = () => {
+      for (const r of searchRoots) {
+        if (!r || typeof r.querySelectorAll !== 'function') continue;
+        const matches = Array.from(r.querySelectorAll('video')).filter((el) => {
+          if (isInsideSidebarOrNav(el) || !isNotHiddenOrDisplayNone(el)) return false;
+          return Boolean(
+            el.currentSrc ||
+            el.src ||
+            Number(el.readyState) > 0 ||
+            (el.classList && typeof el.classList.contains === 'function' && el.classList.contains('vjs-tech'))
+          );
+        });
+        if (matches.length > 0) return matches[0];
+      }
+      return null;
+    };
+
+    if (preferType === 'audio') {
+      return pickVisible('audio');
+    }
+
+    const visibleVideo = pickVisible('video');
+    if (visibleVideo) return visibleVideo;
+
+    if (isLectureRoute) {
+      const lectureVideo = pickLectureVideo();
+      if (lectureVideo) return lectureVideo;
+    }
+
+    return pickVisible('audio');
+  }
+
+  async function waitForPlayableMedia(preferType, maxWaitMs = 6000) {
+    const startEpoch = sessionEpoch;
+    const startedWhileRunning = autoAdvanceRunning;
+    const timeoutMs = Number.isFinite(maxWaitMs) ? Math.max(0, maxWaitMs) : 6000;
+
+    const immediate = findPlayableMedia(preferType);
+    if (isMediaMetadataReady(immediate)) {
+      return immediate;
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await waitCancellable(250);
+      if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
+        return null;
+      }
+      const candidate = findPlayableMedia(preferType);
+      if (isMediaMetadataReady(candidate)) {
+        return candidate;
+      }
+    }
+
+    return null;
+  }
+
+  function getCurrentItemHeading() {
+    if (typeof document === 'undefined') return '';
+    const root = getMainContentRoot() || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return '';
+
+    const primaryCandidates = Array.from(
+      root.querySelectorAll('h1, [data-testid="item-title"], [data-testid="lecture-title"], [data-testid="reading-title"]')
+    );
+    for (const el of primaryCandidates) {
+      if (!isInsideSidebarOrNav(el) && isVisibleNode(el)) {
+        const text = normalizeText(el.textContent);
+        if (text) return text;
+      }
+    }
+
+    const fallbackCandidates = Array.from(root.querySelectorAll('h2'));
+    for (const el of fallbackCandidates) {
+      if (!isInsideSidebarOrNav(el) && isVisibleNode(el)) {
+        const text = normalizeText(el.textContent);
+        if (text) return text;
+      }
+    }
+
+    return '';
   }
 
   function hasQuizContainers(pathname) {
@@ -379,7 +557,7 @@
     const visibleAudios = findVisibleElements('audio');
     const visibleLabIframes = findVisibleElements(LAB_IFRAME_SELECTOR);
     const completionBtn = findCompletionButton();
-    const completedByBadge = isItemCompleted();
+    const completedByBadge = !completionBtn && isItemCompleted();
 
     const details = {
       url: href,
@@ -622,36 +800,37 @@
   /**
    * Complete a <video> or <audio> element by muting, seeking near end, and triggering ended.
    */
-  async function completeMediaElement(mediaEl) {
-    if (!mediaEl) {
-      const msg = 'No media element found on this page.';
-      return { ok: false, itemType: 'video', status: 'failed', message: msg, error: msg };
+  async function completeMediaElement(mediaEl, preferType) {
+    const resolvedEl = mediaEl || await waitForPlayableMedia(preferType || 'video', 6000) || findPlayableMedia(preferType || 'video');
+    if (!resolvedEl) {
+      const msg = 'No playable video or audio element found on this page.';
+      return { ok: false, itemType: preferType || 'video', status: 'failed', message: msg, error: msg };
     }
 
-    const mediaType = mediaEl.tagName ? mediaEl.tagName.toLowerCase() : 'video';
-    const ready = await waitForMediaMetadata(mediaEl, 5000);
-    if (!ready || !Number.isFinite(mediaEl.duration) || mediaEl.duration <= 0) {
+    const mediaType = resolvedEl.tagName ? resolvedEl.tagName.toLowerCase() : (preferType || 'video');
+    const ready = await waitForMediaMetadata(resolvedEl, 6000);
+    if (!ready || !Number.isFinite(resolvedEl.duration) || resolvedEl.duration <= 0) {
       const msg = 'Media metadata not loaded yet. Press play once and retry.';
       return { ok: false, itemType: mediaType, status: 'failed', message: msg, error: msg };
     }
 
-    const prevMuted = Boolean(mediaEl.muted);
+    const prevMuted = Boolean(resolvedEl.muted);
     let endedObserved = false;
     const onEnded = () => {
       endedObserved = true;
     };
 
     try {
-      mediaEl.muted = true;
-      mediaEl.currentTime = Math.max(0, mediaEl.duration - 0.5);
+      resolvedEl.muted = true;
+      resolvedEl.currentTime = Math.max(0, resolvedEl.duration - 0.5);
 
-      if (typeof mediaEl.addEventListener === 'function') {
-        mediaEl.addEventListener('ended', onEnded);
+      if (typeof resolvedEl.addEventListener === 'function') {
+        resolvedEl.addEventListener('ended', onEnded);
       }
 
-      if (typeof mediaEl.play === 'function') {
+      if (typeof resolvedEl.play === 'function') {
         try {
-          const playResult = mediaEl.play();
+          const playResult = resolvedEl.play();
           if (playResult && typeof playResult.then === 'function') {
             await playResult.catch(() => {});
           }
@@ -660,8 +839,8 @@
         }
       }
 
-      if (typeof mediaEl.dispatchEvent === 'function') {
-        mediaEl.dispatchEvent(createSafeEvent(mediaEl, 'timeupdate'));
+      if (typeof resolvedEl.dispatchEvent === 'function') {
+        resolvedEl.dispatchEvent(createSafeEvent(resolvedEl, 'timeupdate'));
       }
 
       await new Promise((resolve) => {
@@ -670,8 +849,8 @@
         const finishWait = () => {
           if (done) return;
           done = true;
-          if (typeof mediaEl.removeEventListener === 'function') {
-            mediaEl.removeEventListener('ended', onEarlyEnded);
+          if (typeof resolvedEl.removeEventListener === 'function') {
+            resolvedEl.removeEventListener('ended', onEarlyEnded);
           }
           cancelTimer(waitTimer);
           resolve();
@@ -680,21 +859,21 @@
           endedObserved = true;
           finishWait();
         };
-        if (typeof mediaEl.addEventListener === 'function') {
-          mediaEl.addEventListener('ended', onEarlyEnded);
+        if (typeof resolvedEl.addEventListener === 'function') {
+          resolvedEl.addEventListener('ended', onEarlyEnded);
         }
         waitTimer = scheduleTimer(finishWait, 600);
       });
 
-      mediaEl.currentTime = mediaEl.duration;
-      if (!endedObserved && !mediaEl.ended && typeof mediaEl.dispatchEvent === 'function') {
-        mediaEl.dispatchEvent(createSafeEvent(mediaEl, 'ended'));
+      resolvedEl.currentTime = resolvedEl.duration;
+      if (!endedObserved && !resolvedEl.ended && typeof resolvedEl.dispatchEvent === 'function') {
+        resolvedEl.dispatchEvent(createSafeEvent(resolvedEl, 'ended'));
       }
     } finally {
-      if (typeof mediaEl.removeEventListener === 'function') {
-        mediaEl.removeEventListener('ended', onEnded);
+      if (typeof resolvedEl.removeEventListener === 'function') {
+        resolvedEl.removeEventListener('ended', onEnded);
       }
-      mediaEl.muted = prevMuted;
+      resolvedEl.muted = prevMuted;
     }
 
     return {
@@ -751,7 +930,13 @@
 
     scrollPageToBottom();
 
-    const embeddedMedia = findVisibleElements('video, audio');
+    const mainRoot = getMainContentRoot();
+    const mediaSearchRoot = mainRoot && typeof mainRoot.querySelectorAll === 'function' ? mainRoot : document;
+    const embeddedMedia = mediaSearchRoot && typeof mediaSearchRoot.querySelectorAll === 'function'
+      ? Array.from(mediaSearchRoot.querySelectorAll('video, audio')).filter(
+          (el) => !isInsideSidebarOrNav(el) && isVisibleNode(el)
+        )
+      : [];
     for (const mediaEl of embeddedMedia) {
       await completeMediaElement(mediaEl);
     }
@@ -809,16 +994,21 @@
         return { ok: false, itemType, status: 'disabled_by_setting', message: msg, error: msg };
       }
 
-      const primaryMedia = itemType === 'video'
-        ? (findVisibleElements('video')[0] || findVisibleElements('audio')[0] || null)
-        : (findVisibleElements('audio')[0] || null);
+      const waitMs = options && Number.isFinite(options.mediaWaitMs) ? options.mediaWaitMs : 6000;
+      const readyMedia = await waitForPlayableMedia(itemType, waitMs);
+      const primaryMedia = readyMedia || findPlayableMedia(itemType);
 
       if (!primaryMedia) {
         const msg = 'No playable video or audio element found on this page.';
         return { ok: false, itemType, status: 'failed', message: msg, error: msg };
       }
 
-      const mediaRes = await completeMediaElement(primaryMedia);
+      if (!isMediaMetadataReady(primaryMedia)) {
+        const msg = 'Media metadata not loaded yet. Press play once and retry.';
+        return { ok: false, itemType, status: 'failed', message: msg, error: msg };
+      }
+
+      const mediaRes = await completeMediaElement(primaryMedia, itemType);
       if (!mediaRes.ok) {
         const msg = mediaRes.message || mediaRes.error || 'Failed to complete media item.';
         return { ok: false, itemType, status: 'failed', message: msg, error: msg };
@@ -954,9 +1144,97 @@
     return null;
   }
 
+  function clickNextItem(nextBtn) {
+    const btn = nextBtn || findNextItemButton();
+    if (!btn || isBlockedControl(btn) || !isControlEnabled(btn)) {
+      return false;
+    }
+    if (typeof btn.click === 'function') {
+      btn.click();
+    }
+    return true;
+  }
+
+  function hasRouteOrHeadingChanged(navSnapshot) {
+    if (!navSnapshot) return true;
+    const currentHref = getEffectiveLocation().href;
+    if (navSnapshot.prevUrl && currentHref && currentHref !== navSnapshot.prevUrl) {
+      return true;
+    }
+    const currentHeading = getCurrentItemHeading();
+    if (navSnapshot.prevTitle && currentHeading && currentHeading !== navSnapshot.prevTitle) {
+      return true;
+    }
+    return false;
+  }
+
+  function isViewContentReadyForSnapshot(navSnapshot, itemType) {
+    if (itemType === 'video' || itemType === 'audio') {
+      const mediaEl = findPlayableMedia(itemType);
+      return isMediaMetadataReady(mediaEl);
+    }
+    if (itemType === 'reading' || itemType === 'ungraded_plugin') {
+      const prevTitle = navSnapshot && navSnapshot.prevTitle ? navSnapshot.prevTitle : '';
+      const headingChanged = !prevTitle || (Boolean(getCurrentItemHeading()) && getCurrentItemHeading() !== prevTitle);
+      const hasCompletionState = Boolean(findCompletionButton()) || isItemCompleted();
+      return headingChanged && hasCompletionState;
+    }
+    return false;
+  }
+
+  async function waitForNextViewMounted(navSnapshot, maxWaitMs = 6500) {
+    const startEpoch = sessionEpoch;
+    const startedWhileRunning = autoAdvanceRunning;
+    const timeoutMs = Number.isFinite(maxWaitMs) ? Math.max(0, maxWaitMs) : 6500;
+    const deadline = Date.now() + timeoutMs;
+
+    // Step 1: Wait until URL or main heading changes
+    while (!hasRouteOrHeadingChanged(navSnapshot)) {
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await waitCancellable(250);
+      if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
+        return false;
+      }
+    }
+
+    // Step 2: Poll every 250ms until the new item's content is genuinely ready
+    while (true) {
+      if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
+        return false;
+      }
+
+      const itemType = detectCurrentCourseItem().itemType;
+      if (itemType === 'quiz_or_assignment' || itemType === 'peer_assignment' || itemType === 'code_lab') {
+        await waitCancellable(900);
+        if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
+          return false;
+        }
+        return true;
+      }
+
+      if (isViewContentReadyForSnapshot(navSnapshot, itemType)) {
+        if (itemType === 'reading' || itemType === 'ungraded_plugin') {
+          await waitCancellable(600);
+          if (sessionEpoch !== startEpoch || (startedWhileRunning && !autoAdvanceRunning)) {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      if (Date.now() >= deadline) {
+        return true;
+      }
+
+      await waitCancellable(250);
+    }
+  }
+
   function isTargetViewReady() {
     if (typeof document === 'undefined') return false;
-    if (findVisibleElements('video, audio').length > 0) return true;
+    if (findPlayableMedia()) return true;
     if (findCompletionButton()) return true;
     if (findVisibleElements(LAB_IFRAME_SELECTOR).length > 0) return true;
     const pathname = getEffectiveLocation().pathname;
@@ -971,10 +1249,11 @@
       return;
     }
 
+    const startEpoch = sessionEpoch;
     const deadline = Date.now() + (maxWaitMs || 1500);
-    while (autoAdvanceRunning && Date.now() < deadline) {
+    while (autoAdvanceRunning && sessionEpoch === startEpoch && Date.now() < deadline) {
       await waitCancellable(150);
-      if (!autoAdvanceRunning) return;
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch) return;
       if (isTargetViewReady()) {
         await waitCancellable(150);
         return;
@@ -1017,14 +1296,19 @@
   }
 
   function handleRouteChange() {
-    if (!autoAdvanceRunning) return;
+    if (!autoAdvanceRunning || isStepRunning) return;
     const nextHref = getEffectiveLocation().href;
-    if (!nextHref || nextHref === lastObservedHref || nextHref === lastProcessedUrl) return;
+    if (!nextHref || nextHref === lastObservedHref || nextHref === lastCompletedUrl) return;
+    const prevSnapshot = {
+      prevUrl: lastObservedHref,
+      prevTitle: getCurrentItemHeading()
+    };
     lastObservedHref = nextHref;
+    const startEpoch = sessionEpoch;
 
     void (async () => {
-      await waitForViewReady(1500);
-      if (!autoAdvanceRunning) return;
+      await waitForNextViewMounted(prevSnapshot, 6500);
+      if (!autoAdvanceRunning || isStepRunning || sessionEpoch !== startEpoch) return;
       if (getEffectiveLocation().href === nextHref) {
         await runAutoAdvanceStep();
       }
@@ -1066,32 +1350,53 @@
   async function runAutoAdvanceStep() {
     if (!autoAdvanceRunning || isStepRunning) return null;
     const currentUrl = getEffectiveLocation().href;
-    if (lastProcessedUrl && currentUrl && lastProcessedUrl === currentUrl) {
+    if (lastCompletedUrl && currentUrl && lastCompletedUrl === currentUrl) {
       return null;
     }
 
     isStepRunning = true;
+    const startEpoch = sessionEpoch;
     try {
       renderAutoPill('Auto-Advance: Working...');
       const settings = await readSettings();
       const res = await completeCurrentItem({ settings });
 
-      if (!autoAdvanceRunning) {
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch) {
         return res;
       }
+
+      const isAssignmentOrQuiz =
+        res.itemType === 'quiz_or_assignment' ||
+        res.itemType === 'peer_assignment' ||
+        res.itemType === 'code_lab';
+      const isDisabledType = res.status === 'disabled_by_setting';
 
       if (!res.ok) {
-        lastProcessedUrl = currentUrl;
-        await stopAutoAdvance(res.message || res.error || 'Auto-Advance paused.');
-        return res;
+        if ((isAssignmentOrQuiz || isDisabledType) && settings.pauseOnAssignments === true) {
+          lastCompletedUrl = currentUrl;
+          await stopAutoAdvance(res.message || res.error || 'Auto-Advance paused.');
+          return res;
+        }
+
+        if (isAssignmentOrQuiz || isDisabledType) {
+          const skipMsg = `Skipping ${res.itemType} — advancing to next item...`;
+          notifyToast(skipMsg, 'info');
+          renderAutoPill(`Auto-Advance: Skipping ${res.itemType}...`);
+        } else {
+          const warnMsg = res.message || res.error || 'Could not complete item — advancing to next item...';
+          notifyToast(warnMsg, 'warning');
+          renderAutoPill('Auto-Advance: Advancing...');
+        }
       }
 
-      lastProcessedUrl = currentUrl;
+      lastCompletedUrl = currentUrl;
       const delayMs = clampDelayMs(settings.autoAdvanceDelayMs);
-      renderAutoPill(`Auto-Advance: Next in ${(delayMs / 1000).toFixed(1)}s...`);
+      if (res.ok) {
+        renderAutoPill(`Auto-Advance: Next in ${(delayMs / 1000).toFixed(1)}s...`);
+      }
       await waitCancellable(delayMs);
 
-      if (!autoAdvanceRunning) {
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch) {
         return res;
       }
 
@@ -1101,9 +1406,26 @@
         return res;
       }
 
+      const navSnapshot = {
+        prevUrl: getEffectiveLocation().href,
+        prevTitle: getCurrentItemHeading()
+      };
+
       renderAutoPill('Auto-Advance: Advancing...');
-      if (typeof nextBtn.click === 'function') {
-        nextBtn.click();
+      clickNextItem(nextBtn);
+
+      const mounted = await waitForNextViewMounted(navSnapshot, 6500);
+      if (!autoAdvanceRunning || sessionEpoch !== startEpoch) {
+        return res;
+      }
+
+      lastObservedHref = getEffectiveLocation().href;
+      if (mounted) {
+        scheduleTimer(() => {
+          if (autoAdvanceRunning && sessionEpoch === startEpoch) {
+            void runAutoAdvanceStep();
+          }
+        }, 0);
       }
       return res;
     } catch (err) {
@@ -1118,7 +1440,9 @@
   async function startAutoAdvance() {
     autoAdvanceRunning = true;
     isStepRunning = false;
-    lastProcessedUrl = '';
+    lastCompletedUrl = '';
+    sessionEpoch += 1;
+    const startEpoch = sessionEpoch;
 
     await persistAutoAdvanceEnabled(true);
     renderAutoPill('Auto-Advance: Running...');
@@ -1126,7 +1450,7 @@
     notifyToast('Auto-Advance enabled.', 'info');
 
     scheduleTimer(() => {
-      if (autoAdvanceRunning) {
+      if (autoAdvanceRunning && sessionEpoch === startEpoch) {
         void runAutoAdvanceStep();
       }
     }, 0);
@@ -1138,6 +1462,7 @@
     const msg = reason || 'Auto-Advance stopped.';
     autoAdvanceRunning = false;
     isStepRunning = false;
+    sessionEpoch += 1;
     clearAllTimers();
     detachSpaWatcher();
     removeAutoPill();
@@ -1164,14 +1489,16 @@
 
     autoAdvanceRunning = true;
     isStepRunning = false;
-    lastProcessedUrl = '';
+    lastCompletedUrl = '';
+    sessionEpoch += 1;
+    const startEpoch = sessionEpoch;
     renderAutoPill('Auto-Advance: Resuming...');
     attachSpaWatcher();
 
     scheduleTimer(() => {
       void (async () => {
         await waitForViewReady(1500);
-        if (autoAdvanceRunning) {
+        if (autoAdvanceRunning && sessionEpoch === startEpoch) {
           await runAutoAdvanceStep();
         }
       })();
@@ -1181,14 +1508,26 @@
   }
 
   function cleanup() {
+    sessionEpoch += 1;
     clearAllTimers();
     detachSpaWatcher();
     autoAdvanceRunning = false;
     isStepRunning = false;
+    lastCompletedUrl = '';
     removeAutoPill();
   }
 
   window.CQS.automator = {
+    getMainContentRoot,
+    isInsideSidebarOrNav,
+    getCurrentItemHeading,
+    findCompletionButton,
+    isItemCompleted,
+    findPlayableMedia,
+    waitForPlayableMedia,
+    findNextItemButton,
+    clickNextItem,
+    waitForNextViewMounted,
     detectCurrentCourseItem,
     detectCurrentItemType: () => detectCurrentCourseItem().itemType,
     getShareableLink,

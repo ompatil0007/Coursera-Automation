@@ -21,6 +21,7 @@
   const automateVideosAudioEl = document.getElementById('automateVideosAudio');
   const automateReadingsEl = document.getElementById('automateReadings');
   const automateUngradedPluginsEl = document.getElementById('automateUngradedPlugins');
+  const pauseOnAssignmentsEl = document.getElementById('pauseOnAssignments');
   const saveBtn = document.getElementById('saveBtn');
   const resetBtn = document.getElementById('resetBtn');
   const statusEl = document.getElementById('status');
@@ -90,6 +91,7 @@
     automateVideosAudioEl.checked = Boolean(s.automateVideosAudio);
     automateReadingsEl.checked = Boolean(s.automateReadings);
     automateUngradedPluginsEl.checked = Boolean(s.automateUngradedPlugins);
+    pauseOnAssignmentsEl.checked = Boolean(s.pauseOnAssignments);
     populateSelect(geminiModelEl, GEMINI_MODELS, s.geminiModel);
     populateSelect(groqModelEl, GROQ_MODELS, s.groqModel);
   }
@@ -168,7 +170,8 @@
       autoAdvanceDelayMs: delayCheck.value,
       automateVideosAudio: Boolean(automateVideosAudioEl.checked),
       automateReadings: Boolean(automateReadingsEl.checked),
-      automateUngradedPlugins: Boolean(automateUngradedPluginsEl.checked)
+      automateUngradedPlugins: Boolean(automateUngradedPluginsEl.checked),
+      pauseOnAssignments: Boolean(pauseOnAssignmentsEl.checked)
     });
 
     showStatus('Settings saved successfully.', 'success');
