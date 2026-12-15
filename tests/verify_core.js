@@ -7754,6 +7754,292 @@ const tests = [
     assert.strictEqual(resumedMode.session.state, 'INSPECTING', 'UPDATE_AUTOPILOT_MODE while autoAdvanceEnabled=true must transition PAUSED -> INSPECTING');
 
     automator.cleanup();
+  }),
+
+  test('Section Q: Targeted Fixes v5.0.0 — "You passed!" result recognition, same-URL /assignment-submission/ portal & video watched-interval heartbeats', async () => {
+    const env = createMockDomEnv();
+    const { document } = env;
+    vm.createContext(env.window);
+    for (const f of CONTENT_SCRIPT_FILES) {
+      vm.runInContext(readRepoFile(f), env.window, { filename: f });
+    }
+    const { extractors, automator } = env.window.CQS;
+
+    function resetDom() {
+      for (const ch of document.body.childNodes.slice()) {
+        if (ch.id === 'cqs-auto-pill' || ch.id === 'cqs-toast-root') continue;
+        document.body.removeChild(ch);
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // Q1. Result page with "You passed!", "100%", "Go to next item", and "Try again"
+    //     is detected as 'result' + PASSED and clicks "Go to next item"
+    // ------------------------------------------------------------------
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/assignment-submission/q-pass-1/module-quiz';
+    Object.assign(env.storageData, {
+      autopilotMode: 'full_autopilot',
+      autoSubmitQuizzes: true,
+      minQuizDwellSec: 0,
+      minConfidenceToSubmit: 0.85
+    });
+
+    const resMain = document.createElement('div');
+    resMain.setAttribute('role', 'main');
+    const greenCard = document.createElement('div');
+    const passH2 = document.createElement('h2');
+    passH2.textContent = 'You passed!';
+    const passReq = document.createElement('p');
+    passReq.textContent = 'To pass you need a grade of at least 75%.';
+    const passPct = document.createElement('span');
+    passPct.textContent = '100%';
+    const viewFeedbackLink = document.createElement('a');
+    viewFeedbackLink.textContent = 'View feedback';
+    greenCard.appendChild(passH2);
+    greenCard.appendChild(passReq);
+    greenCard.appendChild(passPct);
+    greenCard.appendChild(viewFeedbackLink);
+
+    const goNextBtn = document.createElement('button');
+    goNextBtn.textContent = 'Go to next item';
+    const tryAgainBtn = document.createElement('button');
+    tryAgainBtn.textContent = 'Try again';
+
+    resMain.appendChild(greenCard);
+    resMain.appendChild(goNextBtn);
+    resMain.appendChild(tryAgainBtn);
+    document.body.appendChild(resMain);
+
+    assert.strictEqual(automator.didQuizPass('You passed! To pass you need a grade of at least 75%. 100%'), true);
+    assert.strictEqual(automator.didQuizPass('Congratulations! Grade: 80%'), true);
+    assert.strictEqual(automator.didQuizPass('Status: Passed'), true);
+    assert.strictEqual(automator.didQuizPass('Your grade: 60%. Not passed. Try again to pass'), false);
+    assert.strictEqual(automator.didQuizPass('You did not pass. 50%'), false);
+
+    const q1Phase = automator.detectQuizPhase();
+    assert.strictEqual(q1Phase.phase, 'result', 'Result screen with You passed! + Try again must be detected as result');
+    assert.strictEqual(q1Phase.quizPassed, true, 'Result screen with You passed! + 100% must evaluate quizPassed=true');
+
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'FSM_STEP_REPORT') {
+        return { ok: true, nextAction: 'ADVANCE_NEXT', session: { state: 'POST_RESULT', active: true, mode: 'full_autopilot' } };
+      }
+      return { ok: true };
+    });
+
+    const q1Res = await automator.completeCurrentItem();
+    assert.strictEqual(q1Res.ok, true, `Passed result page must succeed (got error: ${q1Res.error || ''})`);
+    assert.strictEqual(q1Res.status, 'completed');
+    assert.strictEqual(q1Res.advancedNext, true);
+    assert.strictEqual(goNextBtn.clicked, 1, 'Go to next item button must be clicked on passed result page');
+    assert.strictEqual(tryAgainBtn.clicked || 0, 0, 'Try again button must NOT be clicked when You passed!');
+
+    // ------------------------------------------------------------------
+    // Q2. Same-URL /assignment-submission/<id>/<slug> full-screen portal
+    //     (Start assignment -> portal under document.body without /attempt URL -> extract -> submit -> You passed! -> Go to next item)
+    // ------------------------------------------------------------------
+    resetDom();
+    const samePortalUrl = 'https://www.coursera.org/learn/agentic/assignment-submission/portal-99/same-url-quiz';
+    env.window.location.href = samePortalUrl;
+
+    const shellMain = document.createElement('div');
+    shellMain.setAttribute('role', 'main');
+    const portalStartBtn = document.createElement('button');
+    portalStartBtn.setAttribute('data-testid', 'start-assignment-button');
+    portalStartBtn.textContent = 'Start assignment';
+
+    let portalSubmitBtn = null;
+    let portalNextBtn = null;
+    let portalTryBtn = null;
+    let portalRadios = [];
+
+    portalStartBtn.addEventListener('click', () => {
+      // Remove Start assignment from [role="main"] and keep URL identical (no /attempt)
+      shellMain.removeChild(portalStartBtn);
+
+      const portalHeader = document.createElement('header');
+      const backBtn = document.createElement('button');
+      backBtn.textContent = '← Back';
+      const headerSearch = document.createElement('input');
+      headerSearch.type = 'text';
+      headerSearch.setAttribute('placeholder', 'Search');
+      portalHeader.appendChild(backBtn);
+      portalHeader.appendChild(headerSearch);
+      document.body.appendChild(portalHeader);
+
+      const extUi = document.createElement('div');
+      extUi.id = 'cqs-overlay-ignored';
+      const extChk = document.createElement('input');
+      extChk.type = 'checkbox';
+      extUi.appendChild(extChk);
+      document.body.appendChild(extUi);
+
+      // Full-screen React portal rendered directly under document.body (outside [role="main"])
+      const portalOverlay = document.createElement('div');
+      portalOverlay.className = 'rc-FullScreenPortal';
+      const qBlock = document.createElement('div');
+      const qTitle = document.createElement('p');
+      qTitle.textContent = 'Which protocol enables encrypted web traffic?';
+      const rGroup = document.createElement('div');
+      rGroup.setAttribute('role', 'radiogroup');
+      portalRadios = ['HTTP', 'HTTPS'].map((txt, idx) => {
+        const lbl = document.createElement('label');
+        const r = document.createElement('input');
+        r.type = 'radio';
+        r.name = 'portal_q0';
+        r.id = `portal_opt_${idx}`;
+        lbl.appendChild(r);
+        lbl.appendChild(document.createTextNode(txt));
+        rGroup.appendChild(lbl);
+        return r;
+      });
+      qBlock.appendChild(qTitle);
+      qBlock.appendChild(rGroup);
+      portalOverlay.appendChild(qBlock);
+
+      portalSubmitBtn = document.createElement('button');
+      portalSubmitBtn.setAttribute('data-testid', 'submit-button');
+      portalSubmitBtn.textContent = 'Submit';
+      portalSubmitBtn.addEventListener('click', () => {
+        portalOverlay.removeChild(qBlock);
+        portalOverlay.removeChild(portalSubmitBtn);
+        const gradingNode = document.createElement('div');
+        gradingNode.setAttribute('role', 'status');
+        gradingNode.textContent = 'Evaluating...';
+        portalOverlay.appendChild(gradingNode);
+
+        setTimeout(() => {
+          portalOverlay.removeChild(gradingNode);
+          const passWrap = document.createElement('div');
+          const passTitle = document.createElement('h2');
+          passTitle.textContent = 'You passed!';
+          const passNote = document.createElement('p');
+          passNote.textContent = 'To pass you need a grade of at least 75%. 100% View feedback';
+          passWrap.appendChild(passTitle);
+          passWrap.appendChild(passNote);
+          portalOverlay.appendChild(passWrap);
+
+          portalNextBtn = document.createElement('button');
+          portalNextBtn.textContent = 'Go to next item';
+          portalTryBtn = document.createElement('button');
+          portalTryBtn.textContent = 'Try again';
+          portalOverlay.appendChild(portalNextBtn);
+          portalOverlay.appendChild(portalTryBtn);
+        }, 80);
+      });
+      portalOverlay.appendChild(portalSubmitBtn);
+      document.body.appendChild(portalOverlay);
+    });
+
+    shellMain.appendChild(portalStartBtn);
+    document.body.appendChild(shellMain);
+
+    let portalSolveCalls = 0;
+    let capturedPortalQuestions = null;
+    const portalFsmEvents = [];
+    env.setRuntimeHandler(async (msg) => {
+      if (msg.type === 'SOLVE_QUESTIONS') {
+        portalSolveCalls++;
+        capturedPortalQuestions = msg.questions;
+        return { ok: true, answers: [{ questionIndex: 0, selectedIndices: [1], confidence: 0.97 }] };
+      }
+      if (msg.type === 'FSM_STEP_REPORT') {
+        const ev = msg.report && msg.report.event;
+        portalFsmEvents.push(ev);
+        const map = {
+          QUIZ_LANDING: 'ENTER_QUIZ',
+          QUIZ_ATTEMPT: 'SOLVE_QUIZ',
+          QUIZ_SOLVED: 'WAIT_DWELL_AND_SUBMIT',
+          QUIZ_SUBMITTED: 'CHECK_RESULT_OR_RETRY',
+          QUIZ_RESULT: 'ADVANCE_NEXT'
+        };
+        return { ok: true, nextAction: map[ev] || 'ADVANCE_NEXT', session: { state: 'INSPECTING', active: true, mode: 'full_autopilot' } };
+      }
+      return { ok: true };
+    });
+
+    const portalRes = await automator.completeCurrentItem();
+    assert.strictEqual(env.window.location.href, samePortalUrl, 'Test keeps exact same URL without /attempt');
+    assert.strictEqual(portalSolveCalls, 1);
+    assert.strictEqual(capturedPortalQuestions.length, 1, `Portal fallback must extract exact 1 question (got ${JSON.stringify(capturedPortalQuestions)})`);
+    assert.ok(capturedPortalQuestions[0].prompt.includes('encrypted web traffic'), `Portal prompt must be extracted cleanly (got ${capturedPortalQuestions[0].prompt})`);
+    assert.deepStrictEqual(Array.from(capturedPortalQuestions[0].options), ['HTTP', 'HTTPS']);
+    assert.strictEqual(portalRes.ok, true, `Same-URL portal quiz must complete: ${portalRes.error || ''}`);
+    assert.strictEqual(portalRes.status, 'completed');
+    assert.strictEqual(portalRes.advancedNext, true);
+    assert.strictEqual(portalStartBtn.clicked, 1);
+    assert.strictEqual(portalSolveCalls, 1);
+    assert.strictEqual(portalRadios[1].checked, true);
+    assert.strictEqual(portalSubmitBtn && portalSubmitBtn.clicked, 1);
+    assert.strictEqual(portalNextBtn && portalNextBtn.clicked, 1, 'Same-URL portal must click Go to next item after You passed!');
+    assert.strictEqual((portalTryBtn && portalTryBtn.clicked) || 0, 0);
+    assert.deepStrictEqual(portalFsmEvents, ['QUIZ_LANDING', 'QUIZ_ATTEMPT', 'QUIZ_SOLVED', 'QUIZ_SUBMITTED', 'QUIZ_RESULT']);
+
+    // Also verify extractQuestions() directly excludes <header> & #cqs-* when portal is active
+    resetDom();
+    const hdrOnly = document.createElement('header');
+    const hdrIn = document.createElement('input');
+    hdrIn.type = 'text';
+    hdrOnly.appendChild(hdrIn);
+    document.body.appendChild(hdrOnly);
+    assert.strictEqual(extractors.extractQuestions().length, 0, 'Header inputs alone must not extract as quiz questions');
+
+    // ------------------------------------------------------------------
+    // Q3. Video watched-interval checkpoint timeupdate progression + 16x completion
+    // ------------------------------------------------------------------
+    resetDom();
+    env.window.location.href = 'https://www.coursera.org/learn/agentic/lecture/v-heartbeat/checkpoints';
+    const vidNav = document.createElement('nav');
+    const vidLi = document.createElement('li');
+    const vidLink = document.createElement('a');
+    vidLink.setAttribute('href', '/learn/agentic/lecture/v-heartbeat/checkpoints');
+    vidLink.setAttribute('aria-current', 'page');
+    vidLink.setAttribute('aria-label', 'Incomplete');
+    vidLink.textContent = 'Checkpoints Video';
+    vidLi.appendChild(vidLink);
+    vidNav.appendChild(vidLi);
+    document.body.appendChild(vidNav);
+
+    const qVid = document.createElement('video');
+    qVid.readyState = 4;
+    qVid.duration = 120;
+    qVid.muted = false;
+    qVid.playbackRate = 1;
+    const timeUpdates = [];
+    const playCalls = [];
+    qVid.addEventListener('timeupdate', () => {
+      timeUpdates.push(qVid.currentTime);
+    });
+    qVid.play = async () => {
+      playCalls.push({ muted: qVid.muted, playbackRate: qVid.playbackRate, currentTime: qVid.currentTime });
+      if (qVid.playbackRate === 16) {
+        setTimeout(() => {
+          qVid.dispatchEvent(new env.window.Event('ended', { bubbles: true }));
+          setTimeout(() => {
+            vidLink.setAttribute('aria-label', 'Completed');
+          }, 120);
+        }, 40);
+      }
+    };
+    document.body.appendChild(qVid);
+
+    const qVidRes = await automator.completeMediaElement(qVid, 'video', {
+      settings: { enablePlaybackFallback16x: true },
+      checkpointDelayMs: 25
+    });
+    assert.strictEqual(qVidRes.ok, true);
+    assert.strictEqual(qVidRes.status, 'completed');
+    assert.strictEqual(qVidRes.used16xFallback, true);
+    assert.deepStrictEqual(timeUpdates, [30, 60, 90, 118.5], 'Must step through 25%, 50%, 75%, duration-1.5 timeupdate checkpoints');
+    assert.strictEqual(playCalls.length, 2, 'Must start initial playback then run 16x playback');
+    assert.strictEqual(playCalls[1].muted, true);
+    assert.strictEqual(playCalls[1].playbackRate, 16);
+    assert.strictEqual(qVid.playbackRate, 1);
+    assert.strictEqual(qVid.muted, false);
+    assert.strictEqual(automator.isCurrentSidebarItemCompleted(), true, 'Must wait for sidebar green tick before returning');
+
+    automator.cleanup();
   })
 ];
 

@@ -86,6 +86,38 @@
     return Boolean(el.closest(PROMPT_CONTENT_SELECTOR));
   }
 
+  function isExcludedPortalChrome(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const tag = cur.tagName ? cur.tagName.toUpperCase() : '';
+      if (tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'ASIDE') {
+        return true;
+      }
+      const role = cur.getAttribute ? (cur.getAttribute('role') || '').toLowerCase() : '';
+      if (role === 'navigation' || role === 'banner' || role === 'contentinfo') {
+        return true;
+      }
+      const id = typeof cur.id === 'string' ? cur.id : (cur.getAttribute ? cur.getAttribute('id') || '' : '');
+      if (id.startsWith('cqs-')) {
+        return true;
+      }
+      cur = cur.parentElement || (cur.parentNode && cur.parentNode.nodeType === 1 ? cur.parentNode : null);
+    }
+    return false;
+  }
+
+  function isHonorCodeCheckboxControl(el) {
+    if (!el || el.tagName !== 'INPUT') return false;
+    const type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+    if (type !== 'checkbox') return false;
+    const aria = ((el.getAttribute && el.getAttribute('aria-label')) || '').toLowerCase();
+    const tid = ((el.getAttribute && el.getAttribute('data-testid')) || '').toLowerCase();
+    const lbl = typeof el.closest === 'function' ? el.closest('label') : null;
+    const lblText = (lbl && lbl.textContent ? lbl.textContent : '').toLowerCase();
+    const combined = `${aria} ${tid} ${lblText}`;
+    return /honor\s*code|academic\s*integrity|understand.*submitting|agree\s+to\s+the/i.test(combined);
+  }
+
   function isVisibleInteractiveControl(el) {
     if (!el) return false;
     if (el.tagName === 'INPUT') {
@@ -126,20 +158,7 @@
     return true;
   }
 
-  function findQuestionContainers() {
-    const matched = [];
-    const seen = new Set();
-
-    for (const sel of CONTAINER_SELECTORS) {
-      const nodes = document.querySelectorAll(sel);
-      for (const el of nodes) {
-        if (seen.has(el)) continue;
-        if (!el.querySelector(WIDGET_SELECTOR)) continue;
-        seen.add(el);
-        matched.push(el);
-      }
-    }
-
+  function sortAndDedupeContainers(matched) {
     // Deduplicate nested containers (keep outermost container)
     const topLevel = matched.filter(
       (el) => !matched.some((other) => other !== el && other.contains(el))
@@ -157,6 +176,127 @@
     }
 
     return topLevel;
+  }
+
+  function findQuestionContainers(searchRoot) {
+    const root = searchRoot || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    const matched = [];
+    const seen = new Set();
+
+    for (const sel of CONTAINER_SELECTORS) {
+      const nodes = root.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (seen.has(el) || isExcludedPortalChrome(el)) continue;
+        const widgets = Array.from(el.querySelectorAll(WIDGET_SELECTOR));
+        if (!widgets.some((w) => !isExcludedPortalChrome(w))) continue;
+        seen.add(el);
+        matched.push(el);
+      }
+    }
+
+    return sortAndDedupeContainers(matched);
+  }
+
+  function resolvePortalQuestionBlock(startEl, root) {
+    let cur = startEl;
+    let best = startEl;
+    const boundary = root && root !== document ? root : document.body;
+    while (cur && cur !== boundary && cur !== document.body && cur !== document.documentElement) {
+      if (isExcludedPortalChrome(cur)) return null;
+      const hasPromptText = Boolean(
+        cur.querySelector &&
+        cur.querySelector('p, h1, h2, h3, h4, legend, [data-testid="cml-viewer"], .rc-CML')
+      );
+      if (hasPromptText) {
+        best = cur;
+        break;
+      }
+      if (
+        cur.parentElement &&
+        cur.parentElement !== boundary &&
+        cur.parentElement !== document.body &&
+        !isExcludedPortalChrome(cur.parentElement)
+      ) {
+        const siblingGroups = cur.parentElement.querySelectorAll('[role="radiogroup"], [data-testid*="question" i]');
+        if (siblingGroups.length <= 1) {
+          best = cur.parentElement;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+      cur = cur.parentElement;
+    }
+    return best;
+  }
+
+  function findFallbackPortalContainers(searchRoot) {
+    const root = searchRoot || document.body || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    const matched = [];
+    const seen = new Set();
+    const addContainer = (el) => {
+      if (!el || el === root || el === document.body || el === document.documentElement) return;
+      if (seen.has(el) || isExcludedPortalChrome(el)) return;
+      seen.add(el);
+      matched.push(el);
+    };
+
+    const portalCandidates = Array.from(
+      root.querySelectorAll('[data-testid*="question" i], [class*="FormPartsQuestion" i], [role="radiogroup"]')
+    );
+    for (const el of portalCandidates) {
+      if (isExcludedPortalChrome(el)) continue;
+      const widgets = Array.from(el.querySelectorAll(WIDGET_SELECTOR)).filter(
+        (w) => !isExcludedPortalChrome(w) && isVisibleInteractiveControl(w) && !isHonorCodeCheckboxControl(w)
+      );
+      if (widgets.length === 0) continue;
+      const resolved = el.getAttribute && el.getAttribute('role') === 'radiogroup'
+        ? resolvePortalQuestionBlock(el, root)
+        : el;
+      addContainer(resolved || el);
+    }
+
+    if (matched.length > 0) {
+      return sortAndDedupeContainers(matched);
+    }
+
+    const radioGroups = new Map();
+    const radios = Array.from(root.querySelectorAll('input[type="radio"]')).filter(
+      (el) => !isExcludedPortalChrome(el) && isVisibleInteractiveControl(el) && !isInsideToolbar(el)
+    );
+    for (const r of radios) {
+      const key = (r.getAttribute && r.getAttribute('name')) || `__anon_${matched.length}`;
+      if (!radioGroups.has(key)) radioGroups.set(key, []);
+      radioGroups.get(key).push(r);
+    }
+    for (const group of radioGroups.values()) {
+      const host = group[0] && (group[0].closest('fieldset, [role="radiogroup"], [role="group"], div, section') || group[0].parentElement);
+      const resolved = host ? resolvePortalQuestionBlock(host, root) : null;
+      addContainer(resolved || host);
+    }
+
+    const extraControls = Array.from(
+      root.querySelectorAll(
+        `${RICH_EDITOR_SELECTOR}, textarea, select, [role="combobox"], input[type="checkbox"]`
+      )
+    ).filter(
+      (el) =>
+        !isExcludedPortalChrome(el) &&
+        isVisibleInteractiveControl(el) &&
+        !isInsideToolbar(el) &&
+        !isHonorCodeCheckboxControl(el)
+    );
+    for (const ctrl of extraControls) {
+      if (matched.some((c) => c.contains(ctrl))) continue;
+      const host = ctrl.closest('fieldset, [role="group"], div, section') || ctrl.parentElement;
+      const resolved = host ? resolvePortalQuestionBlock(host, root) : null;
+      addContainer(resolved || host);
+    }
+
+    return sortAndDedupeContainers(matched);
   }
 
   function extractPrompt(container, fallbackInputs) {
@@ -813,7 +953,7 @@
     return false;
   }
 
-  function extractAssignmentPageContext(containers) {
+  function extractAssignmentPageContext(containers, contextRootOverride) {
     if (typeof document === 'undefined') return '';
     const dom = getDom();
     const pathname = typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string'
@@ -826,6 +966,7 @@
 
     const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
     const mainRoot =
+      contextRootOverride ||
       (domUtils && typeof domUtils.getCourseMainContainer === 'function'
         ? domUtils.getCourseMainContainer(document)
         : document.querySelector('main, [role="main"], #main-content, #rendered-content, .rc-ItemLayout')) ||
@@ -916,11 +1057,7 @@
     return true;
   }
 
-  function extractQuestionsWithContainers() {
-    const containers = findQuestionContainers();
-    const questions = [];
-    const extractedContainers = [];
-
+  function extractFromContainersList(containers, questions, extractedContainers) {
     for (const container of containers) {
       const extracted = extractContainerQuestion(container);
       if (!extracted) continue;
@@ -931,9 +1068,42 @@
       questions.push(extracted);
       extractedContainers.push(container);
     }
+  }
+
+  function extractQuestionsWithContainers() {
+    const domUtils = typeof window !== 'undefined' && window.CQS && (window.CQS.domUtils || window.CQS.dom);
+    const mainRoot =
+      (domUtils && typeof domUtils.getCourseMainContainer === 'function'
+        ? domUtils.getCourseMainContainer(document)
+        : null) ||
+      document.querySelector('main, [role="main"], #main-content, #rendered-content, .rc-ItemLayout') ||
+      document.body;
+
+    const questions = [];
+    const extractedContainers = [];
+    let usedRoot = mainRoot || document.body || document;
+
+    if (usedRoot) {
+      const primaryContainers = findQuestionContainers(usedRoot);
+      extractFromContainersList(primaryContainers, questions, extractedContainers);
+      if (questions.length === 0) {
+        const fallbackInRoot = findFallbackPortalContainers(usedRoot);
+        extractFromContainersList(fallbackInRoot, questions, extractedContainers);
+      }
+    }
+
+    if (questions.length === 0 && typeof document !== 'undefined' && document.body && usedRoot !== document.body) {
+      usedRoot = document.body;
+      const bodyContainers = findQuestionContainers(document.body);
+      extractFromContainersList(bodyContainers, questions, extractedContainers);
+      if (questions.length === 0) {
+        const fallbackBody = findFallbackPortalContainers(document.body);
+        extractFromContainersList(fallbackBody, questions, extractedContainers);
+      }
+    }
 
     if (questions.some((q) => q.type === 'essay' || q.type === 'discussion' || q.type === 'short_answer')) {
-      const pageContext = extractAssignmentPageContext(containers);
+      const pageContext = extractAssignmentPageContext(extractedContainers, usedRoot);
       if (pageContext) {
         for (const q of questions) {
           if (
